@@ -5747,5 +5747,3 @@ else:
             unsafe_allow_javascript=True,
         )
 
-    st.markdown(_RECENT_ALERTS_HOST, unsafe_allow_html=True)
-    recent_alerts_panel()
