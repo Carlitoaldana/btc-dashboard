@@ -1761,6 +1761,9 @@ def get_btc_data():
 
 
 CHART_INTERVAL_30S = 30
+CHART_30S_HISTORY_BARS = 180
+CHART_30S_INITIAL_SECONDS = 180
+CHART_30S_MAX_PAGES = 6
 
 
 def _record_chart_trade(candles, seconds, timestamp, trade_id, price, size):
@@ -1780,8 +1783,7 @@ def _record_chart_trade(candles, seconds, timestamp, trade_id, price, size):
 
 
 def _observed_chart_frame(candles, seconds, now):
-    # Each bar contains only executions observed by the existing Coinbase poll.
-    cutoff = int(now.timestamp()) // seconds * seconds - 179 * seconds
+    cutoff = int(now.timestamp()) // seconds * seconds - (CHART_30S_HISTORY_BARS - 1) * seconds
     frame = pd.DataFrame(
         [(pd.to_datetime(bucket, unit="s", utc=True), bar["open"], bar["high"],
           bar["low"], bar["close"], bar["volume"])
@@ -1790,6 +1792,87 @@ def _observed_chart_frame(candles, seconds, now):
     )
     frame["time"] = pd.to_datetime(frame["time"], utc=True)
     return frame.astype(dict.fromkeys(("open", "high", "low", "close", "volume"), float))
+
+
+def _fetch_chart_trade_pages(session, last_trade_id, cutoff):
+    """Fetch overlapping trade pages until the existing tape or time window."""
+    trades = {}
+    cursor = None
+    for _ in range(CHART_30S_MAX_PAGES):
+        params = {"limit": 1000}
+        if cursor is not None:
+            params["after"] = cursor
+        response = session.get(
+            "https://api.exchange.coinbase.com/products/BTC-USD/trades",
+            params=params, timeout=4,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list):
+            raise ValueError("Respuesta de operaciones de Coinbase inválida.")
+        for row in rows:
+            trade_id = int(row["trade_id"])
+            if last_trade_id is not None and trade_id <= last_trade_id:
+                return trades, False, True
+            stamp = datetime.fromisoformat(row["time"].replace("Z", "+00:00")).timestamp()
+            if stamp < cutoff:
+                return trades, True, False
+            price, volume = float(row["price"]), float(row["size"])
+            if price > 0 and volume > 0 and np.isfinite(price) and np.isfinite(volume):
+                trades[trade_id] = (stamp, price, volume)
+        next_cursor = response.headers.get("CB-AFTER")
+        if not rows or not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+    return trades, False, False
+
+
+def _refresh_chart_30s(session, candles, last_trade_id, now):
+    bucket = int(now) // CHART_INTERVAL_30S * CHART_INTERVAL_30S
+    history_start = bucket - (CHART_30S_HISTORY_BARS - 1) * CHART_INTERVAL_30S
+    cutoff = history_start if last_trade_id is not None else bucket - CHART_30S_INITIAL_SECONDS
+    trades, reached_cutoff, overlaps = _fetch_chart_trade_pages(session, last_trade_id, cutoff)
+    if not trades:
+        return candles, last_trade_id
+    if not overlaps:
+        candles = {}
+        if not reached_cutoff:
+            # The oldest fetched bucket may be partial when the page limit is hit.
+            oldest = min(stamp for stamp, _, _ in trades.values())
+            cutoff = (int(oldest) // CHART_INTERVAL_30S + 1) * CHART_INTERVAL_30S
+            if not any(stamp >= cutoff for stamp, _, _ in trades.values()):
+                return {}, None
+    else:
+        candles = {stamp: bar.copy() for stamp, bar in candles.items() if stamp >= history_start}
+    for trade_id, (stamp, price, volume) in trades.items():
+        if stamp >= cutoff:
+            _record_chart_trade(candles, CHART_INTERVAL_30S, stamp, trade_id, price, volume)
+    return candles, max(trades)
+
+
+def _run_chart_30s_feed(snapshot, lock):
+    candles, last_trade_id = {}, None
+    with requests.Session() as session:
+        session.headers["User-Agent"] = "MacalyAlphaBot/4.6.1-chart"
+        while True:
+            try:
+                candles, last_trade_id = _refresh_chart_30s(session, candles, last_trade_id, time.time())
+                with lock:
+                    snapshot["candles"] = candles
+            except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                time.sleep(5)
+                continue
+            time.sleep(2)
+
+
+@st.cache_resource(validate=lambda feed: feed[2].is_alive())
+def _chart_30s_feed():
+    snapshot = {"candles": {}}
+    lock = threading.Lock()
+    worker = threading.Thread(target=_run_chart_30s_feed, args=(snapshot, lock),
+                              name="btc-chart-30s", daemon=True)
+    worker.start()
+    return snapshot, lock, worker
 
 
 def get_coinbase_whale_flow(flow_state=None):
@@ -1806,10 +1889,8 @@ def get_coinbase_whale_flow(flow_state=None):
         raise ValueError("Coinbase no devolvió operaciones recientes.")
 
     now = pd.Timestamp.now(tz="UTC").timestamp()
-    chart_candles = None
     if flow_state is None:
         flow_state = st.session_state
-        chart_candles = flow_state.setdefault("coinbase_chart_30s", {})
     tape = flow_state.setdefault("whale_flow_tape", [])
     seen = flow_state.setdefault("whale_seen_ids", {})
 
@@ -1833,16 +1914,9 @@ def get_coinbase_whale_flow(flow_state=None):
             if notional > 0 and aggressor:
                 tape.append({"id": trade_id, "t": t, "notional": notional, "size": size, "side": aggressor})
                 seen[trade_id] = t
-                if chart_candles is not None and trade_id.isdecimal():
-                    _record_chart_trade(chart_candles, CHART_INTERVAL_30S, t, trade_id, price, size)
         except Exception:
             continue
 
-    if chart_candles is not None:
-        cutoff = int(now) // CHART_INTERVAL_30S * CHART_INTERVAL_30S - 179 * CHART_INTERVAL_30S
-        for bucket in tuple(chart_candles):
-            if bucket < cutoff:
-                del chart_candles[bucket]
     tape[:] = [x for x in tape if 0 <= now - x["t"] <= 75]
     for k in [k for k, t in seen.items() if now - t > 90]:
         seen.pop(k, None)
@@ -3670,9 +3744,14 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
     intervals = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240}
     now = pd.Timestamp.now(tz="UTC")
     price = float(live_price) if live_price is not None else None
+    chart_trade_age = None
     if timeframe == "30s":
-        trades = st.session_state.get("coinbase_chart_30s", {})
+        snapshot, lock, _ = _chart_30s_feed()
+        with lock:
+            trades = snapshot["candles"]
         frame = _observed_chart_frame(trades, CHART_INTERVAL_30S, now)
+        if trades:
+            chart_trade_age = max(0, now.timestamp() - trades[max(trades)]["last"][0])
     else:
         minutes = intervals[timeframe]
         frame = df.copy().sort_values("time").drop_duplicates("time")
@@ -3741,7 +3820,8 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
                      "activity": activity, "threshold": threshold},
             "mom3": sig.get("mom3"), "mom5": sig.get("mom5"), "mom15": sig.get("mom15"),
             "updated": now.strftime("%H:%M:%S UTC"),
-            "age": max(0, stamp-rows[-1]["t"]) if rows else None}
+            "age": (chart_trade_age if timeframe == "30s"
+                    else max(0, stamp-rows[-1]["t"]) if rows else None)}
 
 def render_neon_chart(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
     payload = _neon_payload(df, live_price, target, active, timeframe, sig, whale, market, round_df)
@@ -3843,7 +3923,8 @@ let toggles=Object.assign({ema9:true,ema21:true,vwap:true,volume:true,rsi:true,}
 function persist(){try{localStorage.setItem('btc-neon-panel-v1',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
 for(const name of ['whale','momentum']){$(name).open=!!saved[name];$(name).addEventListener('toggle',persist)}
 function refreshLabels(){
-$('subtitle').textContent=D.timeframe.toUpperCase()+' · '+(D.candle_source||'COINBASE')+' · BTC SIGNAL';$('price').textContent=usd(D.price);$('live').textContent=D.price==null?'● SIN COTIZACIÓN':'● PRECIO RECIBIDO';$('model').textContent=fmt(D.signal==='UP'?D.up:D.signal==='DOWN'?D.down:Math.max(D.up,D.down),1)+'%';$('status').textContent=D.rows.length?'DATOS RECIBIDOS':'SIN VELAS';$('updated').textContent='Actualizado '+D.updated;$('viewtf').textContent=D.timeframe+' · VELAS REALES';
+$('subtitle').textContent=D.timeframe.toUpperCase()+' · '+(D.candle_source||'COINBASE')+' · BTC SIGNAL';$('price').textContent=usd(D.price);$('live').textContent=D.price==null?'● SIN COTIZACIÓN':'● PRECIO RECIBIDO';$('model').textContent=fmt(D.signal==='UP'?D.up:D.signal==='DOWN'?D.down:Math.max(D.up,D.down),1)+'%';$('status').textContent=D.rows.length?'DATOS RECIBIDOS':'SIN VELAS';$('updated').textContent='Actualizado '+D.updated;
+$('viewtf').textContent=D.timeframe+' · '+(D.timeframe==='30s'&&(!D.rows.length||D.age>35)?(D.rows.length?'DATOS ATRASADOS':'CARGANDO VELAS'):'VELAS REALES');
 const F=D.flow,total=F.buy+F.sell,known=F.ok;
 $('watch').textContent=!known?'SIN DATOS DE FLUJO':total===0?'ESPERANDO OPERACIONES':F.direction==='NEUTRAL'?'FLUJO EQUILIBRADO':'WATCH '+F.direction;
 for(const [id,value] of [['buy',F.buy],['sell',F.sell],['buytotal',F.buy],['selltotal',F.sell]])$(id).textContent=known?compact(value):'—';
