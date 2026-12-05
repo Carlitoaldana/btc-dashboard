@@ -2401,7 +2401,8 @@ def _entry_route_checks(sig, seconds_left):
                               else (label, ok) for label, ok in checks]
                     name += " + UT"
             checks = checks+[("Fuera de la zona de ruido",noise_ok),
-                            ("Distancia al target y tiempo respaldan la dirección",target_ok)]
+                            ("Distancia al target y tiempo respaldan la dirección",target_ok),
+                            ("UT vigente a favor", sig.get("ut_direction") == side)]
             sides[side].append({"name":name,"checks":checks,"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
                                 "total":len(checks),"complete":all(bool(ok) for _,ok in checks)})
     return {"valid":True,"sides":sides,"noise_ok":noise_ok}
@@ -2635,11 +2636,10 @@ def _direction_evidence(signal):
 
 
 def _direction_consistent(candidate, signal):
-    """Require one supporting vote for a qualified route."""
+    """Confirm a qualified route only when the current UT direction agrees."""
     if candidate not in ("UP", "DOWN") or not signal or signal.get("data_valid") is False:
         return False
-    return (candidate == signal.get("ut_direction")
-            or candidate in _direction_evidence(signal).values())
+    return candidate == signal.get("ut_direction")
 
 
 def _round_opening_crosscheck(state, candidate, signal, market, now):
@@ -3731,13 +3731,9 @@ def _round_ut_direction(df, live_price, market):
         frame.at[idx, "close"] = live_price
         frame.at[idx, "high"] = max(frame.at[idx, "high"], live_price)
         frame.at[idx, "low"] = min(frame.at[idx, "low"], live_price)
+    # The latest UT direction carries across market rounds until the UT flips.
     markers = _chart_ut_markers(frame)
-    if not markers:
-        return None
-    marker = markers[-1]
-    if marker["time"] >= opened.timestamp():
-        return marker["direction"]
-    return None
+    return markers[-1]["direction"] if markers else None
 
 
 def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
@@ -4993,9 +4989,9 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
 
 def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=None):
     before = dict(state)
-    if state.get("signal_engine_revision") != "unified_evidence_v11_single_confirmation":
+    if state.get("signal_engine_revision") != "unified_evidence_v12_ut_required":
         # Migrate state without deleting the already confirmed direction.
-        state["signal_engine_revision"] = "unified_evidence_v11_single_confirmation"
+        state["signal_engine_revision"] = "unified_evidence_v12_ut_required"
         state.update(pending_direction=None, pending_count=0,
                      pending_since=None, pending_last_at=None,
                      pending_price_source=None)
