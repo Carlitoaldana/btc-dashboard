@@ -32,6 +32,7 @@ st.set_page_config(
 NEW_ROUND_WAIT = 8
 NEW_ENTRY_LOCK = 75
 
+SIGNAL_CONFIRM_INTERVAL = 2.0
 # Edad máxima de la lectura en vivo para la primera señal.
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
