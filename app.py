@@ -3752,11 +3752,18 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
         minutes = intervals[timeframe]
         frame = df.copy().sort_values("time").drop_duplicates("time")
         frame["time"] = pd.to_datetime(frame["time"], utc=True)
+        # Skip empty price buckets before calculating the chart-only indicators.
+        # A flat candle with trades is valid and stays in the series.
+        prices = frame[["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
+        volume = pd.to_numeric(frame["volume"], errors="coerce")
+        empty_bucket = volume.eq(0) & prices.eq(prices["close"], axis=0).all(axis=1)
+        frame = frame.loc[~empty_bucket].copy()
         if timeframe in ("3m", "5m", "4h"):
             frame = frame.set_index("time").resample(f"{minutes}min").agg(
                 {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
             ).dropna().reset_index()
-        if price is not None and len(frame) and frame.iloc[-1]["time"] == now.floor(f"{minutes}min"):
+        if (price is not None and df.attrs.get("candle_source", "COINBASE") == "COINBASE"
+                and len(frame) and frame.iloc[-1]["time"] == now.floor(f"{minutes}min")):
             idx = frame.index[-1]
             frame.loc[idx, "close"] = price
             frame.loc[idx, "high"] = max(float(frame.loc[idx, "high"]), price)
