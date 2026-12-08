@@ -3736,6 +3736,35 @@ def _round_ut_direction(df, live_price, market):
     return markers[-1]["direction"] if markers else None
 
 
+def _chart_last_trade_age(frame, now):
+    traded = frame.loc[pd.to_numeric(frame["volume"], errors="coerce").gt(0), "time"]
+    if traded.empty:
+        return None
+    latest = pd.to_datetime(traded, utc=True, errors="coerce").max()
+    return max(0.0, (now - latest).total_seconds()) if pd.notna(latest) else None
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _neon_kraken_backup():
+    try:
+        return _fetch_btc_candle_source("KRAKEN", datetime.now(timezone.utc))
+    except Exception:
+        return None
+
+
+def _neon_minute_history(primary):
+    now = pd.Timestamp.now(tz="UTC")
+    age = _chart_last_trade_age(primary, now)
+    if (age is not None and age <= 120) or primary.attrs.get("candle_source") == "KRAKEN":
+        return primary
+    backup = _neon_kraken_backup()
+    if backup is not None:
+        backup_age = _chart_last_trade_age(backup, now)
+        if backup_age is not None and backup_age <= 120:
+            return backup
+    return primary
+
+
 def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
     intervals = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240}
     now = pd.Timestamp.now(tz="UTC")
@@ -3758,6 +3787,8 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
         volume = pd.to_numeric(frame["volume"], errors="coerce")
         empty_bucket = volume.eq(0) & prices.eq(prices["close"], axis=0).all(axis=1)
         frame = frame.loc[~empty_bucket].copy()
+        if timeframe in ("1m", "3m", "5m"):
+            chart_trade_age = _chart_last_trade_age(frame, now)
         if timeframe in ("3m", "5m", "4h"):
             frame = frame.set_index("time").resample(f"{minutes}min").agg(
                 {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
@@ -3823,7 +3854,7 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
                      "activity": activity, "threshold": threshold},
             "mom3": sig.get("mom3"), "mom5": sig.get("mom5"), "mom15": sig.get("mom15"),
             "updated": now.strftime("%H:%M:%S UTC"),
-            "age": (chart_trade_age if timeframe == "30s"
+            "age": (chart_trade_age if timeframe in ("30s", "1m", "3m", "5m")
                     else max(0, stamp-rows[-1]["t"]) if rows else None)}
 
 def render_neon_chart(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
@@ -3925,9 +3956,17 @@ let saved={};try{saved=JSON.parse(localStorage.getItem('btc-neon-panel-v1')||'{}
 let toggles=Object.assign({ema9:true,ema21:true,vwap:true,volume:true,rsi:true,},saved.toggles),visible=saved.visible||32,offset=saved.offset||0,pricePan=Number.isFinite(saved.pricePan)?saved.pricePan:0;
 function persist(){try{localStorage.setItem('btc-neon-panel-v1',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
 for(const name of ['whale','momentum']){$(name).open=!!saved[name];$(name).addEventListener('toggle',persist)}
+let lastChartUpdate=performance.now();
+function refreshChartAge(){
+ const maxAge={'30s':35,'1m':120,'3m':120,'5m':120}[D.timeframe];
+ const elapsed=(performance.now()-lastChartUpdate)/1000;
+ const chartState=!D.rows.length?'CARGANDO VELAS':
+   maxAge&&(D.age==null||D.age+elapsed>maxAge)?'VELAS ATRASADAS':'VELAS REALES';
+ $('viewtf').textContent=D.timeframe+' · '+chartState+(D.candle_source==='KRAKEN'?' · KRAKEN':'');
+}
 function refreshLabels(){
+refreshChartAge();
 $('subtitle').textContent=D.timeframe.toUpperCase()+' · '+(D.candle_source||'COINBASE')+' · BTC SIGNAL';$('price').textContent=usd(D.price);$('live').textContent=D.price==null?'● SIN COTIZACIÓN':'● PRECIO RECIBIDO';$('model').textContent=fmt(D.signal==='UP'?D.up:D.signal==='DOWN'?D.down:Math.max(D.up,D.down),1)+'%';$('status').textContent=D.rows.length?'DATOS RECIBIDOS':'SIN VELAS';$('updated').textContent='Actualizado '+D.updated;
-$('viewtf').textContent=D.timeframe+' · '+(D.timeframe==='30s'&&(!D.rows.length||D.age>35)?(D.rows.length?'DATOS ATRASADOS':'CARGANDO VELAS'):'VELAS REALES');
 const F=D.flow,total=F.buy+F.sell,known=F.ok;
 $('watch').textContent=!known?'SIN DATOS DE FLUJO':total===0?'ESPERANDO OPERACIONES':F.direction==='NEUTRAL'?'FLUJO EQUILIBRADO':'WATCH '+F.direction;
 for(const [id,value] of [['buy',F.buy],['sell',F.sell],['buytotal',F.buy],['selltotal',F.sell]])$(id).textContent=known?compact(value):'—';
@@ -4117,7 +4156,7 @@ window.addEventListener('message',function(event){
  if(!next||!Array.isArray(next.rows))return;
  const previous=D;
  const sameTimeframe=previous.timeframe===next.timeframe;
- D=next;refreshLabels();
+ D=next;lastChartUpdate=performance.now();refreshLabels();
  if(!initChart())return;
  if(!sameTimeframe){
   lwChart.timeScale().applyOptions({secondsVisible:next.timeframe==='30s'});
@@ -4128,6 +4167,7 @@ window.addEventListener('message',function(event){
  redrawData(true);
 });
 draw();
+setInterval(refreshChartAge,1000);
 </script></html>'''
 
 
@@ -4721,19 +4761,19 @@ def live_dashboard():
             selection_mode="single", width="stretch",
         )
         try:
-            chart_df = btc_df if chart_timeframe in ("30s", "1m", "3m", "5m") else _neon_chart_history(chart_timeframe)
-            chart_html = render_neon_chart(
-                chart_df, coinbase_live_price if coinbase_live_ok else None,
-                target, active, chart_timeframe, sig, whale, market, btc_df,
-            )
-            # Keep the chart in its permanent host outside this 2-second fragment.
-            # Send only new JSON payload; never recreate the iframe on each refresh.
+            if chart_timeframe == "30s":
+                chart_df = btc_df
+            elif chart_timeframe in ("1m", "3m", "5m"):
+                chart_df = _neon_minute_history(btc_df)
+            else:
+                chart_df = _neon_chart_history(chart_timeframe)
             chart_payload = _neon_payload(
                 chart_df, coinbase_live_price if coinbase_live_ok else None,
                 target, active, chart_timeframe, sig, whale, market, btc_df,
             )
-            st.session_state["_alpha_chart_html_initial"] = chart_html
+            # The iframe preserves its controls and receives the same payload as its initial render.
             payload_script = json.dumps(chart_payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
+            st.session_state["_alpha_chart_html_initial"] = _NEON_HTML.replace("__PAYLOAD__", payload_script)
             st.html(
                 "<script>window.__alphaNextChart=" + payload_script + ";"
                 "if(window.__alphaPushChart)window.__alphaPushChart(window.__alphaNextChart);</script>",
