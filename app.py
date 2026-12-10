@@ -2091,7 +2091,7 @@ def extract_kalshi_btc_price(data):
     return None
 
 
-def get_kalshi_signal_data(market):
+def get_kalshi_btc_reading(market):
     event_ticker = get_event_ticker_from_market(market)
     if not event_ticker:
         raise ValueError("La ronda no entregó event_ticker.")
@@ -2105,6 +2105,11 @@ def get_kalshi_signal_data(market):
     details = data.get("live_data", data).get("details", {})
     if details.get("event_ticker") != event_ticker or details.get("coin") != "BTC":
         raise ValueError("Kalshi no devolvió datos BTC de la ronda activa.")
+    return details, float(price)
+
+
+def get_kalshi_signal_data(market, reading=None):
+    details, price = get_kalshi_btc_reading(market) if reading is None else reading
     candles = details.get("candlesticks", {}).get("1M") or []
     frame = pd.DataFrame(candles).reindex(columns=["open_ts_ms", "open", "high", "low", "close"])
     frame["time"] = pd.to_numeric(frame.pop("open_ts_ms"), errors="coerce") / 1000
@@ -2921,7 +2926,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "continuous_history_kalshi_index_v2"
+BACKGROUND_DATA_REVISION = "continuous_history_kalshi_index_v3"
 
 
 def _background_get_market():
@@ -4232,12 +4237,11 @@ def render_signal_requirements(sig, round_signal, market, seconds_left, now=None
     return '<style>.sq-box{margin:12px 0;padding:18px;border:1px solid #23685e;border-radius:18px;background:linear-gradient(125deg,#0c2026,#0a151e);color:#eef5f8}.sq-title{font-size:11px;font-weight:800;letter-spacing:1.5px;color:#8ca1ab}.sq-number{font-size:38px;font-weight:900;margin:14px 0;line-height:1.1}.sq-number small{font-size:20px;color:#81949f}.sq-bars{display:flex;gap:7px;margin:14px 0}.sq-bars .sq-item{flex:1;min-width:0;text-align:center}.sq-bars i{display:block;height:7px;width:100%;background:#1d3038;border-radius:9px}.sq-bars .sq-item span{display:block;margin-top:7px;font-size:9px;line-height:1.25;color:#a5b6be;overflow-wrap:anywhere}.sq-bars .sq-on{background:#00dfb5;box-shadow:0 0 10px #00dfb54d}.sq-note{font-size:11px;color:#a5b6be}.sq-down .sq-bars .sq-on{background:#e64b4b;box-shadow:0 0 10px #e64b4b4d}</style><section class="sq-box' + (' sq-down' if side == 'DOWN' else '') + '"><div class="sq-title">' + label + '</div><div class="sq-number">' + number + '</div><div class="sq-bars">' + bars + '</div><div class="sq-note">' + note + '</div></section>'
 
 
-def _recent_dashboard_snapshot(snapshot, ticker, target, seconds_left, now):
+def _round_dashboard_snapshot(snapshot, ticker, target, seconds_left):
     if (not snapshot or ticker == "--" or seconds_left is None or seconds_left <= 0
             or snapshot["ticker"] != ticker or snapshot["target"] != target):
         return None
-    age = now - snapshot["observed_at"]
-    return snapshot if 0 <= age <= SIGNAL_CONFIRM_MAX_GAP else None
+    return snapshot
 
 
 @st.fragment(run_every="2s")
@@ -4259,12 +4263,14 @@ def live_dashboard():
 
     if market:
         try:
-            btc_df, live_btc_price = get_kalshi_signal_data(market)
+            reading = get_kalshi_btc_reading(market)
+            live_btc_price = reading[1]
+            btc_df, _ = get_kalshi_signal_data(market, reading)
         except Exception as error:
             btc_error = str(error)
 
     btc_ok = btc_df is not None
-    source = "KALSHI LIVE" if btc_ok else "SIN DATOS"
+    source = "KALSHI LIVE" if live_btc_price is not None else "SIN DATOS"
 
     if market:
         ticker = market.get("ticker", "--")
@@ -4347,8 +4353,8 @@ def live_dashboard():
             "reader_label": reader_percent_label,
         }
     elif not btc_ok:
-        panel_snapshot = _recent_dashboard_snapshot(
-            st.session_state.get(snapshot_key), ticker, target, seconds_left, time.time(),
+        panel_snapshot = _round_dashboard_snapshot(
+            st.session_state.get(snapshot_key), ticker, target, seconds_left,
         )
         if panel_snapshot:
             # Solo se reutiliza para dibujar. El motor ya procesó la lectura inválida.
@@ -4397,11 +4403,19 @@ def live_dashboard():
             sig["up_probability"], sig["down_probability"]
         )
 
-    btc_price_text = f'${sig["price"]:,.0f}' if btc_ok or panel_snapshot else "—"
+    display_price = live_btc_price
+    if display_price is None and panel_snapshot:
+        display_price = panel_snapshot["signal"]["price"]
+    btc_price_text = f'${display_price:,.0f}' if display_price is not None else "—"
     waiting_label = panel_snapshot["label"] if panel_snapshot else round_signal["signal"]
+    snapshot_old = panel_snapshot and time.time() - panel_snapshot["observed_at"] > LIVE_PRICE_MAX_AGE
+    if snapshot_old:
+        hero_status = "ÚLTIMA LECTURA"
+    else:
+        hero_status = f"APOYO DEL MOTOR {confidence}%" if active in ("UP", "DOWN") else waiting_label
 
-    distance = sig["distance"]
-    distance_pct = sig.get("distance_pct")
+    distance = display_price - target if display_price is not None and target is not None else None
+    distance_pct = distance / target * 100 if distance is not None else None
     up = int(sig["up_probability"])
     down = int(sig["down_probability"])
     target_text = f"${target:,.0f}" if target is not None else "--"
@@ -4625,7 +4639,7 @@ def live_dashboard():
 
   <section class="rhero {'waiting' if active not in ('UP','DOWN') else ''}" data-official-signal="{hero_word}">
     <div class="rsignal"><span class="cssarrow"></span><span>{hero_word}</span></div>
-    <div class="rconf">{'APOYO DEL MOTOR ' + str(confidence) + '%' if active in ('UP','DOWN') else waiting_label}</div>
+    <div class="rconf">{hero_status}</div>
   </section>
 
   {weakness_html}
