@@ -2091,7 +2091,7 @@ def extract_kalshi_btc_price(data):
     return None
 
 
-def get_kalshi_btc_reading(market):
+def get_kalshi_live_btc(market):
     event_ticker = get_event_ticker_from_market(market)
     if not event_ticker:
         raise ValueError("La ronda no entregó event_ticker.")
@@ -2102,43 +2102,7 @@ def get_kalshi_btc_reading(market):
     price = extract_kalshi_btc_price(data)
     if price is None:
         raise ValueError("Kalshi live respondió sin precio BTC válido.")
-    details = data.get("live_data", data).get("details", {})
-    if details.get("event_ticker") != event_ticker or details.get("coin") != "BTC":
-        raise ValueError("Kalshi no devolvió datos BTC de la ronda activa.")
-    return details, float(price)
-
-
-def get_kalshi_signal_data(market, reading=None):
-    details, price = get_kalshi_btc_reading(market) if reading is None else reading
-    candles = details.get("candlesticks", {}).get("1M") or []
-    frame = pd.DataFrame(candles).reindex(columns=["open_ts_ms", "open", "high", "low", "close"])
-    frame["time"] = pd.to_numeric(frame.pop("open_ts_ms"), errors="coerce") / 1000
-    # El índice no publica volumen de operaciones. Esta columna mantiene el formato OHLC.
-    frame["volume"] = 0.0
-    now = datetime.now(timezone.utc)
-    observed = _PRICE_OBSERVATIONS.values["KALSHI LIVE"]
-    bucket = pd.to_datetime(observed, unit="s", utc=True).floor("min")
-    bucket_start = bucket.timestamp()
-    # La serie de precios puede llegar antes que la primera vela del minuto.
-    # Completar solo el minuto activo con observaciones reales del mismo índice.
-    if not frame.empty and not frame["time"].eq(bucket_start).any():
-        points = dict(_PRICE_OBSERVATIONS.kalshi_points)
-        prices = [points[stamp] for stamp in sorted(points) if bucket_start <= stamp <= observed]
-        if prices:
-            frame.loc[len(frame)] = {"time": bucket_start, "open": prices[0],
-                                     "high": max(prices), "low": min(prices),
-                                     "close": prices[-1], "volume": 0.0}
-    frame = _validate_btc_candle_frame(frame, now, "KALSHI LIVE")
-    frame = frame.loc[frame["time"] <= bucket].copy()
-    if len(frame) < 30 or frame.iloc[-1]["time"] != bucket:
-        raise ValueError("Kalshi no devolvió una vela actual para la última lectura BTC.")
-    idx = frame.index[-1]
-    frame.at[idx, "close"] = price
-    frame.at[idx, "high"] = max(frame.at[idx, "high"], price)
-    frame.at[idx, "low"] = min(frame.at[idx, "low"], price)
-    frame.attrs.update(latest_candle_at=bucket.isoformat(),
-                       candle_age_seconds=(now - bucket.to_pydatetime()).total_seconds())
-    return frame, float(price)
+    return float(price)
 
 
 # =========================================================
@@ -2439,8 +2403,6 @@ def _entry_route_checks(sig, seconds_left):
             checks = checks+[("Fuera de la zona de ruido",noise_ok),
                             ("Distancia al target y tiempo respaldan la dirección",target_ok),
                             ("UT vigente a favor", sig.get("ut_direction") == side)]
-            if sig.get("index_reference"):
-                checks = [(label.replace("VWAP", "media móvil del índice"), ok) for label, ok in checks]
             sides[side].append({"name":name,"checks":checks,"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
                                 "total":len(checks),"complete":all(bool(ok) for _,ok in checks)})
     return {"valid":True,"sides":sides,"noise_ok":noise_ok}
@@ -2465,16 +2427,10 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     atr=float(l1["atr"]) if pd.notna(l1["atr"]) and l1["atr"]>0 else max(price*.0005,1)
     distance=(price-target) if target is not None else None; distance_pct=(distance/target*100) if target else None
     target_atr=(distance/atr) if distance is not None else 0.0
-    is_index = df.attrs.get("candle_source") == "KALSHI LIVE"
-    if is_index:
-        recent = one.tail(60)
-        reference = float((recent["high"] + recent["low"] + recent["close"]).mean() / 3)
-    else:
-        reference = float(l1["vwap"]) if pd.notna(l1["vwap"]) else price
-    vwap_atr = (price-reference)/atr
+    vwap=float(l1["vwap"]) if pd.notna(l1["vwap"]) else price; vwap_atr=(price-vwap)/atr
     adx3 = float(l3["adx"]) if pd.notna(l3["adx"]) else 0.0
     adx5=float(l5["adx"]) if pd.notna(l5["adx"]) else 0.0; rsi1=float(l1["rsi"]); rsi3=float(l3["rsi"]); rsi5=float(l5["rsi"])
-    rvol=float(l1["vol_ratio"]) if pd.notna(l1["vol_ratio"]) else (0.0 if is_index else 1.0)
+    rvol=float(l1["vol_ratio"]) if pd.notna(l1["vol_ratio"]) else 1.0
     mom3=float(l1["mom3"]) if pd.notna(l1["mom3"]) else 0.0; mom5=float(l1["mom5"]) if pd.notna(l1["mom5"]) else 0.0; mom15=float(l1["mom15"]) if pd.notna(l1["mom15"]) else 0.0
     impulse = _internal_impulse_context(one, price, atr, mom3, mom15, rvol)
     # Evaluate all routes for both directions before choosing any candidate.
@@ -2487,8 +2443,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     route_input = {"ut_direction":ut_direction,"rsi":rsi1,"rsi3":rsi3,"adx3":adx3,"vwap_atr":vwap_atr,
         "macd1":float(l1["macd_hist"]),"macd3":float(l3["macd_hist"]),"vol_ratio":rvol,
         "mom3":mom3,"target_atr":target_atr,"distance":distance,
-        "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context,
-        "index_reference":is_index}
+        "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
     route_view = _entry_route_checks(route_input, seconds_left)
     eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
                 for side in ("UP","DOWN")}
@@ -2510,7 +2465,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
     momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
-    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":None if is_index else reference,"vwap_atr":vwap_atr,"index_reference":is_index,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
 
 def build_presignal(sig, seconds_left):
@@ -2926,11 +2881,36 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "continuous_history_kalshi_index_v3"
+BACKGROUND_DATA_REVISION = "continuous_history_ia_shadow_v7_active_market_discovery_recent_support_v1_candle_sources_v2_early_signal_v3_round_movement_ut_vote"
+_BACKGROUND_PRICE_SOURCE = threading.local()
 
+def _background_get_btc_data():
+    # Misma petición y misma comprobación de fechas para pantalla y fondo.
+    return get_btc_data()
 
 def _background_get_market():
     return get_kalshi_btc_market()
+
+def _background_get_live_price(market):
+    _BACKGROUND_PRICE_SOURCE.value = None
+    try:
+        if market:
+            price = get_kalshi_live_btc(market)
+            _BACKGROUND_PRICE_SOURCE.value = "KALSHI LIVE"
+            return float(price)
+    except Exception:
+        pass
+    response = requests.get(
+        "https://api.exchange.coinbase.com/products/BTC-USD/ticker",
+        headers={"User-Agent": "MacalyAlphaBot/4.6.1", "Cache-Control": "no-cache"},
+        params={"_": int(datetime.now(timezone.utc).timestamp())},
+        timeout=6,
+    )
+    response.raise_for_status()
+    data = response.json()
+    price = _valid_live_observation(data.get("price"), data.get("time"), "COINBASE")
+    _BACKGROUND_PRICE_SOURCE.value = "COINBASE"
+    return price
 
 # =========================================================
 # ALPHA AI SHADOW — observational only; NEVER alters UP/DOWN
@@ -2991,10 +2971,6 @@ def _shadow_capture(ticker, sig, state, seconds_left):
 
 def _background_update_state_without_coordinator(state, sig, market, seconds_left):
     now = datetime.now(timezone.utc)
-    if sig.get("data_valid") is False:
-        confirm_round_candidate(state, None, market, seconds_left, now, sig)
-        save_round_state(state)
-        return state
     price = float(sig.get("price", 0.0))
     target = get_target_from_market(market)
     if target is not None:
@@ -3010,6 +2986,7 @@ def _background_update_state_without_coordinator(state, sig, market, seconds_lef
     return state
 
 def _background_history_loop(stop_event=None):
+    flow_state = {}
     started = time.monotonic()
     active_ticker = None
     active_state = None
@@ -3032,13 +3009,21 @@ def _background_history_loop(stop_event=None):
                 active_state = restored or new_round_state(ticker, get_seconds_remaining(market))
             seconds_left = get_seconds_remaining(market)
             target = get_target_from_market(market)
+            live_price = _background_get_live_price(market)
+            btc_df = _background_get_btc_data()
             try:
-                btc_df, live_price = get_kalshi_signal_data(market)
-            except (ValueError, requests.RequestException) as exc:
-                sig = {"data_valid": False, "data_error": str(exc)}
-            else:
-                sig = build_signal(btc_df, target, seconds_left, live_price, "KALSHI LIVE",
-                                   market=market, ut_live_price=live_price)
+                background_whale = get_coinbase_whale_flow(flow_state)
+            except Exception:
+                background_whale = None
+            price_source = getattr(_BACKGROUND_PRICE_SOURCE, "value", None)
+            ut_price = live_price if price_source == "COINBASE" else None
+            if price_source == "KALSHI LIVE":
+                try:
+                    ut_price = get_btc_live_price()
+                except (requests.RequestException, ValueError):
+                    pass
+            sig = build_signal(btc_df, target, seconds_left, live_price, price_source,
+                               whale=background_whale, market=market, ut_live_price=ut_price)
             if stop_event and stop_event.is_set():
                 break
             active_state = _background_update_state(active_state, sig, market, seconds_left)
@@ -4237,19 +4222,20 @@ def render_signal_requirements(sig, round_signal, market, seconds_left, now=None
     return '<style>.sq-box{margin:12px 0;padding:18px;border:1px solid #23685e;border-radius:18px;background:linear-gradient(125deg,#0c2026,#0a151e);color:#eef5f8}.sq-title{font-size:11px;font-weight:800;letter-spacing:1.5px;color:#8ca1ab}.sq-number{font-size:38px;font-weight:900;margin:14px 0;line-height:1.1}.sq-number small{font-size:20px;color:#81949f}.sq-bars{display:flex;gap:7px;margin:14px 0}.sq-bars .sq-item{flex:1;min-width:0;text-align:center}.sq-bars i{display:block;height:7px;width:100%;background:#1d3038;border-radius:9px}.sq-bars .sq-item span{display:block;margin-top:7px;font-size:9px;line-height:1.25;color:#a5b6be;overflow-wrap:anywhere}.sq-bars .sq-on{background:#00dfb5;box-shadow:0 0 10px #00dfb54d}.sq-note{font-size:11px;color:#a5b6be}.sq-down .sq-bars .sq-on{background:#e64b4b;box-shadow:0 0 10px #e64b4b4d}</style><section class="sq-box' + (' sq-down' if side == 'DOWN' else '') + '"><div class="sq-title">' + label + '</div><div class="sq-number">' + number + '</div><div class="sq-bars">' + bars + '</div><div class="sq-note">' + note + '</div></section>'
 
 
-def _round_dashboard_snapshot(snapshot, ticker, target, seconds_left):
-    if (not snapshot or ticker == "--" or seconds_left is None or seconds_left <= 0
-            or snapshot["ticker"] != ticker or snapshot["target"] != target):
-        return None
-    return snapshot
-
-
 @st.fragment(run_every="2s")
 def live_dashboard():
     btc_error = ""
+    live_price_error = ""
     kalshi_error = ""
-    live_btc_price = None
-    btc_df = None
+    kalshi_live_error = ""
+
+    try:
+        btc_df = add_indicators(get_btc_data())
+        btc_ok = True
+    except Exception as error:
+        btc_ok = False
+        btc_error = str(error)
+        btc_df = None
 
     try:
         market = get_kalshi_btc_market()
@@ -4261,16 +4247,36 @@ def live_dashboard():
         kalshi_error = str(error)
         market = None
 
+    try:
+        coinbase_live_price = get_btc_live_price()
+        coinbase_live_ok = True
+    except Exception as error:
+        coinbase_live_ok = False
+        live_price_error = str(error)
+        coinbase_live_price = (
+            float(btc_df.iloc[-1]["close"]) if btc_ok else None
+        )
+
+    kalshi_live_price = None
+    kalshi_live_ok = False
+
     if market:
         try:
-            reading = get_kalshi_btc_reading(market)
-            live_btc_price = reading[1]
-            btc_df, _ = get_kalshi_signal_data(market, reading)
+            kalshi_live_price = get_kalshi_live_btc(market)
+            kalshi_live_ok = True
         except Exception as error:
-            btc_error = str(error)
+            kalshi_live_error = str(error)
 
-    btc_ok = btc_df is not None
-    source = "KALSHI LIVE" if live_btc_price is not None else "SIN DATOS"
+    if kalshi_live_price is not None:
+        live_btc_price = kalshi_live_price
+        source = "KALSHI LIVE"
+    else:
+        live_btc_price = coinbase_live_price
+        source = (
+            "COINBASE"
+            if coinbase_live_ok else
+            "COINBASE CANDLE" if live_btc_price is not None else "SIN DATOS"
+        )
 
     if market:
         ticker = market.get("ticker", "--")
@@ -4281,7 +4287,7 @@ def live_dashboard():
         target = None
         seconds_left = None
 
-    # El flujo de Coinbase solo alimenta el panel.
+    # Una sola lectura de Whale Flow por ciclo; la misma alimenta el panel.
     try:
         whale = get_coinbase_whale_flow()
     except Exception:
@@ -4289,8 +4295,8 @@ def live_dashboard():
 
     if btc_ok:
         sig = build_signal(
-            btc_df, target, seconds_left, live_btc_price, source,
-            market=market, ut_live_price=live_btc_price
+            btc_df, target, seconds_left, live_btc_price, source, whale=whale,
+            market=market, ut_live_price=coinbase_live_price if coinbase_live_ok else None
         )
     else:
         _TRACE_CONTEXT.build_id = None
@@ -4341,33 +4347,15 @@ def live_dashboard():
     # No se consulta por segunda vez ni modifica las confirmaciones temporales.
 
     state = round_signal.get("round_state")
-    current_sig = sig
-    active = state.get("active_direction") if state and btc_ok else None
-    panel_snapshot = None
-    snapshot_key = "_kalshi_dashboard_snapshot"
-    observed_at = sig.get("price_observed_at")
-    if btc_ok and observed_at is not None and ticker != "--" and seconds_left and seconds_left > 0:
-        st.session_state[snapshot_key] = {
-            "ticker": ticker, "target": target, "observed_at": observed_at, "signal": dict(sig),
-            "direction": active, "label": round_signal["signal"], "reader": dict(reader),
-            "reader_label": reader_percent_label,
-        }
-    elif not btc_ok:
-        panel_snapshot = _round_dashboard_snapshot(
-            st.session_state.get(snapshot_key), ticker, target, seconds_left,
-        )
-        if panel_snapshot:
-            # Solo se reutiliza para dibujar. El motor ya procesó la lectura inválida.
-            sig = panel_snapshot["signal"]
-            active = panel_snapshot["direction"]
-            reader = panel_snapshot["reader"]
-            reader_percent_label = panel_snapshot["reader_label"]
-        else:
-            st.session_state.pop(snapshot_key, None)
+    active = (
+        state.get("active_direction")
+        if state and btc_ok
+        else None
+    )
 
     whale_alert = (whale or {}).get("alert") or {}
     whale_event = None
-    if (btc_ok and active in ("UP", "DOWN") and state.get("ticker") == ticker
+    if (active in ("UP", "DOWN") and state.get("ticker") == ticker
             and seconds_left is not None and 0 < seconds_left <= 900
             and whale_alert.get("direction") == active):
         event_start = whale_alert.get("event_start")
@@ -4403,27 +4391,17 @@ def live_dashboard():
             sig["up_probability"], sig["down_probability"]
         )
 
-    display_price = live_btc_price
-    if display_price is None and panel_snapshot:
-        display_price = panel_snapshot["signal"]["price"]
-    btc_price_text = f'${display_price:,.0f}' if display_price is not None else "—"
-    waiting_label = panel_snapshot["label"] if panel_snapshot else round_signal["signal"]
-    snapshot_old = panel_snapshot and time.time() - panel_snapshot["observed_at"] > LIVE_PRICE_MAX_AGE
-    if snapshot_old:
-        hero_status = "ÚLTIMA LECTURA"
-    else:
-        hero_status = f"APOYO DEL MOTOR {confidence}%" if active in ("UP", "DOWN") else waiting_label
+    market_live = kalshi_ok and live_btc_price is not None
 
-    distance = display_price - target if display_price is not None and target is not None else None
-    distance_pct = distance / target * 100 if distance is not None else None
+    distance = sig["distance"]
+    distance_pct = sig.get("distance_pct")
     up = int(sig["up_probability"])
     down = int(sig["down_probability"])
     target_text = f"${target:,.0f}" if target is not None else "--"
     countdown = format_countdown(seconds_left)
 
     if distance is None:
-        distance_text = "--"
-        distance_sub = "SIN TARGET" if target is None else "SIN PRECIO ACTUAL"
+        distance_text, distance_sub = "--", "SIN TARGET"
         distance_color = "#94a3b8"
     else:
         distance_text = f"${abs(distance):,.0f}"
@@ -4540,7 +4518,7 @@ def live_dashboard():
         final_status = "RESULTADO OFICIAL PENDIENTE"
         final_note = "El precio mostrado al terminar no confirma la liquidación del contrato."
     final_distance_label = f"${abs(distance):,.0f}" if distance is not None else "—"
-    final_dist_pct_label = f"{abs(distance_pct):.2f}%" if distance_pct is not None else distance_sub
+    final_dist_pct_label = f"{abs(distance_pct):.2f}%" if distance_pct is not None else "SIN TARGET"
     final_panel = f'''<div class="finalclose">
       <div class="finalgrid">
         <div class="finalcard motion"><div class="finaltitle">▥ &nbsp; MOVIMIENTO ÚLTIMOS SEGUNDOS</div><div class="motionrow">
@@ -4639,7 +4617,7 @@ def live_dashboard():
 
   <section class="rhero {'waiting' if active not in ('UP','DOWN') else ''}" data-official-signal="{hero_word}">
     <div class="rsignal"><span class="cssarrow"></span><span>{hero_word}</span></div>
-    <div class="rconf">{hero_status}</div>
+    <div class="rconf">{'APOYO DEL MOTOR ' + str(confidence) + '%' if active in ('UP','DOWN') else round_signal["signal"]}</div>
   </section>
 
   {weakness_html}
@@ -4649,7 +4627,7 @@ def live_dashboard():
   <div class="rgrid">
     <div class="rcard keycard">
       <div class="bigicon btcicon">₿</div>
-      <div><div class="rlabel">BTC</div><div class="rvalue">{btc_price_text}</div>
+      <div><div class="rlabel">BTC</div><div class="rvalue">${sig["price"]:,.0f}</div>
       <div class="rdelta {'green' if sig["mom3"] >= 0 else 'red'}">{btc_delta}</div></div>
     </div>
     <div class="rcard keycard">
@@ -4702,12 +4680,8 @@ def live_dashboard():
         unsafe_allow_javascript=True,
     )
 
-    # El gráfico conserva sus cotizaciones aunque la señal esté esperando a Kalshi.
-    try:
-        chart_base_df = get_btc_data()
-    except Exception:
-        chart_base_df = None
-    if chart_base_df is not None:
+    # Panel neón: capa visual independiente. No altera el motor de señales.
+    if btc_ok:
         # Selector de temporalidad: mismo acabado dorado y franjas que las tarjetas.
         # Mantener el control nativo para preservar el estado y el ancho distribuido.
         st.markdown("""
@@ -4788,17 +4762,14 @@ def live_dashboard():
         )
         try:
             if chart_timeframe == "30s":
-                chart_df = chart_base_df
+                chart_df = btc_df
             elif chart_timeframe in ("1m", "3m", "5m"):
-                chart_df = _neon_minute_history(chart_base_df)
+                chart_df = _neon_minute_history(btc_df)
             else:
                 chart_df = _neon_chart_history(chart_timeframe)
-            try:
-                chart_live_price = get_btc_live_price()
-            except Exception:
-                chart_live_price = None
             chart_payload = _neon_payload(
-                chart_df, chart_live_price, target, active, chart_timeframe, sig, whale, market, chart_base_df,
+                chart_df, coinbase_live_price if coinbase_live_ok else None,
+                target, active, chart_timeframe, sig, whale, market, btc_df,
             )
             # The iframe preserves its controls and receives the same payload as its initial render.
             payload_script = json.dumps(chart_payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
@@ -4815,8 +4786,14 @@ def live_dashboard():
         st.warning(
             "Kalshi está conectado, pero esta ronda no entregó un target numérico."
         )
-    if btc_error and not panel_snapshot:
-        st.warning("Esperando datos BTC de Kalshi. " + btc_error)
+    if btc_error:
+        st.error("Error de velas BTC/USD: " + btc_error)
+    if live_price_error and live_btc_price is None:
+        st.warning("Coinbase live: " + live_price_error)
+    if kalshi_live_error and coinbase_live_price is not None:
+        st.warning(
+            "Kalshi BTC live falló temporalmente; usando Coinbase."
+        )
     if kalshi_error:
         if market and market.get("_round_refresh_error"):
             st.warning("Kalshi no pudo refrescar: se conserva el target verificado de esta ronda y se reintentará. Cotización de contrato no disponible.")
@@ -4825,7 +4802,7 @@ def live_dashboard():
 
 
     st.session_state['_recent_alert_context'] = {
-        'state': copy.deepcopy(state), 'signal': dict(current_sig),
+        'state': copy.deepcopy(state), 'signal': dict(sig),
         'market': dict(market) if market else None,
         'updated_at': datetime.now(timezone.utc).isoformat(),
     }
