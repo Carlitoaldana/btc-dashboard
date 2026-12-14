@@ -5594,6 +5594,17 @@ def titan_snapshot():
     valid=valid and total>0
     return dict(book=book or {},valid=valid,flow=imbalance,ofi=ofi,buy=buy,sell=sell,move=movement,error=error, samples=recent)
 
+def titan_settlement_score(distance, atr, seconds_left, flow_score):
+    # Heuristic directional score, not a calibrated probability.
+    if distance is None or seconds_left is None or seconds_left <= 0:
+        return 0.0
+    minutes = max(float(seconds_left) / 60.0, 1.0 / 60.0)
+    scale = max(float(atr), 0.01) * math.sqrt(minutes)
+    # Bound the extrapolated impact of short-lived order flow.
+    drift = 0.55 * scale * float(np.clip(flow_score, -1, 1))
+    return math.tanh((float(distance) + drift) / scale)
+
+
 def build_signal(df,target,seconds_left,live_price=None,price_source=None,whale=None,*,market=None,ut_live_price=None):
     _TRACE_CONTEXT.build_id=None;_TRACE_CONTEXT.build_payload=None
     m=titan_snapshot(); book=m["book"]
@@ -5602,16 +5613,21 @@ def build_signal(df,target,seconds_left,live_price=None,price_source=None,whale=
     atr=float(row["atr"]); atr=atr if np.isfinite(atr) and atr>0 else max(price*.0005,1)
     distance=price-target if target else None
     score=.34*m["flow"]+.28*m["ofi"]+.20*book.get("imbalance",0)+.10*book.get("micro",0)+.08*math.tanh(m["move"]/atr)
-    # The target position is relevant to the binary settlement, not just the next tick.
-    if distance is not None: score=.75*score+.25*math.tanh(distance/(atr*2))
+    flow_score=score
+    score=titan_settlement_score(distance,atr,seconds_left,flow_score)
     observed=getattr(_PRICE_OBSERVATIONS,"values",{}).get(price_source)
     valid=bool(m["valid"] and target and observed and time.time()-observed<=LIVE_PRICE_MAX_AGE and seconds_left is not None and seconds_left>0)
+    current_direction=None
+    if valid:
+        if score>=.19: current_direction="UP"
+        elif score<=-.19: current_direction="DOWN"
+    # Only the original early-round window can register a historical signal.
     candidate=None
     if valid and 720<=seconds_left<=892:
-        if score>=.19 and m["flow"]>0 and m["ofi"]>0: candidate="UP"
-        elif score<=-.19 and m["flow"]<0 and m["ofi"]<0: candidate="DOWN"
+        if current_direction=="UP" and m["flow"]>0 and m["ofi"]>0: candidate="UP"
+        elif current_direction=="DOWN" and m["flow"]<0 and m["ofi"]<0: candidate="DOWN"
     strength=round(50+50*float(np.clip(score,-1,1)))
-    return dict(price=price,candle_price=float(row["close"]),candidate=candidate,quality="MICROESTRUCTURA",data_valid=valid,price_source=price_source,price_observed_at=observed,final_score=score*10,technical_score=score*10,target_score=(distance or 0)/atr,distance=distance,distance_pct=distance/target*100 if target else None,momentum="ALCISTA" if score>0 else "BAJISTA",up_probability=strength,down_probability=100-strength,atr=atr,mom3=0,mom5=0,mom15=0,rsi=50,vol_ratio=0,ema="N/A",titan=m)
+    return dict(price=price,candle_price=float(row["close"]),candidate=candidate,quality="MICROESTRUCTURA",current_direction=current_direction,data_valid=valid,price_source=price_source,price_observed_at=observed,final_score=score*10,technical_score=score*10,target_score=(distance or 0)/atr,distance=distance,distance_pct=distance/target*100 if target else None,momentum="ALCISTA" if score>0 else "BAJISTA",up_probability=strength,down_probability=100-strength,atr=atr,mom3=0,mom5=0,mom15=0,rsi=50,vol_ratio=0,ema="N/A",titan=m)
 
 def confirm_round_candidate(state,candidate,market,seconds_left,now,signal=None):
     if not market or seconds_left is None: return
@@ -5664,7 +5680,7 @@ def titan_dashboard():
         result=process_round_signal(market.get("ticker"),sig,market,left)
         state=result.get("round_state") or {}
     else: state={}
-    side=state.get("first_direction") or "SIN SEÑAL"
+    side=(sig.get("current_direction") if sig.get("data_valid") else None) or "SIN SEÑAL"
     score=sig.get("up_probability") if sig.get("data_valid") else None
     strength=max(score,100-score) if score is not None else None
     yes=get_yes_ask(market);no=get_no_ask(market)
