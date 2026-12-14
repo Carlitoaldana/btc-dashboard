@@ -2882,7 +2882,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "titan_microstructure_v1"
+BACKGROUND_DATA_REVISION = "titan_microstructure_v2"
 _BACKGROUND_PRICE_SOURCE = threading.local()
 
 def _background_get_btc_data():
@@ -5616,34 +5616,76 @@ def build_signal(df,target,seconds_left,live_price=None,price_source=None,whale=
     flow_score=score
     score=titan_settlement_score(distance,atr,seconds_left,flow_score)
     observed=getattr(_PRICE_OBSERVATIONS,"values",{}).get(price_source)
-    valid=bool(m["valid"] and target and observed and time.time()-observed<=LIVE_PRICE_MAX_AGE and seconds_left is not None and seconds_left>0)
-    current_direction=None
-    if valid:
-        if score>=.19: current_direction="UP"
-        elif score<=-.19: current_direction="DOWN"
-    # Only the original early-round window can register a historical signal.
-    candidate=None
-    if valid and 720<=seconds_left<=892:
-        if current_direction=="UP" and m["flow"]>0 and m["ofi"]>0: candidate="UP"
-        elif current_direction=="DOWN" and m["flow"]<0 and m["ofi"]<0: candidate="DOWN"
-    strength=round(50+50*float(np.clip(score,-1,1)))
-    return dict(price=price,candle_price=float(row["close"]),candidate=candidate,quality="MICROESTRUCTURA",current_direction=current_direction,data_valid=valid,price_source=price_source,price_observed_at=observed,final_score=score*10,technical_score=score*10,target_score=(distance or 0)/atr,distance=distance,distance_pct=distance/target*100 if target else None,momentum="ALCISTA" if score>0 else "BAJISTA",up_probability=strength,down_probability=100-strength,atr=atr,mom3=0,mom5=0,mom15=0,rsi=50,vol_ratio=0,ema="N/A",titan=m)
+    valid = bool(
+        m["valid"] and target and observed
+        and -5 <= time.time() - observed <= LIVE_PRICE_MAX_AGE
+        and seconds_left is not None and seconds_left > 0
+    )
+    candidate = None
+    if valid and abs(score) >= 0.19:
+        candidate = "UP" if score > 0 else "DOWN"
+    strength = round(50 + 50 * float(np.clip(score, -1, 1)))
+    return dict(price=price,candle_price=float(row["close"]),candidate=candidate,quality="MICROESTRUCTURA",current_direction=candidate,data_valid=valid,price_source=price_source,price_observed_at=observed,final_score=score*10,technical_score=score*10,target_score=(distance or 0)/atr,distance=distance,distance_pct=distance/target*100 if target else None,momentum="ALCISTA" if score>0 else "BAJISTA",up_probability=strength,down_probability=100-strength,atr=atr,mom3=0,mom5=0,mom15=0,rsi=50,vol_ratio=0,ema="N/A",titan=m)
 
-def confirm_round_candidate(state,candidate,market,seconds_left,now,signal=None):
-    if not market or seconds_left is None: return
-    actual=get_seconds_remaining(market)
-    if actual is None or actual<=0: state["active_direction"]=None;return
-    if state.get("first_direction") in ("UP","DOWN"): return
-    if not signal or not signal.get("data_valid") or candidate not in ("UP","DOWN") or not 720<=actual<=892:
-        state.update(pending_direction=None,pending_since=None,pending_count=0);return
-    if state.get("pending_direction")!=candidate:
-        state.update(pending_direction=candidate,pending_since=now.isoformat(),pending_count=1);return
-    since=state.get("pending_since")
-    if isinstance(since,str):
-        try: since=datetime.fromisoformat(since)
-        except ValueError: since=None
-    if not since or (now-since).total_seconds()<2:return
-    state.update(first_direction=candidate,active_direction=candidate,active_since=now,first_signal_time=now,first_signal_seconds=actual,first_signal_price=get_yes_ask(market) if candidate=="UP" else get_no_ask(market),pending_direction=None,pending_since=None,pending_count=0)
+
+def _reset_titan_pending(state):
+    state.update(pending_direction=None, pending_since=None, pending_count=0)
+
+
+def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=None):
+    """Confirma con muestras nuevas del libro y guarda la primera señal de la ronda."""
+    if state.get("signal_engine_revision") != BACKGROUND_DATA_REVISION:
+        state.update(signal_engine_revision=BACKGROUND_DATA_REVISION,
+                     active_direction=None, active_since=None, titan_last_sample_at=None)
+        _reset_titan_pending(state)
+
+    actual = get_seconds_remaining(market)
+    if actual is None or actual <= 0 or (seconds_left is not None and seconds_left <= 0):
+        state.update(active_direction=None, active_since=None)
+        _reset_titan_pending(state)
+        return
+
+    now_ts = now.timestamp()
+    previous = state.get("titan_last_sample_at")
+    if previous is not None and now_ts - previous > SIGNAL_CONFIRM_MAX_GAP:
+        state.update(active_direction=None, active_since=None)
+        _reset_titan_pending(state)
+
+    if not signal or not signal.get("data_valid"):
+        _reset_titan_pending(state)
+        return
+
+    book = signal["titan"]["book"]
+    sample_at = book["at"]
+    if not 0 <= now_ts - sample_at <= SIGNAL_CONFIRM_MAX_GAP:
+        _reset_titan_pending(state)
+        return
+    if previous is not None and sample_at <= previous:
+        return
+    state["titan_last_sample_at"] = sample_at
+
+    active = state.get("active_direction")
+    score = signal["final_score"] / 10
+    if not math.isfinite(score) or candidate not in ("UP", "DOWN") or candidate == active:
+        _reset_titan_pending(state)
+        return
+    if active and abs(score) < 0.28:
+        _reset_titan_pending(state)
+        return
+
+    if state.get("pending_direction") != candidate:
+        state.update(pending_direction=candidate, pending_since=sample_at, pending_count=1)
+        return
+    state["pending_count"] += 1
+    if sample_at - state["pending_since"] < (8 if active else 4) or state["pending_count"] < 3:
+        return
+
+    state.update(active_direction=candidate, active_since=now)
+    if state.get("first_direction") not in ("UP", "DOWN"):
+        first_price = get_yes_ask(market) if candidate == "UP" else get_no_ask(market)
+        state.update(first_direction=candidate, first_signal_time=now,
+                     first_signal_seconds=actual, first_signal_price=first_price)
+    _reset_titan_pending(state)
 
 
 # Native component protocol: no third-party package or separate deployment file.
@@ -5658,46 +5700,12 @@ if not _titan_component_file.exists() or _titan_component_file.read_text(encodin
     _titan_component_file.write_text(_titan_component_html, encoding="utf-8")
 _titan_component = _titan_declare("titan_persistent_ui_v4", path=str(_titan_component_dir))
 
-def titan_stable_direction(memory, ticker, signal, seconds_left, now):
-    # Session-local display state, isolated by market ticker.
-    if memory.get("ticker") != ticker:
-        memory.clear()
-        memory.update(ticker=ticker, side=None, pending=None, since=now, count=0)
-    if not ticker or seconds_left is None or seconds_left <= 0 or not signal.get("data_valid"):
-        memory.update(side=None, pending=None, since=now, count=0)
-        return None
-    score = float(signal.get("final_score", 0)) / 10
-    if not math.isfinite(score):
-        memory.update(side=None, pending=None, since=now, count=0)
-        return None
-    active = memory.get("side")
-    # Schmitt trigger: stronger evidence needed to reverse an active signal.
-    threshold = .28 if active else .19
-    candidate = "UP" if score >= threshold else "DOWN" if score <= -threshold else None
-    # Extreme adverse target score invalidates immediately; never keep a clearly obsolete direction.
-    if (active == "UP" and score <= -.85) or (active == "DOWN" and score >= .85):
-        memory.update(side=None, pending=None, since=now, count=0)
-        active = None
-    if candidate is None or candidate == active:
-        memory.update(pending=None, since=now, count=0)
-        return active
-    if memory.get("pending") != candidate:
-        memory.update(pending=candidate, since=now, count=1, last=now)
-        return active
-    if now - memory.get("last", 0) >= 1:
-        memory["count"] += 1
-        memory["last"] = now
-    if now - memory["since"] >= (8 if active else 4) and memory["count"] >= 3:
-        memory.update(side=candidate, pending=None, since=now, count=0)
-    return memory.get("side")
-
-
 @st.fragment(run_every="2s")
 def titan_dashboard():
     market=None;df=None;price=None;source=None;sig={};errors=[]
     try: market=get_kalshi_btc_market()
     except Exception as e: errors.append("Kalshi: "+str(e))
-    target=get_target_from_market(market); left=get_seconds_remaining(market)
+    target=get_target_from_market(market)
     try: df=get_btc_data()
     except Exception as e: errors.append("Velas: "+str(e))
     try:
@@ -5707,16 +5715,18 @@ def titan_dashboard():
     if price is None:
         try: price=get_btc_live_price();source="COINBASE"
         except Exception as e: errors.append("BTC: "+str(e))
-    m=titan_snapshot()
+    left = get_seconds_remaining(market)
     if df is not None and price is not None and market:
-        sig=build_signal(df,target,left,price,source,market=market)
-        m=sig["titan"]
-        result=process_round_signal(market.get("ticker"),sig,market,left)
-        state=result.get("round_state") or {}
-    else: state={}
-    if "titan_direction_memory" not in st.session_state:
-        st.session_state["titan_direction_memory"] = {}
-    side = titan_stable_direction(st.session_state["titan_direction_memory"], (market or {}).get("ticker"), sig, left, time.monotonic()) or "SIN SEÑAL"
+        sig = build_signal(df, target, left, price, source, market=market)
+        m = sig["titan"]
+    else:
+        m = titan_snapshot()
+        sig = {"data_valid": False}
+    side = "SIN SEÑAL"
+    if market and market.get("ticker"):
+        result = process_round_signal(market["ticker"], sig, market, left)
+        state = result.get("round_state") or {}
+        side = state.get("active_direction") or side
     score=sig.get("up_probability") if sig.get("data_valid") else None
     strength=max(score,100-score) if score is not None else None
     yes=get_yes_ask(market);no=get_no_ask(market)
