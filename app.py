@@ -19,7 +19,7 @@ from email.utils import parsedate_to_datetime
 # =========================================================
 
 st.set_page_config(
-    page_title="BTC Signal v4.6.1",
+    page_title="TITAN X · BTC 15M",
     page_icon="⚡",
     layout="centered",
     initial_sidebar_state="collapsed",
@@ -1115,8 +1115,8 @@ def new_round_state(ticker, seconds_left):
 # Solo guarda el estado de la ronda; NO cambia el cerebro.
 # =========================================================
 
-LEGACY_ROUND_STATE_DB = 'btc_signal_round_state.db'
-ROUND_STATE_DB = 'btc_signal_round_state_v2.db'
+LEGACY_ROUND_STATE_DB = 'titan_legacy_round_state.db'
+ROUND_STATE_DB = 'titan_round_state_v1.db'
 _ROUND_TRANSACTION = threading.local()
 
 
@@ -1246,8 +1246,8 @@ def _background_update_state(state, sig, market, seconds_left):
 # No modifica build_signal(), preseñal, lector, ballenas ni gráfico.
 # =========================================================
 
-LEGACY_HISTORY_DB = "btc_signal_history.db"
-HISTORY_DB = "btc_signal_history_v2.db"
+LEGACY_HISTORY_DB = "titan_legacy_history.db"
+HISTORY_DB = "titan_history_v1.db"
 
 def _history_db():
     conn = sqlite3.connect(HISTORY_DB, timeout=5)
@@ -2881,7 +2881,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "continuous_history_ia_shadow_v7_active_market_discovery_recent_support_v1_candle_sources_v2_early_signal_v3_round_movement_ut_vote"
+BACKGROUND_DATA_REVISION = "titan_microstructure_v1"
 _BACKGROUND_PRICE_SOURCE = threading.local()
 
 def _background_get_btc_data():
@@ -5537,51 +5537,156 @@ _RECENT_ALERTS_HOST = r'''
 '''
 
 
-# Inicia una sola vez el registrador autónomo continuo.
+
+# TITAN X: new market microstructure engine; original Streamlit and Kalshi infrastructure.
+import math
+from collections import deque
+
+@st.cache_resource
+def titan_feed():
+    data = {"book": None, "samples": deque(maxlen=180), "flow": None, "error": "Conectando"}
+    lock = threading.RLock()
+    def worker():
+        session = requests.Session()
+        flow_state = {}
+        previous = None
+        while True:
+            try:
+                response = session.get("https://api.exchange.coinbase.com/products/BTC-USD/book", params={"level":2}, timeout=5)
+                response.raise_for_status(); raw = response.json()
+                bids = [(float(p),float(q)) for p,q,*_ in raw["bids"][:20]]
+                asks = [(float(p),float(q)) for p,q,*_ in raw["asks"][:20]]
+                b,bq=bids[0]; a,aq=asks[0]
+                if not 0<b<a or min(bq,aq)<=0: raise ValueError("Libro inválido")
+                buy=sum(p*q for p,q in bids); sell=sum(p*q for p,q in asks)
+                mid=(a+b)/2; micro=(a*bq+b*aq)/(bq+aq)
+                ofi=0.0
+                if previous:
+                    pb,pq,pa,pr=previous
+                    ofi=(bq if b>=pb else 0)-(pq if b<=pb else 0)-(aq if a<=pa else 0)+(pr if a>=pa else 0)
+                previous=(b,bq,a,aq)
+                stamp=time.time()
+                with lock:
+                    data["book"]={"bids":bids,"asks":asks,"imbalance":(buy-sell)/(buy+sell),"micro":float(np.clip((micro-mid)/((a-b)/2),-1,1)),"mid":mid,"at":stamp}
+                    data["samples"].append((stamp,ofi,mid,bq+aq));data["error"]=""
+                try:
+                    f=get_coinbase_whale_flow(flow_state)
+                    with lock: data["flow"]=(time.time(),f)
+                except Exception: pass
+            except Exception as exc:
+                with lock: data["error"]=str(exc)
+            time.sleep(2)
+    threading.Thread(target=worker,daemon=True,name="titan-market-feed").start()
+    return data,lock
+
+def titan_snapshot():
+    data,lock=titan_feed()
+    with lock:
+        book=copy.deepcopy(data["book"]); samples=list(data["samples"]); flow=copy.deepcopy(data["flow"]); error=data["error"]
+    now=time.time()
+    recent=[x for x in samples if now-x[0]<=60]
+    valid=bool(book and now-book["at"]<12 and flow and now-flow[0]<15 and len(recent)>=3)
+    f=flow[1] if flow else {}; buy=float(f.get("buy30",0)); sell=float(f.get("sell30",0)); total=buy+sell
+    imbalance=(buy-sell)/total if total else 0.0
+    ofi=sum(x[1] for x in recent)/max(sum(abs(x[1]) for x in recent),1e-9)
+    movement=(recent[-1][2]-recent[0][2]) if len(recent)>1 else 0
+    valid=valid and total>0
+    return dict(book=book or {},valid=valid,flow=imbalance,ofi=ofi,buy=buy,sell=sell,move=movement,error=error, samples=recent)
+
+def build_signal(df,target,seconds_left,live_price=None,price_source=None,whale=None,*,market=None,ut_live_price=None):
+    _TRACE_CONTEXT.build_id=None;_TRACE_CONTEXT.build_payload=None
+    m=titan_snapshot(); book=m["book"]
+    price=float(live_price) if live_price is not None else float(df.iloc[-1]["close"])
+    one=add_indicators(df); row=one.iloc[-1]
+    atr=float(row["atr"]); atr=atr if np.isfinite(atr) and atr>0 else max(price*.0005,1)
+    distance=price-target if target else None
+    score=.34*m["flow"]+.28*m["ofi"]+.20*book.get("imbalance",0)+.10*book.get("micro",0)+.08*math.tanh(m["move"]/atr)
+    # The target position is relevant to the binary settlement, not just the next tick.
+    if distance is not None: score=.75*score+.25*math.tanh(distance/(atr*2))
+    observed=getattr(_PRICE_OBSERVATIONS,"values",{}).get(price_source)
+    valid=bool(m["valid"] and target and observed and time.time()-observed<=LIVE_PRICE_MAX_AGE and seconds_left is not None and seconds_left>0)
+    candidate=None
+    if valid and 720<=seconds_left<=892:
+        if score>=.19 and m["flow"]>0 and m["ofi"]>0: candidate="UP"
+        elif score<=-.19 and m["flow"]<0 and m["ofi"]<0: candidate="DOWN"
+    strength=round(50+50*float(np.clip(score,-1,1)))
+    return dict(price=price,candle_price=float(row["close"]),candidate=candidate,quality="MICROESTRUCTURA",data_valid=valid,price_source=price_source,price_observed_at=observed,final_score=score*10,technical_score=score*10,target_score=(distance or 0)/atr,distance=distance,distance_pct=distance/target*100 if target else None,momentum="ALCISTA" if score>0 else "BAJISTA",up_probability=strength,down_probability=100-strength,atr=atr,mom3=0,mom5=0,mom15=0,rsi=50,vol_ratio=0,ema="N/A",titan=m)
+
+def confirm_round_candidate(state,candidate,market,seconds_left,now,signal=None):
+    if not market or seconds_left is None: return
+    actual=get_seconds_remaining(market)
+    if actual is None or actual<=0: state["active_direction"]=None;return
+    if state.get("first_direction") in ("UP","DOWN"): return
+    if not signal or not signal.get("data_valid") or candidate not in ("UP","DOWN") or not 720<=actual<=892:
+        state.update(pending_direction=None,pending_since=None,pending_count=0);return
+    if state.get("pending_direction")!=candidate:
+        state.update(pending_direction=candidate,pending_since=now.isoformat(),pending_count=1);return
+    since=state.get("pending_since")
+    if isinstance(since,str):
+        try: since=datetime.fromisoformat(since)
+        except ValueError: since=None
+    if not since or (now-since).total_seconds()<2:return
+    state.update(first_direction=candidate,active_direction=candidate,active_since=now,first_signal_time=now,first_signal_seconds=actual,first_signal_price=get_yes_ask(market) if candidate=="UP" else get_no_ask(market),pending_direction=None,pending_since=None,pending_count=0)
+
+
+@st.fragment(run_every="2s")
+def titan_dashboard():
+    market=None;df=None;price=None;source=None;sig={};errors=[]
+    try: market=get_kalshi_btc_market()
+    except Exception as e: errors.append("Kalshi: "+str(e))
+    target=get_target_from_market(market); left=get_seconds_remaining(market)
+    try: df=get_btc_data()
+    except Exception as e: errors.append("Velas: "+str(e))
+    try:
+        price=get_kalshi_live_btc(market) if market else None
+        if price is not None: source="KALSHI LIVE"
+    except Exception: pass
+    if price is None:
+        try: price=get_btc_live_price();source="COINBASE"
+        except Exception as e: errors.append("BTC: "+str(e))
+    m=titan_snapshot()
+    if df is not None and price is not None and market:
+        sig=build_signal(df,target,left,price,source,market=market)
+        m=sig["titan"]
+        result=process_round_signal(market.get("ticker"),sig,market,left)
+        state=result.get("round_state") or {}
+    else: state={}
+    side=state.get("first_direction") or "SIN SEÑAL"
+    score=sig.get("up_probability") if sig.get("data_valid") else None
+    strength=max(score,100-score) if score is not None else None
+    yes=get_yes_ask(market);no=get_no_ask(market)
+    fmt=lambda x: f"${x:,.2f}" if x is not None else "—"
+    cents=lambda x:f"{x*100:g}¢" if x is not None else "—"
+    color="#56f3aa" if side=="UP" else "#ef7177" if side=="DOWN" else "#8ba99b"
+    total=m["buy"]+m["sell"]; pct=100*m["buy"]/total if total else None
+    bars=''.join(f'<i style="background:{"#56f3aa" if pct is not None and i<round(pct*.36) else "#ef7177" if pct is not None else "#30433a"};animation-delay:{i*.07}s"></i>' for i in range(36))
+    depth=''.join(f'<div style="height:8px;background:#26372f;border-radius:3px"><div style="height:100%;width:{min(100,q/maxq*100):.1f}%;background:{c};border-radius:3px"></div></div>' for c,levels in [("#b95e65",m["book"].get("asks",[])[:6]),("#45be87",m["book"].get("bids",[])[:6])] for _,q in levels for maxq in [max([z[1] for z in levels]+[1e-9])])
+    needle=(score-50)*1.6 if score is not None else 0
+    countdown=format_countdown(left)
+    chart=''
+    if df is not None and not df.empty:
+        rows=df.tail(45); low=float(rows.low.min());high=float(rows.high.max()); span=max(high-low,1)
+        y=lambda v: 15+(high-float(v))/span*160
+        for i,r in enumerate(rows.itertuples()):
+            x=5+i*6.4;c="#56f3aa" if r.close>=r.open else "#ef7177"
+            chart+=f'<line x1="{x}" x2="{x}" y1="{y(r.high)}" y2="{y(r.low)}" stroke="{c}"/><rect x="{x-2}" y="{min(y(r.open),y(r.close))}" width="4" height="{max(1,abs(y(r.open)-y(r.close)))}" fill="{c}"/>'
+        if target and low<=target<=high: chart+=f'<path d="M0 {y(target)}H300" stroke="#dbbd85" stroke-dasharray="4 3"/><text x="5" y="{y(target)-4}" fill="#dbbd85" font-size="9">TARGET</text>'
+        for j in range(5):
+            v=high-span*j/4;chart+=f'<text x="305" y="{y(v)+3}" fill="#8ba99b" font-size="9">{v:,.0f}</text>'
+    html=f'''<style>.tx{{font-family:Arial;color:#ecf4f1;max-width:550px;margin:auto}}.tx .p{{background:linear-gradient(140deg,#172222,#0d1517 75%);border:1px solid #293c37;border-radius:15px;padding:15px;margin:11px 0;position:relative;overflow:hidden}}.tx .p:before{{content:"";position:absolute;height:1px;top:0;width:60%;background:linear-gradient(90deg,transparent,#85ffbc,transparent);animation:txshine 4s infinite}}.tx .sm{{color:#849e95;font-size:10px;letter-spacing:1.5px}}.tx .f{{display:flex;justify-content:space-between;align-items:center;gap:10px}}.tx .g{{display:grid;grid-template-columns:1fr 1fr;gap:9px}}.tx .n{{font-size:25px;font-weight:700;margin-top:6px;letter-spacing:-1px}}.tx .green{{color:#56f3aa}}.tx .red{{color:#ef7177}}.tx .bars{{display:flex;gap:3px;height:17px;margin-top:8px}}.tx .bars i{{flex:1;border-radius:2px;animation:txpulse 2s infinite}}.tx .scan{{transform-origin:75px 75px;animation:txspin 5s linear infinite}}@keyframes txshine{{from{{left:-60%}}to{{left:100%}}}}@keyframes txpulse{{50%{{opacity:.5}}}}@keyframes txspin{{to{{transform:rotate(360deg)}}}}</style><div class="tx"><div class="f"><div style="font-size:26px;font-weight:900;letter-spacing:5px">◈ TITAN <span class="green">X</span><div class="sm">MARKET INTELLIGENCE</div></div><div class="sm green">BTC · 15M</div></div><div class="p"><div class="sm">BITCOIN INDEX · {source or 'SIN DATOS'}</div><div class="n" style="font-size:34px">{fmt(price)}</div></div><div class="p" style="text-align:center"><div class="sm">DIRECTIONAL ENGINE · {'ACTIVO' if sig.get('data_valid') else 'SIN DATOS SUFICIENTES'}</div><svg viewBox="0 0 360 220" style="width:100%;max-width:360px"><defs><linearGradient id="txg"><stop stop-color="#d75c4e"/><stop offset=".5" stop-color="#e4b879"/><stop offset="1" stop-color="#50eaa2"/></linearGradient></defs><path d="M44 161A140 140 0 0 1 316 161" stroke="url(#txg)" stroke-width="19" fill="none" stroke-linecap="round"/><g transform="rotate({needle} 180 143)"><path d="M173 143L180 30L188 150Z" fill="#eafff3"/><circle cx="180" cy="143" r="9" fill="#d5eae0"/></g><text x="180" y="191" fill="#56f3aa" font-size="38" font-weight="bold" text-anchor="middle">{str(strength)+'%' if strength is not None else '—'}</text><text x="180" y="211" fill="#8ba99b" font-size="10" text-anchor="middle">FUERZA · NO PROBABILIDAD</text></svg><div style="border:1px solid #306c4b;border-radius:10px;padding:12px;background:#142820;color:{color};font-weight:900;font-size:32px">{side}</div><div class="f" style="margin-top:15px;font-size:11px"><span class="green">COMPRAS {f'{pct:.0f}%' if pct is not None else '—'}</span><span class="red">VENTAS {f'{100-pct:.0f}%' if pct is not None else '—'}</span></div><div class="bars">{bars}</div></div><div class="p"><div class="sm green">KALSHI · BTC 15 MIN</div><div class="f"><div><div class="sm">TARGET DE RONDA</div><div class="n">{fmt(target)}</div><div class="sm">DISTANCIA</div><div class="green">{fmt(price-target) if price is not None and target else '—'}</div></div><svg viewBox="0 0 100 100" width="105"><circle cx="50" cy="50" r="44" stroke="#273c33" fill="none" stroke-width="3"/><circle cx="50" cy="50" r="44" fill="none" stroke="#54f5a8" stroke-width="3" stroke-dasharray="{max(0,min(900,left or 0))/900*277} 277" transform="rotate(-90 50 50)"/><text x="50" y="53" text-anchor="middle" fill="#ecfff4" font-size="24">{countdown}</text><text x="50" y="67" text-anchor="middle" fill="#8bafa0" font-size="8">RESTANTE</text></svg></div><div class="g"><div class="p" style="background:#163a2b"><div class="sm green">↑ SUBE / YES</div><div class="n green">{cents(yes)}</div></div><div class="p" style="background:#2b2023"><div class="sm red">↓ BAJA / NO</div><div class="n red">{cents(no)}</div></div></div></div><div class="p"><div class="f"><b>BTC/USD</b><span class="sm green">1m · VELAS</span></div><svg viewBox="0 0 360 190" style="width:100%;margin-top:15px">{chart}</svg></div><div class="g"><div class="p"><div class="sm">RADAR DE LIQUIDEZ</div><svg viewBox="0 0 150 150" style="width:100%"><g fill="none" stroke="#29483b"><circle cx="75" cy="75" r="64"/><circle cx="75" cy="75" r="46"/><circle cx="75" cy="75" r="27"/><path d="M75 10V140M10 75H140"/></g><g class="scan"><path d="M75 75L75 11A64 64 0 0 1 139 75Z" fill="#55ff99" opacity="{.2 if m['valid'] else 0}"/><path d="M75 75L139 75" stroke="#62ffa6"/></g></svg><div class="sm">{'LECTURA ACTUAL' if m['valid'] else 'SIN DATOS'}</div></div><div class="p"><div class="sm">PROFUNDIDAD L2</div><div style="display:grid;gap:5px;margin-top:12px">{depth}</div></div></div><div class="p"><div class="sm">FLUJO NETO · 30 SEG</div><div class="n green">{fmt(m['buy']-m['sell']) if m['valid'] else '—'}</div><div class="f"><span class="green">{fmt(m['buy'])}</span><span class="red">{fmt(m['sell'])}</span></div></div><div class="p"><div class="sm">MOTOR DE MERCADO</div><div class="green">COINBASE · {'ACTIVO' if m['valid'] else 'CONECTANDO'}</div><div class="sm">KALSHI · {'RONDA ACTIVA' if market else 'SIN RONDA'}</div></div></div>'''
+    st.markdown(html,unsafe_allow_html=True)
+    for error in errors: st.warning(error)
+    if m.get("error"): st.caption("Libro: "+m["error"])
+    st.caption("Motor experimental · consultas REST · sin órdenes automáticas")
+
+
+titan_feed()
 start_continuous_history_worker()
 start_history_verifier()
-
 page = str(st.query_params.get("page", "signal"))
-if page == "signal_trace":
-    render_signal_trace_page()
-elif page == "settings":
+if page == "settings":
     render_history_page()
 else:
-    st.html(_ALPHA_STABLE_PANEL, unsafe_allow_javascript=True)
-    live_dashboard()
-    # Persistent chart host: not within the periodic Streamlit fragment.
-    # Initial srcdoc contains the complete original chart markup and controls.
-    initial_html = st.session_state.get("_alpha_chart_html_initial")
-    if initial_html:
-        safe_html = json.dumps(initial_html, ensure_ascii=False).replace("<", "\\u003c")
-        st.html(
-            '<div id="alpha-chart-stable-host" style="width:100%;min-height:0"></div>'
-            '<script>(function(){'
-            'const host=document.getElementById("alpha-chart-stable-host");'
-            'if(!host)return;'
-            'let frame=host.querySelector("iframe");'
-            'if(!frame){frame=document.createElement("iframe");'
-            'frame.setAttribute("title","Gráfica BTC interactiva");'
-            'frame.style.cssText="width:100%;height:1830px;border:0;display:block;background:#06121a";'
-            'frame.setAttribute("scrolling","yes");'
-            'frame.srcdoc=' + safe_html + ';host.appendChild(frame);}'
-            'window.__alphaPushChart=function(payload){'
-            'window.__alphaNextChart=payload;'
-            'if(frame.contentWindow)frame.contentWindow.postMessage({kind:"alpha-chart-update",payload:payload},"*");'
-            '};'
-            'function fitChartHeight(){try{'
-            'const panel=frame.contentDocument&&frame.contentDocument.querySelector(".panel");'
-            'if(!panel)return;const pixels=Math.max(360,Math.ceil(panel.getBoundingClientRect().bottom+8));'
-            'if(frame.style.height!==pixels+"px")frame.style.height=pixels+"px";'
-            '}catch(e){}}'
-            'window.addEventListener("resize",fitChartHeight);'
-            'frame.addEventListener("load",function(){'
-            'if(window.__alphaSyncOfficialSignal)window.__alphaSyncOfficialSignal();'
-            'if(window.__alphaNextChart)window.__alphaPushChart(window.__alphaNextChart);'
-            'fitChartHeight();try{const panel=frame.contentDocument.querySelector(".panel");'
-            'if(panel)new ResizeObserver(fitChartHeight).observe(panel);}catch(e){}'
-            '});'
-            'if(window.__alphaNextChart)window.__alphaPushChart(window.__alphaNextChart);'
-            '})();</script>',
-            unsafe_allow_javascript=True,
-        )
+    st.markdown('<style>.stApp{background:#080d0f!important}.block-container{max-width:550px!important}</style>',unsafe_allow_html=True)
+    st.markdown('[Historial](?page=settings)')
+    titan_dashboard()
