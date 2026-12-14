@@ -5659,6 +5659,40 @@ if not _titan_component_file.exists() or _titan_component_file.read_text(encodin
 _titan_component = _titan_declare("titan_persistent_ui_v4", path=str(_titan_component_dir))
 
 @st.fragment(run_every="2s")
+def titan_stable_direction(memory, ticker, signal, seconds_left, now):
+    # Session-local display state, isolated by market ticker.
+    if memory.get("ticker") != ticker:
+        memory.clear()
+        memory.update(ticker=ticker, side=None, pending=None, since=now, count=0)
+    if not ticker or seconds_left is None or seconds_left <= 0 or not signal.get("data_valid"):
+        memory.update(side=None, pending=None, since=now, count=0)
+        return None
+    score = float(signal.get("final_score", 0)) / 10
+    if not math.isfinite(score):
+        memory.update(side=None, pending=None, since=now, count=0)
+        return None
+    active = memory.get("side")
+    # Schmitt trigger: stronger evidence needed to reverse an active signal.
+    threshold = .28 if active else .19
+    candidate = "UP" if score >= threshold else "DOWN" if score <= -threshold else None
+    # Extreme adverse target score invalidates immediately; never keep a clearly obsolete direction.
+    if (active == "UP" and score <= -.85) or (active == "DOWN" and score >= .85):
+        memory.update(side=None, pending=None, since=now, count=0)
+        active = None
+    if candidate is None or candidate == active:
+        memory.update(pending=None, since=now, count=0)
+        return active
+    if memory.get("pending") != candidate:
+        memory.update(pending=candidate, since=now, count=1, last=now)
+        return active
+    if now - memory.get("last", 0) >= 1:
+        memory["count"] += 1
+        memory["last"] = now
+    if now - memory["since"] >= (8 if active else 4) and memory["count"] >= 3:
+        memory.update(side=candidate, pending=None, since=now, count=0)
+    return memory.get("side")
+
+
 def titan_dashboard():
     market=None;df=None;price=None;source=None;sig={};errors=[]
     try: market=get_kalshi_btc_market()
@@ -5680,7 +5714,9 @@ def titan_dashboard():
         result=process_round_signal(market.get("ticker"),sig,market,left)
         state=result.get("round_state") or {}
     else: state={}
-    side=(sig.get("current_direction") if sig.get("data_valid") else None) or "SIN SEÑAL"
+    if "titan_direction_memory" not in st.session_state:
+        st.session_state["titan_direction_memory"] = {}
+    side = titan_stable_direction(st.session_state["titan_direction_memory"], (market or {}).get("ticker"), sig, left, time.monotonic()) or "SIN SEÑAL"
     score=sig.get("up_probability") if sig.get("data_valid") else None
     strength=max(score,100-score) if score is not None else None
     yes=get_yes_ask(market);no=get_no_ask(market)
