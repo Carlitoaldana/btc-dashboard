@@ -5658,7 +5658,6 @@ if not _titan_component_file.exists() or _titan_component_file.read_text(encodin
     _titan_component_file.write_text(_titan_component_html, encoding="utf-8")
 _titan_component = _titan_declare("titan_persistent_ui_v4", path=str(_titan_component_dir))
 
-@st.fragment(run_every="2s")
 def titan_stable_direction(memory, ticker, signal, seconds_left, now):
     # Session-local display state, isolated by market ticker.
     if memory.get("ticker") != ticker:
@@ -5693,6 +5692,7 @@ def titan_stable_direction(memory, ticker, signal, seconds_left, now):
     return memory.get("side")
 
 
+@st.fragment(run_every="2s")
 def titan_dashboard():
     market=None;df=None;price=None;source=None;sig={};errors=[]
     try: market=get_kalshi_btc_market()
