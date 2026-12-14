@@ -5703,72 +5703,17 @@ def titan_dashboard():
     diff_text=f'{price-target:+,.2f} USD' if price is not None and target else '—'
     diff_color='#56f3aa' if price is not None and target and price>=target else '#ef7177'
     html=f'''<style>.tx{{font-family:system-ui,-apple-system,sans-serif;color:#ecf4f1;max-width:550px;margin:auto;font-variant-numeric:tabular-nums}}.tx *{{box-sizing:border-box}}.tx svg{{display:block;margin-left:auto;margin-right:auto}}.tx .p{{background:linear-gradient(140deg,#172222,#0d1517 75%);border:1px solid #293c37;border-radius:16px;padding:14px;margin:10px 0;position:relative;overflow:hidden;box-shadow:inset 0 1px 0 #ffffff08,0 5px 18px #00000020}}.tx .p:before{{content:"";position:absolute;height:1px;top:0;width:60%;background:linear-gradient(90deg,transparent,#85ffbc,transparent);animation:txshine 4s infinite}}.tx .sm{{color:#849e95;font-size:10px;letter-spacing:1.5px}}.tx .f{{display:flex;justify-content:space-between;align-items:center;gap:10px}}.tx .g{{display:grid;grid-template-columns:1fr 1fr;gap:9px}}.tx .n{{font-size:25px;font-weight:700;margin-top:6px;letter-spacing:-1px}}.tx .green{{color:#56f3aa}}.tx .red{{color:#ef7177}}.tx .bars{{display:flex;gap:3px;height:17px;margin-top:8px}}.tx .bars span{{flex:1;border-radius:2px;transition:background-color .65s ease}}.tx .orbit{{transform-origin:50px 50px;animation:txspin 3s linear infinite}}.tx .scan{{transform-origin:75px 75px;animation:txspin 5s linear infinite}}@keyframes txshine{{from{{left:-60%}}to{{left:100%}}}}@keyframes txpulse{{50%{{opacity:.5}}}}@keyframes txspin{{to{{transform:rotate(360deg)}}}}</style><div class="tx"><div class="f" style="padding:7px 2px 10px"><div style="display:flex;align-items:center;gap:10px"><svg viewBox="0 0 58 62" width="48"><path d="M29 2L55 16V45L29 60L3 45V16Z" fill="#112920" stroke="#54d99b"/><path d="M12 19L29 12L46 19L29 44Z" fill="none" stroke="#a7ffd2" stroke-width="2"/><path d="M17 24L29 30L41 24M29 30V49" fill="none" stroke="#55eea4" stroke-width="3"/></svg><div><div style="font-size:25px;font-weight:900;letter-spacing:4px">TITAN <span class="green">X</span></div><div class="sm">MARKET INTELLIGENCE</div></div></div><div class="sm green">BTC · 15M</div></div><div class="p"><div class="f"><div><div class="sm">BITCOIN INDEX · {source or 'SIN DATOS'}</div><div class="n" style="font-size:32px">{fmt(price)}</div><div class="green" style="font-size:12px;margin-top:6px">{change_text} · BTC/USD</div></div><svg viewBox="0 0 100 55" width="83"><polyline points="{spark}" stroke="#56f3aa" stroke-width="2" fill="none"/></svg></div></div><div class="p" style="text-align:center"><div class="sm">DIRECTIONAL ENGINE · {'ACTIVO' if sig.get('data_valid') else 'SIN DATOS SUFICIENTES'}</div><svg viewBox="0 0 360 233" style="width:100%;max-width:360px"><defs><linearGradient id="txg"><stop stop-color="#d75c4e"/><stop offset=".36" stop-color="#e4b879"/><stop offset=".54" stop-color="#d5d9c3"/><stop offset=".76" stop-color="#8cbbc2"/><stop offset="1" stop-color="#50eaa2"/></linearGradient></defs><path d="M44 161A140 140 0 0 1 316 161" stroke="#253a32" stroke-width="24" fill="none" stroke-linecap="round"/><path d="M44 161A140 140 0 0 1 316 161" stroke="url(#txg)" stroke-width="19" fill="none" stroke-linecap="round"/>{gauge_ticks}<g class="tx-needle"><path d="M173 143L180 30L188 150Z" fill="#eafff3"/><circle cx="180" cy="143" r="9" fill="#d5eae0"/></g><text x="180" y="191" fill="{'#56f3aa' if score is not None and score>=50 else '#ef7177' if score is not None else '#8ba99b'}" font-size="38" font-weight="bold" text-anchor="middle">{str(strength)+'%' if strength is not None else '—'}</text><text x="180" y="211" fill="#8ba99b" font-size="10" text-anchor="middle">FUERZA · NO PROBABILIDAD</text></svg><div style="border:1px solid #306c4b;border-radius:10px;padding:12px;background:#142820;color:{color};font-weight:900;font-size:32px">{side}</div><div class="f" style="margin-top:15px;font-size:11px"><span class="green">COMPRAS {f'{pct:.0f}%' if pct is not None else '—'}</span><span class="red">VENTAS {f'{100-pct:.0f}%' if pct is not None else '—'}</span></div><div class="bars">{bars}</div></div><div class="p"><div class="sm green">KALSHI · BTC 15 MIN</div><div class="f"><div><div class="sm">TARGET DE RONDA</div><div class="n">{fmt(target)}</div><div class="sm">DISTANCIA</div><div style="color:{diff_color};margin-top:5px">{diff_text}</div></div><svg viewBox="0 0 100 100" width="105"><circle cx="50" cy="50" r="44" stroke="#273c33" fill="none" stroke-width="3"/><circle class="tx-clock-ring" cx="50" cy="50" r="44" fill="none" stroke="#54f5a8" stroke-width="3" stroke-dasharray="{max(0,min(900,left or 0))/900*277} 277" transform="rotate(-90 50 50)"/><g class="orbit"><circle cx="50" cy="6" r="3" fill="#c9ffe2"/></g><text class="tx-clock-text" x="50" y="53" text-anchor="middle" fill="#ecfff4" font-size="24">{countdown}</text><text x="50" y="67" text-anchor="middle" fill="#8bafa0" font-size="8">RESTANTE</text></svg></div><div class="g"><div class="p" style="background:#163a2b"><div class="sm green">↑ SUBE / YES</div><div class="n green">{cents(yes)}</div></div><div class="p" style="background:#2b2023"><div class="sm red">↓ BAJA / NO</div><div class="n red">{cents(no)}</div></div></div></div><div class="p"><div class="f"><b>BTC/USD</b><span class="sm green">1m · VELAS</span></div><svg viewBox="0 0 350 245" style="width:100%;margin-top:15px">{chart}</svg><div class="f sm" style="margin-top:8px"><span>◆ TARGET</span><span class="green">● BTC INDEX</span><span>▥ VOLUMEN</span></div></div><div class="g"><div class="p"><div class="sm">RADAR DE LIQUIDEZ</div><svg viewBox="0 0 150 150" style="width:100%"><g fill="none" stroke="#29483b"><circle cx="75" cy="75" r="64"/><circle cx="75" cy="75" r="46"/><circle cx="75" cy="75" r="27"/><path d="M75 10V140M10 75H140M30 30L120 120M120 30L30 120"/></g><g class="scan"><path d="M75 75L75 11A64 64 0 0 1 139 75Z" fill="#55ff99" opacity="{.2 if m['valid'] else 0}"/><path d="M75 75L139 75" stroke="#62ffa6"/></g>{radarpoints}<circle cx="75" cy="75" r="3" fill="#aaffd0"/></svg><div class="sm">{'LECTURA ACTUAL' if m['valid'] else 'SIN DATOS'}</div></div><div class="p"><div class="sm">PROFUNDIDAD L2</div><div style="display:grid;gap:5px;margin-top:12px">{depth}</div><div class="sm green" style="margin-top:10px">{f"DESEQUILIBRIO {imbalance*100:+.0f}%" if imbalance is not None else "SIN DATOS"}</div></div></div><div class="p"><div class="sm">FLUJO NETO · 30 SEG</div><div class="n green">{fmt(m['buy']-m['sell']) if m['valid'] else '—'}</div><div class="f"><span class="green">{fmt(m['buy'])}</span><span class="red">{fmt(m['sell'])}</span></div></div><div class="g"><div class="p"><div class="sm">VELOCIDAD</div><div class="green" style="font-weight:bold;margin-top:10px">{velocity}</div><div style="display:flex;align-items:end;gap:3px;height:30px;margin-top:10px">{speedbars}</div></div><div class="p"><div class="sm">RANGO · 15 VELAS</div><div style="color:#eac78c;font-weight:bold;margin-top:10px">{volatility}</div></div></div><div class="p"><div class="sm">SINCRONIZACIÓN DEL MOTOR</div><div class="green">COINBASE · {'ACTIVO' if m['valid'] else 'CONECTANDO'}</div><div class="sm">KALSHI · {'RONDA ACTIVA' if market else 'SIN RONDA'}</div></div><div class="f sm" style="padding:17px 6px;text-align:center"><span class="green">⌁ MERCADO</span><a href="?page=settings" style="color:#849e95">▥ HISTORIAL / AJUSTES</a></div><div class="tx-status" style="text-align:center"></div></div>'''
-    # Update the existing browser DOM without recreating the dashboard.
-    packet = json.dumps({"html":html,"left":left,"ticker":(market or {}).get("ticker"),"needle":needle},ensure_ascii=True,default=str).replace("<", "\\u003c")
-    st.html("<script>window.__titanUpdate && window.__titanUpdate("+packet+");</script>", unsafe_allow_javascript=True)
-    for error in errors: st.warning(error)
-    if m.get("error"): st.caption("Libro: "+m["error"])
-    st.caption("Motor experimental · consultas REST · sin órdenes automáticas")
+    # Render complete markup in an isolated iframe, without relying on script ordering.
+    from streamlit.components.v1 import html as render_html
+    html = html.replace('class="tx-needle"', f'class="tx-needle" transform="rotate({needle} 180 143)"')
+    html = html.replace('href="?page=settings"', 'href="?page=settings" target="_top"')
+    document = ('<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">'
+                '<style>html,body{margin:0;padding:0;background:#080d0f;color:#ecf4f1} '
+                'body{overflow-x:hidden} .tx svg{overflow:visible} .tx .n{white-space:nowrap} '
+                '@media(max-width:370px){.tx .n{font-size:20px!important}.tx .p{padding:11px!important}}</style></head><body>'
+                + html + '</body></html>')
+    render_html(document, height=1550, scrolling=True)
 
-
-
-_TITAN_STABLE_HOST = r"""
-<div id="titan-stable-root"></div>
-<style>
-#titan-stable-root .tx .p{padding:15px;border-radius:15px;contain:layout paint;}
-#titan-stable-root .tx .p:before{left:0;animation:txGlide 4s linear infinite;will-change:transform;}
-@keyframes txGlide{from{transform:translateX(-100%)}to{transform:translateX(170%)}}
-#titan-stable-root .tx svg{overflow:visible;flex-shrink:0;}
-#titan-stable-root .tx .bars span{transition:background-color .65s ease;animation:none;box-shadow:0 0 6px #55f5af20;}
-#titan-stable-root .tx .tx-needle{transform-origin:180px 143px;transition:transform .8s cubic-bezier(.2,.8,.2,1);}
-#titan-stable-root .tx .tx-clock-ring{transition:stroke-dasharray 1s linear;}
-#titan-stable-root .tx .tx-depth-fill{transition:width .85s cubic-bezier(.2,.8,.2,1);}
-#titan-stable-root .tx .scan,#titan-stable-root .tx .orbit{will-change:transform;}
-#titan-stable-root .tx .n{font-variant-numeric:tabular-nums;white-space:nowrap;}
-#titan-stable-root .tx .p .g .p{margin-bottom:0;}
-#titan-stable-root .tx .tx-candle{transition:y .55s ease,height .55s ease,y1 .55s ease,y2 .55s ease;}
-#titan-stable-root .tx .tx-status{font-size:10px;letter-spacing:1px;color:#849e95;margin-top:8px;}
-@media(max-width:370px){#titan-stable-root .tx .n{font-size:21px!important}#titan-stable-root .tx .p{padding:12px}}
-@media(prefers-reduced-motion:reduce){#titan-stable-root .tx *{animation:none!important;transition:none!important}}
-</style>
-<script>
-(()=>{
-const root=document.getElementById('titan-stable-root'); if(!root)return;
-if(window.__titanRoot===root)return;
-window.__titanRoot=root;
-let deadline=null,ticker=null,lastUpdate=0;
-function sync(a,b){
- if(a.nodeType!==b.nodeType||a.nodeName!==b.nodeName||a.namespaceURI!==b.namespaceURI){a.replaceWith(b.cloneNode(true));return;}
- if(a.nodeType===3){if(a.nodeValue!==b.nodeValue)a.nodeValue=b.nodeValue;return;}
- if(a.nodeType!==1)return;
- for(const x of [...a.attributes])if(!b.hasAttribute(x.name))a.removeAttribute(x.name);
- for(const x of [...b.attributes])if(a.getAttribute(x.name)!==x.value)a.setAttribute(x.name,x.value);
- for(let i=0;i<b.childNodes.length;i++){if(a.childNodes[i])sync(a.childNodes[i],b.childNodes[i]);else a.append(b.childNodes[i].cloneNode(true));}
- while(a.childNodes.length>b.childNodes.length)a.lastChild.remove();
-}
-function tick(){
- if(!root.isConnected){clearInterval(timer);return;}
- const remaining=deadline===null?null:Math.max(0,Math.ceil((deadline-Date.now())/1000));
- const text=root.querySelector('.tx-clock-text'),ring=root.querySelector('.tx-clock-ring');
- if(text)text.textContent=remaining===null?'—':`${String(Math.floor(remaining/60)).padStart(2,'0')}:${String(remaining%60).padStart(2,'0')}`;
- if(ring)ring.setAttribute('stroke-dasharray',`${Math.min(900,remaining||0)/900*277} 277`);
- const status=root.querySelector('.tx-status');if(status)status.textContent=Date.now()-lastUpdate>12000?'DATOS SIN ACTUALIZAR':'DATOS ACTUALIZADOS';
-}
-const timer=setInterval(tick,250);
-window.__titanUpdate=(packet)=>{
- const t=document.createElement('template');t.innerHTML=packet.html;
- const fresh=t.content.querySelector('.tx');if(!fresh)return;
- const needle=fresh.querySelector('.tx-needle');if(needle)needle.style.transform=`rotate(${Number(packet.needle)||0}deg)`;
- const style=t.content.querySelector('style');if(style&&!root.querySelector('style'))root.append(style.cloneNode(true));
- const current=root.querySelector('.tx');if(current)sync(current,fresh);else root.append(fresh.cloneNode(true));
- const left=packet.left===null?NaN:Number(packet.left);
- const proposed=Number.isFinite(left)?Date.now()+Math.max(0,left)*1000:null;
- if(ticker!==packet.ticker||deadline===null||proposed===null||Math.abs(proposed-deadline)>2000)deadline=proposed;
- ticker=packet.ticker;lastUpdate=Date.now();tick();
-};
-})();
-</script>
-"""
 
 titan_feed()
 start_continuous_history_worker()
@@ -5784,5 +5729,4 @@ html,body,.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"]{backg
 [data-testid="stHeader"],[data-testid="stToolbar"],#MainMenu,footer{display:none!important}
 [data-testid="stVerticalBlock"]{gap:.35rem!important}
 </style>""",unsafe_allow_html=True)
-    st.html(_TITAN_STABLE_HOST, unsafe_allow_javascript=True)
     titan_dashboard()
