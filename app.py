@@ -4160,29 +4160,51 @@ function createJC3D(){
   return{p,n,idx,u,v,fn};
  }
  const sphere=mesh(28,18,(u,v)=>{const a=u*2*PI,b=v*PI,x=S(b)*C(a),y=C(b),z=S(b)*S(a);return{p:[x,y,z],n:[x,y,z]}});
- const hood=mesh(44,24,(u,v)=>{
-  const a=u*2*PI,b=.86+v*(PI-.86);
-  const x=S(b)*C(a),y=S(b)*S(a),z=C(b);
-  // A slightly peaked, sculpted hood with a deeper rear and subtle fabric shaping.
-  const peak=Math.max(0,y)**5*.12,fold=1+.024*S(a*5+v*4)*S(v*PI);
-  return{p:[x*fold,y+peak,z-(1-z)*.055],n:norm([x,y+peak,z])}
- });
- const torus=mesh(44,10,(u,v)=>{const a=u*2*PI,b=v*2*PI,r=1+.085*C(b);return{p:[r*C(a),r*S(a),.085*S(b)],n:[C(b)*C(a),C(b)*S(a),S(b)]}});
+ // A cloth-like tapered cowl, with a sculpted soft peak, cheek folds and a deep hood opening.
+ const hoodFront=a=>{
+  const top=Math.max(0,S(a)),bottom=Math.max(0,-S(a));
+  return[.555*C(a)*(1+.055*bottom),.465*S(a)+.105*Math.pow(top,7)-.065*bottom*bottom,
+         .327+.055*top-.088*bottom];
+ };
+ function normalFrom(fn,u,v){
+  const e=.0003,a=fn(u+e,v),b=fn(u-e,v),c=fn(u,Math.min(1,v+e)),d=fn(u,Math.max(0,v-e));
+  return norm(cross(sub(c,d),sub(a,b)));
+ }
+ const hoodShape=(u,v)=>{
+  const a=u*PI*2,front=hoodFront(a),theta=.86+(PI-.86)*v,q=S(theta)/S(.86);
+  const top=Math.max(0,S(a)),bottom=Math.max(0,-S(a)),t=S(PI*v);
+  const pleat=1+.035*S(a*5+v*6)*t+.025*C(a*9-v*5)*t*bottom;
+  return[front[0]*q*pleat,
+         front[1]*q+.095*t*top**3-.036*t*bottom,
+         .57*C(theta)+(front[2]-.57*C(.86))*(1-v)-.075*t];
+ };
+ const hood=mesh(52,28,(u,v)=>{const p=hoodShape(u,v),n=normalFrom(hoodShape,u,v);return{p,n:dot(p,n)<0?n.map(x=>-x):n}});
+ // Soft raised seam follows the non-circular shape of the fabric opening.
+ const seam=(u,v)=>{
+  const a=u*PI*2,b=v*PI*2,f=hoodFront(a),n=norm([C(a),S(a),0]);
+  return{p:[f[0]+.029*C(b)*n[0],f[1]+.029*C(b)*n[1],f[2]+.032*S(b)],n:[C(b)*n[0],C(b)*n[1],S(b)]};
+ };
+ const rim=mesh(52,12,seam);
+ const torus=mesh(36,10,(u,v)=>{const a=u*2*PI,b=v*2*PI,r=1+.085*C(b);return{p:[r*C(a),r*S(a),.085*S(b)],n:[C(b)*C(a),C(b)*S(a),S(b)]}});
  const coat=mesh(36,16,(u,v)=>{
-  const a=u*2*PI,t=v,rad=.65+.32*(1-t)+.09*S(t*PI);
-  const fold=1+.075*C(a*6)*Math.pow(1-t,2);
+  const a=u*2*PI,t=v,rad=.64+.39*(1-t)+.11*S(t*PI);
+  const fold=1+.095*C(a*6)*Math.pow(1-t,2);
   return{p:[rad*fold*C(a),t-.5,rad*fold*S(a)],n:norm([C(a),.30,S(a)])}
  });
+ const cape=mesh(28,14,(u,v)=>{
+  const a=(u-.5)*PI*1.2,t=v,w=.23+.20*t;
+  return{p:[w*S(a),.11-.55*t+.055*C(a*5)*t*t,-.15-.14*t+.06*C(a*4)*t],n:norm([.45*S(a),.15,-1])}
+ });
  const P={
-  hood:{c:[.37,.27,.61],spec:.82,power:28,emit:0},
-  hoodrim:{c:[.68,.53,.91],spec:1,power:65,emit:0},
+  hood:{c:[.46,.38,.64],spec:.95,power:38,emit:0},
+  hoodrim:{c:[.48,.40,.69],spec:.90,power:54,emit:0},
   inner:{c:[.13,.09,.25],spec:.35,power:20,emit:0},
-  glass:{c:[.019,.037,.071],spec:1,power:76,emit:0},
+  glass:{c:[.025,.044,.080],spec:1,power:84,emit:0},
   graphite:{c:[.07,.083,.15],spec:.72,power:38,emit:0},
   violet:{c:[.24,.19,.43],spec:.75,power:38,emit:0},
   silver:{c:[.58,.62,.76],spec:.90,power:70,emit:0},
   gold:{c:[.86,.58,.22],spec:.95,power:55,emit:0},
-  cloth:{c:[.26,.16,.46],spec:.48,power:19,emit:0},
+  cloth:{c:[.33,.24,.58],spec:.67,power:27,emit:0},
   sole:{c:[.065,.05,.12],spec:.3,power:18,emit:0}
  };
  const eyeMat=side=>({c:side==='DOWN'?[1,.16,.26]:side==='TARGET'?[1,.73,.18]:side==='UP'?[.02,1,.58]:[.02,.90,1],spec:.3,power:20,emit:.8});
@@ -4247,13 +4269,14 @@ function createJC3D(){
  function project(m,point){const a=transform(mul(VP,m),...point);return[(a[0]/a[3]+1)/2,(1-a[1]/a[3])/2]}
  function render({time,yaw=0,gait=0,walk=0,aim=0,charge=0,side='IDLE',lookYaw=0,pitch=0}){
   commands.length=0;const wave=S(gait),opp=C(gait),blinkPhase=time%4600;const blink=blinkPhase<140?(.12+.88*Math.abs(blinkPhase-70)/70):1;
-  const bounce=walk*.032*Math.abs(S(gait));const root=at(I(),tr(0,bounce,0),ry(yaw),rz(-walk*.035*opp));
-  const torso=at(root,tr(0,.80,0),rz(.028*S(gait)*walk),rx(-.06*walk+charge*.08));
+  const bounce=walk*.050*Math.abs(S(gait));const root=at(I(),tr(0,bounce,0),ry(yaw),rz(-walk*.035*opp));
+  const torso=at(root,tr(0,.80,0),rz(.055*S(gait)*walk),rx(-.09*walk+charge*.15));
   // Cloth mantle with metallic neck clasp and chest plate.
-  add(coat,torso,[0,-.08,-.04],[.30,.44,.24],P.cloth);ball(torso,[0,.06,.02],[.285,.27,.21],P.violet);
-  ball(torso,[0,-.16,.12],[.21,.16,.15],P.graphite);
-  ball(torso,[0,.11,.235],[.12,.087,.043],P.gold);ball(torso,[0,.11,.274],[.048,.038,.012],eyeMat(side));
-  ball(torso,[0,-.02,-.16],[.31,.34,.14],P.cloth,rx(.15));
+  add(coat,torso,[0,-.09,-.04],[.34,.43,.26],P.cloth);ball(torso,[0,.06,.02],[.295,.26,.22],P.violet);
+  add(cape,torso,[0,.04,-.02],[1,1,1],P.cloth,rx(.10+walk*.09*S(gait)));
+  ball(torso,[0,-.13,.12],[.23,.15,.13],P.violet);
+  ball(torso,[.075,.12,.24],[.083,.071,.035],P.gold,rz(-.3));ball(torso,[.075,.12,.272],[.035,.032,.012],eyeMat(side));
+  ball(torso,[0,-.02,-.17],[.31,.29,.12],P.cloth,rx(.15));
   // Hips and two separately articulated legs.
   for(const s of [-1,1]){
    const k=s*wave*walk;const leg=at(root,tr(s*.145,.49,0),rx(.68*k),rz(s*.04));
@@ -4275,30 +4298,31 @@ function createJC3D(){
    ball(el,[0,-.105,.01],[.082,.12,.084],P.graphite);ball(el,[0,-.215,.022],[.095,.096,.086],P.violet);
    ball(el,[s*.055,-.20,.085],[.047,.07,.046],P.silver);
   }
-  // Independent neck and large sculpted violet hood. No copied character artwork.
-  const head=at(root,tr(0,1.43,0),ry(lookYaw),rx(pitch+charge*.11),rz(S(time*.0017)*.025*(1-walk)));
-  add(hood,head,[0,0,-.02],[.66,.60,.57],P.hood);
-  // Shaped oval rim around the black glass cavity.
-  add(torus,head,[0,0,.29],[.512,.452,.46],P.inner);
-  add(torus,head,[0,.012,.323],[.525,.465,.40],P.hoodrim);
-  ball(head,[0,0,.305],[.505,.444,.245],P.glass);
-  // Distinct narrow champagne clasp on the hood crown, and two turquoise seam marks.
-  ball(head,[0,.497,.33],[.055,.089,.031],P.gold,rx(-.40));
+  // Independent head: a tapered hood and glossy visor with a soft cloth-like lip.
+  const head=at(root,tr(0,1.42,0),ry(lookYaw),rx(pitch+charge*.11),rz(S(time*.0017)*.028*(1-walk)));
+  add(hood,head,[0,0,-.025],[1,1,1],P.hood);
+  add(rim,head,[0,0,-.022],[1,1,1],P.hoodrim);
+  // Deep black face cavity; do not add a circular metallic helmet ring.
+  ball(head,[0,-.012,.245],[.528,.445,.175],P.inner);
+  ball(head,[0,-.015,.321],[.493,.409,.221],P.glass);
+  // Draping cheek panels, asymmetric seam clasp and a discreet turquoise hood mark.
   for(const s of [-1,1]){
-   ball(head,[s*.505,-.157,.245],[.032,.137,.042],P.silver,rz(-s*.28));
-   ball(head,[s*.492,-.135,.282],[.018,.055,.011],eyeMat('IDLE'),rz(-s*.28));
+   ball(head,[s*.438,-.355,.12],[.133,.187,.13],P.cloth,rz(-s*.24));
+   ball(head,[s*.458,-.326,.25],[.031,.100,.034],P.hoodrim,rz(-s*.24));
   }
+  ball(head,[-.305,.298,.376],[.026,.069,.017],P.gold,rz(-.40));
+  ball(head,[-.304,.300,.395],[.009,.031,.008],eyeMat('IDLE'),rz(-.40));
   const eyes=eyeMat(side);
   for(const s of [-1,1]){
-   const x=s*.199;
-   ball(head,[x,-.004,.520],[.167,.157*blink,.032],P.inner);
-   ball(head,[x,-.004,.544],[.133,.127*blink,.018],eyes);
-   ball(head,[x-.04,.041*blink,.560],[.040,.036*blink,.008],glowWhite);
+   const x=s*.192;
+   ball(head,[x,-.013,.516],[.164,.154*blink,.027],P.inner);
+   ball(head,[x,-.013,.537],[.144,.126*blink,.018],eyes);
+   ball(head,[x-.04,.027*blink,.554],[.033,.030*blink,.008],glowWhite);
   }
   // Small reflective mouth/sensor below eyes, separate from the visor.
-  ball(head,[0,-.183,.519],[.042,.020,.018],P.silver);
+  ball(head,[0,-.184,.507],[.025,.013,.010],P.graphite);
   const gpu=!!(gl&&program&&!gl.isContextLost());if(gpu)drawGL();else drawSoftware();
-  return{canvas:gpu?canvas:softCanvas,eye:project(head,[yaw>=0?.199:-.199,-.004,.562]),feet:project(I(),[0,0,.05]),gpu};
+  return{canvas:gpu?canvas:softCanvas,eye:project(head,[yaw>=0?.192:-.192,-.013,.554]),feet:project(I(),[0,0,.05]),gpu};
  }
  return{render,ready:true,fast:()=>!!(gl&&program&&!gl.isContextLost())};
 }
@@ -4366,7 +4390,7 @@ const jcGuardian=(()=>{
    const d=Math.abs(r[key]-level);if(d<=delta){delta=d;selected=x}
   }
   if(!Number.isFinite(selected))selected=path.b;
-  return path.b>path.a?clamp((selected-path.a)/(path.b-path.a),0,1):.5;
+  return path.b>path.a?clamp((selected-path.a)/(path.b-path.a),.04,.78):.5;
  }
  function bolt(g,x1,y1,x2,y2,side,phase){
   const col=colors[side],fade=clamp(Math.min(phase/160,(2300-phase)/360),0,1);
@@ -4393,7 +4417,7 @@ const jcGuardian=(()=>{
   const d=market;if(!d||!Array.isArray(d.rows)||!d.rows.length||now-receipt>=35000||W<120||H<100)return;
   const scale=lwChart.timeScale(),r=scale.getVisibleLogicalRange(),last=d.rows[d.rows.length-1],lastX=scale.timeToCoordinate(last.t);
   if(!r||r.to<d.rows.length-1||!Number.isFinite(lastX)||lastX<0||lastX>W)return;
-  const size=Math.min(155,Math.max(111,W*.39)),path=pathFor(scale,d.rows,W,size);
+  const size=Math.min(174,Math.max(126,W*.43)),path=pathFor(scale,d.rows,W,size);
   if(!path)return;
   let floor=d.support,floorY=Number.isFinite(floor)?candleSeries.priceToCoordinate(floor):null;
   if(!Number.isFinite(floorY)||floorY<size*.81+5||floorY>H-6){
@@ -4432,9 +4456,9 @@ const jcGuardian=(()=>{
   const levelY=level!==null?candleSeries.priceToCoordinate(level):null;
   const facing=moving?dir:(lastX>=cx?1:-1);
   // Smooth continuous body and head rotations. No pose-switching images.
-  const bodyGoal=moving?facing*1.07:action?facing*.77:Math.sin(now*.00065)*.23;
+  const bodyGoal=moving?facing*1.07:action?facing*.77:Math.sin(now*.00085)*.42;
   yaw+=(bodyGoal-yaw)*Math.min(1,dt*7);
-  headYaw+=((action?facing*.22:Math.sin(now*.0011)*.39)-headYaw)*Math.min(1,dt*6);
+  headYaw+=((action?facing*.22:Math.sin(now*.0014)*.48)-headYaw)*Math.min(1,dt*6);
   const targetPitch=action&&Number.isFinite(levelY)?clamp((levelY-(floorY-size*.53))/180,-.42,.42):Math.sin(now*.0012)*.05;
   pitch+=(targetPitch-pitch)*Math.min(1,dt*6);
   walkBlend+=((moving?1:0)-walkBlend)*Math.min(1,dt*9);
