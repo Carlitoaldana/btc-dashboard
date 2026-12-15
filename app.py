@@ -2888,7 +2888,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "titan_brain_exclusive_v3"
+BACKGROUND_DATA_REVISION = "titan_brain_exclusive_v4_round_live"
 _BACKGROUND_PRICE_SOURCE = threading.local()
 
 def _background_get_btc_data():
@@ -5883,6 +5883,26 @@ def titan_brain_panel(sig,m,side,yes,no,price,source,volatility):
     signal_highlights='<svg viewBox="0 0 1000 750" preserveAspectRatio="none" aria-label="'+_nh.escape(str(side))+'" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none">'+''.join(signal_buttons)+'</svg>'
     return f'''<div class="p" style="padding:5px;margin:12px 0"><div class="sm" style="padding:8px">CEREBRO · {cross['count']}/6 MERCADOS CON DATOS RECIENTES</div><div style="position:relative;aspect-ratio:4/3;background:#061321 url(data:image/jpeg;base64,{_TITAN_BRAIN_IMAGE}) center/100% 100% no-repeat;border-radius:12px;overflow:hidden">{overlay}{''.join(nodes)}{signal_highlights}</div></div>'''
 
+def titan_round_live_ready(market, observed, m, cross, now_ts):
+    """Require actual observations belonging to the current 15-minute round."""
+    if not market or not market.get('ticker') or observed is None:
+        return False
+    end = pd.to_datetime(market.get('close_time'), utc=True, errors='coerce')
+    if pd.isna(end):
+        return False
+    # The contract can be listed before its actual 15-minute measurement window.
+    opened = end - pd.Timedelta(minutes=15)
+    explicit = pd.to_datetime(market.get('open_time'), utc=True, errors='coerce')
+    if not pd.isna(explicit):
+        opened = max(opened, explicit)
+    a, b = opened.timestamp(), end.timestamp()
+    if not a <= observed <= now_ts < b:
+        return False
+    samples = {v[0] for v in m.get('samples', ()) if a <= v[0] <= now_ts and now_ts-v[0] <= 60}
+    fresh_venues = sum(a <= v[0] <= now_ts and now_ts-v[0] <= 6 for v in cross.get('rows', {}).values())
+    book_at = m.get('book', {}).get('at', 0)
+    return len(samples) >= 3 and fresh_venues >= 3 and a <= book_at <= now_ts and now_ts-book_at < 6
+
 def build_signal(df,target,seconds_left,live_price=None,price_source=None,whale=None,*,market=None,ut_live_price=None):
     _TRACE_CONTEXT.build_id=None; _TRACE_CONTEXT.build_payload=None
     m=titan_snapshot(); cross=titan_cross_snapshot(); m['cross']=cross
@@ -5890,7 +5910,8 @@ def build_signal(df,target,seconds_left,live_price=None,price_source=None,whale=
     row=add_indicators(df).iloc[-1]; atr=float(row['atr'])
     observed=getattr(_PRICE_OBSERVATIONS,'values',{}).get(price_source)
     valid=bool(m['valid'] and cross['count']>=3 and target and price>0 and math.isfinite(atr) and atr>0 and observed and -5<=time.time()-observed<=LIVE_PRICE_MAX_AGE and seconds_left is not None and seconds_left>0)
-    prob=None; features=[]; status='SIN DATOS'; candidate=None
+    valid = valid and titan_round_live_ready(market, observed, m, cross, time.time())
+    prob=None; features=[]; status='ANALIZANDO RONDA'; candidate=None
     if valid:
         prob,features,status=titan_brain_decide(price,float(target),seconds_left,atr,m,cross,market,row)
         if not math.isfinite(prob): valid=False; prob=None
@@ -5907,16 +5928,11 @@ def confirm_round_candidate(state,candidate,market,seconds_left,now,signal=None)
     actual=get_seconds_remaining(market)
     if not signal or not signal.get('data_valid') or actual is None or actual<=0 or seconds_left is None or seconds_left<=0 or candidate not in ('UP','DOWN'):
         state.update(active_direction=None,active_since=None); return
-    # Hysteresis: retain the current direction through minor probability swings.
-    # First signal remains immediate; decisive reversals need no waiting period.
+    # The brain alone chooses direction; no fixed reversal margin.
     active=state.get('active_direction')
     score=signal.get('final_score')
     if score is None or not math.isfinite(score):
         state.update(active_direction=None,active_since=None); return
-    if active=='UP' and candidate=='DOWN' and score>-1.2:
-        candidate='UP'
-    elif active=='DOWN' and candidate=='UP' and score<1.2:
-        candidate='DOWN'
     if active!=candidate: state.update(active_direction=candidate,active_since=now)
     if state.get('first_direction') not in ('UP','DOWN'):
         state.update(first_direction=candidate,first_signal_time=now,first_signal_seconds=actual,first_signal_price=get_yes_ask(market) if candidate=='UP' else get_no_ask(market))
