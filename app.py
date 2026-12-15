@@ -2240,6 +2240,93 @@ def _official_current_direction(df, atr, whale=None):
     return result
 
 
+def _round_settlement_projection(df, price, target, atr, seconds_left,
+                                 round_close_time=None, observed_at=None, whale=None,
+                                 price_source=None):
+    """Estimate the side of settlement, rather than the next price tick.
+
+    Only candles that belong to this 15-minute round determine directional
+    drift. Pre-round indicators still provide volatility and panel context.
+    The live price is compared to the actual market target. The momentum
+    projection is damped so a small pullback is not mistaken for a full
+    crossing. This is a heuristic forecast, not a calibrated probability.
+    """
+    result = {"direction":None,"valid":False,"margin":None,"score":0.0,
+              "round_rate":0.0,"recent_rate":0.0,"projected_drift":0.0,
+              "round_candles":0}
+    seconds = _plan_number(seconds_left)
+    px = _plan_number(price)
+    strike = _plan_number(target)
+    scale = _plan_number(atr)
+    if (df is None or df.empty or seconds is None or seconds<=0 or px is None
+            or strike is None or scale is None or scale<=0):
+        return result
+    now = pd.Timestamp(observed_at or datetime.now(timezone.utc))
+    now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
+    end = pd.to_datetime(round_close_time, utc=True, errors="coerce")
+    if pd.isna(end):
+        return result
+    start = end - pd.Timedelta(minutes=15)
+    if now < start or now >= end:
+        return result
+    horizon = min(seconds, (end-now).total_seconds())/60.0
+    if horizon<=0:
+        return result
+    timestamps = pd.to_datetime(df["time"], utc=True, errors="coerce")
+    current = df.loc[(timestamps >= start)&(timestamps < end)&(timestamps <= now)].copy()
+    if current.empty:
+        return result
+    current = current.sort_values("time")
+    opens = current["open"].to_numpy(dtype=float)
+    closes = current["close"].to_numpy(dtype=float)
+    t = pd.to_datetime(current["time"],utc=True)
+    duration = np.clip((now-t).dt.total_seconds().to_numpy(dtype=float)/60.0,0.0,1.0)
+    # A newly started candle has not yet provided an observed interval.
+    valid = duration>0
+    if not valid.any() or not np.all(np.isfinite(opens)) or not np.all(np.isfinite(closes)):
+        return result
+    opens,closes,duration = opens[valid],closes[valid],duration[valid]
+    # Reference the actual same-venue ticker when present, never an index
+    # or the price from a different exchange in the historical candle series.
+    if price_source=="COINBASE" and df.attrs.get("candle_source")=="COINBASE":
+        closes=closes.copy()
+        if duration[-1]<1.0:
+            closes[-1]=px
+    delta = closes - np.r_[opens[0],closes[:-1]]
+    rates = np.clip(delta/np.maximum(duration,.25), -1.5*scale, 1.5*scale)
+    ages = np.cumsum(duration[::-1])[::-1] - duration
+    weights = duration*np.exp(-ages/2.0)
+    recent_rate = float(np.average(rates,weights=weights))
+    round_rate = float(np.average(rates,weights=duration))
+    # More weight to movement in the current few minutes, but keep the
+    # broader context of this round so a brief rebound cannot dominate.
+    rate = .65*recent_rate+.35*round_rate
+    if df.attrs.get("candle_source")=="COINBASE" and isinstance(whale,dict):
+        path = [_plan_number(v) for v in (whale.get("trade_price_path") or [])]
+        path = [v for v in path if v is not None and v>0]
+        if len(path)>=4:
+            mid = len(path)//2
+            flow_delta = float(np.median(path[mid:])-np.median(path[:mid]))
+            flow_side = "UP" if flow_delta>0 else "DOWN" if flow_delta<0 else None
+            # A corroborated execution trend is useful as an adjustment;
+            # extrapolating a 10-second burst to 15m is not.
+            if flow_side and flow_side==whale.get("flow_direction"):
+                rate += .20*float(np.clip(2*flow_delta,-scale,scale))
+    effective_horizon = min(horizon, np.sqrt(horizon))
+    drift = float(rate*effective_horizon)
+    distance = px-strike
+    margin = float(distance+drift)
+    uncertainty = max(scale*np.sqrt(max(horizon,1/60)),1.0)
+    score = float(margin/uncertainty)
+    side = "UP" if margin>0 else "DOWN" if margin<0 else None
+    result.update(direction=side,valid=True,margin=margin,score=score,
+                  round_rate=round_rate,recent_rate=recent_rate,
+                  projected_drift=drift,round_candles=int(len(closes)),
+                  current_distance=float(distance),observed_seconds=float((now-start).total_seconds()),
+                  effective_horizon=float(effective_horizon))
+    return result
+
+
 def _entry_route_checks(sig, seconds_left):
     """Evaluate both sides from the same evidence; shared by engine and UI."""
     required = ("rsi", "rsi3", "rsi5", "adx", "vwap_atr", "macd1", "macd3",
@@ -2249,7 +2336,7 @@ def _entry_route_checks(sig, seconds_left):
     r1,r3,r5,adx,vw,m1,m3,vol,mom,mom5,cushion,live_ema = (float(sig[k]) for k in required)
     d3,d5 = sig.get("trend3"), sig.get("trend5")
     impulse = sig.get("impulse_internal") or {}
-    recent = sig.get("recent_direction_internal") or {}
+    projection = sig.get("round_projection_internal") or {}
     noise_ok = not (abs(vw)<.18 and (sig.get("distance") is None or abs(cushion)<.22) and adx<20)
     sides = {}
     for side,sign,other in (("UP",1,"DOWN"),("DOWN",-1,"UP")):
@@ -2303,12 +2390,6 @@ def _entry_route_checks(sig, seconds_left):
             ("Contexto contrario corroborado por momentum", d5!=other or (mom5*sign>=.025 and abs(mom)>=.025)),
             ("Impulso fiable sin agotamiento", reliable and not exhausted),
         ]))
-        # An alternative to lagging 3m/5m agreement, shown only when the
-        # current turn is actually corroborated.
-        if recent.get("direction") == side:
-            routes.insert(0, ("GIRO ACTUAL", [
-                ("Dirección corroborada por movimiento reciente", True),
-            ]))
         target_ok = True
         if sig.get("distance") is not None and seconds_left is not None:
             remaining = float(np.clip(seconds_left,0,900))
@@ -2317,8 +2398,19 @@ def _entry_route_checks(sig, seconds_left):
             if -sign*cushion>tolerance:
                 target_ok = (reliable and strength>=.75 and mom*sign>.04 and not exhausted
                              and (all(ok for _,ok in current) or d3==side or d5==side))
-        sides[side] = []
-        for name,checks in routes:
+        # Official direction: one settlement projection, not competing
+        # routes that may authorize the opposite of the same score.
+        projection_checks = [
+            ("Datos de la ronda actual", bool(projection.get("valid"))),
+            ("Proyección de cierre a favor", projection.get("direction")==side),
+        ]
+        sides[side] = [{"name":"PROYECCIÓN DE RONDA","checks":projection_checks,
+                        "met":sum(bool(ok) for _,ok in projection_checks),
+                        "total":len(projection_checks),
+                        "complete":all(bool(ok) for _,ok in projection_checks)}]
+        # Older records without the forecast can still display the legacy
+        # checks. Live records show only the route actually used.
+        for name,checks in (routes if "round_projection_internal" not in sig else []):
             checks = checks+[("Fuera de la zona de ruido",noise_ok),
                             ("Distancia al target y tiempo respaldan la dirección",target_ok)]
             sides[side].append({"name":name,"checks":checks,"met":sum(bool(ok) for _,ok in checks),
@@ -2492,7 +2584,8 @@ def _opening_level_gate(df, price, atr, rvol, target=None):
     return result
 
 
-def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None):
+def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None,
+                                 round_close_time=None, observed_at=None, price_source=None):
     one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
     l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
     candle_price=float(l1["close"]); price=float(live_price) if live_price is not None else candle_price
@@ -2511,6 +2604,8 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     trend_strong=adx5>=20; near_noise=abs(vwap_atr)<0.18 and (distance is None or abs(target_atr)<0.22)
     impulse = _internal_impulse_context(one, price, atr, mom3, mom5, mom15, rvol)
     recent_direction = _official_current_direction(df, atr, whale)
+    projection = _round_settlement_projection(df,price,target,atr,seconds_left,
+                                               round_close_time,observed_at,whale,price_source)
     # Evaluate all routes for both directions before choosing any candidate.
     flow_side = (whale or {}).get("flow_direction") if isinstance(whale,dict) else None
     flow_context = {"direction":flow_side, "valid":False}
@@ -2524,9 +2619,10 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         "price_ema9_atr":(price-float(l1["ema9"]))/atr,
         "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
         "trend3":d3,"trend5":d5,"impulse_internal":impulse,"flow_context_internal":flow_context,
-        "recent_direction_internal":recent_direction}
+        "recent_direction_internal":recent_direction,"round_projection_internal":projection}
     route_view = _entry_route_checks(route_input, seconds_left)
-    eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
+    eligible = {side:[route for route in route_view["sides"].get(side,[])
+                      if route["complete"] and route["name"]=="PROYECCIÓN DE RONDA"]
                 for side in ("UP","DOWN")}
     # One coherent structure evaluation, shared by all official entry routes.
     # PRESEÑAL is computed separately and is not modified.
@@ -2536,16 +2632,8 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     structure["level_decision"] = levels
     if levels["veto"] in ("UP", "DOWN"):
         eligible[levels["veto"]] = []
-    if levels["reversal"] in ("UP", "DOWN"):
-        side = levels["reversal"]
-        opposite = "DOWN" if side == "UP" else "UP"
-        if not eligible[opposite]:
-            eligible[side].append({
-                "name": "RECHAZO ESTRUCTURAL CONFIRMADO",
-                "checks": [("Nivel probado previamente", True),
-                           ("Rechazo y presión actual", True),
-                           ("Tiempo y distancia al target compatibles", True)],
-                "met": 3, "total": 3, "complete": True})
+    # Rejection/breakout evidence may protect an entry, but does not create
+    # an independent direction contrary to the current-round forecast.
     # Preserve chart-level protection; confirmed breakouts may pass it.
     if structure["up_blocked"] and levels["breakout"] != "UP":
         eligible["UP"] = []
@@ -2558,16 +2646,8 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     for blocked_side in opening_levels["blocked"]:
         eligible[blocked_side] = []
     choices = [side for side in ("UP","DOWN") if eligible[side]]
-    # When a new move is corroborated, give it priority over a still-aligned
-    # older trend. If existing structure/target protections reject the turn,
-    # do not fall back to a contrary old trend as though it were current.
-    fast_side = recent_direction.get("direction")
-    if fast_side in ("UP", "DOWN"):
-        fast_route = any(r["name"] == "GIRO ACTUAL" for r in eligible[fast_side])
-        candidate = fast_side if fast_route else None
-    else:
-        candidate = choices[0] if len(choices)==1 else None
-    quality = eligible[candidate][0]["name"] if candidate else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
+    candidate = choices[0] if len(choices)==1 else None
+    quality = "PROYECCIÓN DE RONDA" if candidate else "SIN CONFIRMACIÓN"
     flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
                     "reason":"FLUJO CORROBORADO" if quality=="FLUJO + IMPULSO" else "CONTEXTO"}
     # Compatibility score: descriptive evidence for existing UI/closing reader; no longer gates entries at +/-4.
@@ -2576,9 +2656,12 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     if seconds_left is not None and 0 < seconds_left <= 180 and distance is not None:
         weight = .35 + .35 * (180 - seconds_left) / 180
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
-    up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
+    projected_score = float(projection["score"]) if projection["valid"] else 0.0
+    up_probability = int(round(50+45*np.tanh(projected_score)))
+    down_probability = 100-up_probability
+    official_score = (up_probability-50)/7.0
     momentum="ALCISTA" if aligned=="UP" else "BAJISTA" if aligned=="DOWN" else "NEUTRAL"
-    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"recent_direction_internal":recent_direction,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":official_score,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"recent_direction_internal":recent_direction,"round_projection_internal":projection,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
 
 def build_presignal(sig, seconds_left):
@@ -2766,10 +2849,11 @@ def _direction_consistent(candidate, signal, active=None):
         return False
     if not isinstance(signal, dict) or signal.get("data_valid") is False:
         return False
-    recent = signal.get("recent_direction_internal") or {}
-    if (signal.get("entry_route_internal") == "GIRO ACTUAL"
-            and recent.get("direction") == candidate):
-        return True
+    projection = signal.get("round_projection_internal")
+    if isinstance(projection,dict):
+        return (projection.get("valid") is True
+                and projection.get("direction")==candidate
+                and signal.get("entry_route_internal")=="PROYECCIÓN DE RONDA")
     families = _direction_evidence(signal)
     if len(families) < 3:
         return False
@@ -3277,7 +3361,7 @@ def _background_history_loop(stop_event=None):
                 background_whale = None
             sig = build_signal(btc_df, target, seconds_left, live_price,
                                getattr(_BACKGROUND_PRICE_SOURCE, "value", None),
-                               whale=background_whale)
+                               whale=background_whale,round_close_time=market.get("close_time"))
             if stop_event and stop_event.is_set():
                 break
             active_state = _background_update_state(active_state, sig, market, seconds_left)
@@ -4327,7 +4411,8 @@ def live_dashboard():
 
     if btc_ok:
         sig = build_signal(
-            btc_df, target, seconds_left, live_btc_price, source, whale=whale
+            btc_df, target, seconds_left, live_btc_price, source, whale=whale,
+            round_close_time=(market or {}).get("close_time")
         )
     else:
         _TRACE_CONTEXT.build_id = None
@@ -5031,14 +5116,17 @@ def _apply_ai_signal_gate(sig):
     return sig
 
 
-def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None):
+def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None,
+                 round_close_time=None):
     _TRACE_CONTEXT.build_id = None
     _TRACE_CONTEXT.build_payload = None
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale)
+    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale,
+                                       round_close_time=round_close_time,
+                                       observed_at=datetime.now(timezone.utc),price_source=price_source)
     sig["price_source"] = price_source
     try:
         candles = [[row.time.isoformat(), float(row.open), float(row.high), float(row.low), float(row.close), float(row.volume)] for row in df.itertuples()]
-        payload = {"candles":candles, "candle_metadata":dict(df.attrs), "target":target, "seconds_left":seconds_left, "live_price":live_price, "signal":sig}
+        payload = {"candles":candles, "candle_metadata":dict(df.attrs), "target":target, "seconds_left":seconds_left, "live_price":live_price, "round_close_time":round_close_time, "signal":sig}
         _TRACE_CONTEXT.build_payload = payload
         _TRACE_CONTEXT.build_id = _trace_event("build", payload)
     except Exception:
@@ -5048,9 +5136,9 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
 
 def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=None):
     before = dict(state)
-    if state.get("signal_engine_revision") != "unified_evidence_v8_current_direction":
+    if state.get("signal_engine_revision") != "unified_evidence_v9_settlement_projection":
         # Migrate state without deleting the already confirmed direction.
-        state["signal_engine_revision"] = "unified_evidence_v8_current_direction"
+        state["signal_engine_revision"] = "unified_evidence_v9_settlement_projection"
         state.update(pending_direction=None, pending_count=0,
                      pending_since=None, pending_last_at=None,
                      pending_price_source=None)
