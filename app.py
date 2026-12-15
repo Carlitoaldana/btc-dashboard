@@ -1969,6 +1969,9 @@ def extract_kalshi_btc_price(data):
         try:
             price = _valid_live_observation(value, pd.to_datetime(stamp, unit="s", utc=True), "KALSHI LIVE")
             _PRICE_OBSERVATIONS.kalshi_points = [(t, p) for t, _, p in timed_points if stamp - 90 <= t <= stamp]
+            # Preserve the full timestamped response for the OFFICIAL model.
+            # The separate closing-reader tape above remains unchanged.
+            _PRICE_OBSERVATIONS.kalshi_full_points = [(t, p) for t, _, p in timed_points if stamp - 900 <= t <= stamp]
             return price
         except (ValueError, TypeError, OverflowError):
             return None
@@ -1976,7 +1979,46 @@ def extract_kalshi_btc_price(data):
     return None
 
 
+def _merge_official_kalshi_points(reader, market, points, observation_ts):
+    """Share genuine Kalshi observations across foreground and background.
+
+    Bound the tape to this exact ticker and market interval. Never bridge
+    a source switch, another round, or an older response with a future point.
+    The public 15min response can repopulate the tape after restarting.
+    """
+    ticker = str((market or {}).get("ticker") or "")
+    end = pd.to_datetime((market or {}).get("close_time"),utc=True,errors="coerce")
+    if not ticker.startswith("KXBTC15M-") or pd.isna(end) or observation_ts is None:
+        return []
+    end_ts = float(end.timestamp())
+    start_ts = end_ts - 900.0
+    latest = _plan_number(observation_ts)
+    if latest is None or not start_ts<=latest<end_ts:
+        return []
+    with reader.lock:
+        store = getattr(reader,"official_kalshi_tapes",{})
+        # Keep only the active and immediately adjacent historical tapes.
+        store = {k:v for k,v in store.items()
+                 if isinstance(v,dict) and v.get("end",0)>=end_ts-900}
+        record = store.get(ticker)
+        if not isinstance(record,dict) or record.get("end")!=end_ts:
+            record={"end":end_ts,"points":{}}
+        tape = record["points"]
+        for pair in points or []:
+            if not isinstance(pair,(list,tuple)) or len(pair)!=2:
+                continue
+            t,v = (_plan_number(z) for z in pair)
+            if t is not None and v is not None and start_ts<=t<=latest and t<end_ts and 10000<v<1000000:
+                tape[t]=v
+        store[ticker]=record
+        reader.official_kalshi_tapes=store
+        # No sample newer than this observation may influence this decision.
+        return [(float(t),float(v)) for t,v in sorted(tape.items()) if start_ts<=t<=latest]
+
+
 def get_kalshi_live_btc(market):
+    # Clear the previous snapshot even if this request fails.
+    _PRICE_OBSERVATIONS.official_round_snapshot = None
     event_ticker = get_event_ticker_from_market(market)
     if not event_ticker:
         raise ValueError("La ronda no entregó event_ticker.")
@@ -1987,6 +2029,11 @@ def get_kalshi_live_btc(market):
     price = extract_kalshi_btc_price(data)
     if price is None:
         raise ValueError("Kalshi live respondió sin precio BTC válido.")
+    stamp = getattr(_PRICE_OBSERVATIONS,"values",{}).get("KALSHI LIVE")
+    points = _merge_official_kalshi_points(_kalshi_public_reads(),market,
+                         getattr(_PRICE_OBSERVATIONS,"kalshi_full_points",[]),stamp)
+    _PRICE_OBSERVATIONS.official_round_snapshot = {
+        "ticker":str(market.get("ticker") or ""),"observed_ts":stamp,"points":points}
     return float(price)
 
 
@@ -2242,93 +2289,122 @@ def _official_current_direction(df, atr, whale=None):
 
 def _round_settlement_projection(df, price, target, atr, seconds_left,
                                  round_close_time=None, observed_at=None, whale=None,
-                                 price_source=None):
-    """Estimate the side of settlement, rather than the next price tick.
+                                 price_source=None, kalshi_points=None, sample_ts=None):
+    """Project settlement exclusively from real Kalshi BTC observations.
 
-    Only candles that belong to this 15-minute round determine directional
-    drift. Pre-round indicators still provide volatility and panel context.
-    The live price is compared to the actual market target. The momentum
-    projection is damped so a small pullback is not mistaken for a full
-    crossing. This is a heuristic forecast, not a calibrated probability.
+    The target, current price, historical path, realized volatility and
+    directional drift all refer to the same index in this exact round.
+    Coinbase candles/ATR/flow remain inputs for independent panels only.
+    No support-percent threshold is used to choose a direction.
     """
-    result = {"direction":None,"valid":False,"margin":None,"score":0.0,
-              "round_rate":0.0,"recent_rate":0.0,"projected_drift":0.0,
-              "round_candles":0}
+    result = {"direction":None,"valid":False,"source":"KALSHI LIVE",
+              "margin":None,"score":0.0,"round_rate":0.0,"recent_rate":0.0,
+              "projected_drift":0.0,"sample_count":0,"round_span_seconds":0.0}
     seconds = _plan_number(seconds_left)
     px = _plan_number(price)
     strike = _plan_number(target)
-    scale = _plan_number(atr)
-    if (df is None or df.empty or seconds is None or seconds<=0 or px is None
-            or strike is None or scale is None or scale<=0):
+    stamp = _plan_number(sample_ts)
+    if (price_source!="KALSHI LIVE" or seconds is None or seconds<=0
+            or px is None or strike is None or stamp is None):
         return result
     now = pd.Timestamp(observed_at or datetime.now(timezone.utc))
     now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
-    end = pd.to_datetime(round_close_time, utc=True, errors="coerce")
+    end = pd.to_datetime(round_close_time,utc=True,errors="coerce")
     if pd.isna(end):
         return result
-    start = end - pd.Timedelta(minutes=15)
-    if now < start or now >= end:
+    end_ts = float(end.timestamp())
+    start_ts = end_ts-900.0
+    if (not start_ts<=stamp<end_ts or now.timestamp()>=end_ts
+            or not -5<=now.timestamp()-stamp<=LIVE_PRICE_MAX_AGE):
         return result
-    horizon = min(seconds, (end-now).total_seconds())/60.0
+    horizon = min(seconds,(end-now).total_seconds())/60.0
     if horizon<=0:
         return result
-    timestamps = pd.to_datetime(df["time"], utc=True, errors="coerce")
-    current = df.loc[(timestamps >= start)&(timestamps < end)&(timestamps <= now)].copy()
-    if current.empty:
+
+    # Keep original timestamps, reject out-of-round and future data, dedupe.
+    actual={}
+    for pair in kalshi_points or []:
+        if not isinstance(pair,(list,tuple)) or len(pair)!=2:
+            continue
+        t,v=(_plan_number(z) for z in pair)
+        if t is not None and v is not None and start_ts<=t<=stamp and 10000<v<1000000:
+            actual[t]=v
+    actual[stamp]=px
+    ordered=sorted(actual.items())
+    if len(ordered)<2:
         return result
-    current = current.sort_values("time")
-    opens = current["open"].to_numpy(dtype=float)
-    closes = current["close"].to_numpy(dtype=float)
-    t = pd.to_datetime(current["time"],utc=True)
-    duration = np.clip((now-t).dt.total_seconds().to_numpy(dtype=float)/60.0,0.0,1.0)
-    # A newly started candle has not yet provided an observed interval.
-    valid = duration>0
-    if not valid.any() or not np.all(np.isfinite(opens)) or not np.all(np.isfinite(closes)):
+
+    # One real observation per five-second bucket prevents bursty polling
+    # from overweighting one move. Preserve the actual first and last.
+    buckets={}
+    for t,v in ordered:
+        buckets[int((t-start_ts)//5)]=(t,v)
+    sampled=sorted(dict([ordered[0],*buckets.values(),ordered[-1]]).items())
+    ts=np.asarray([t for t,_ in sampled],dtype=float)
+    values=np.asarray([v for _,v in sampled],dtype=float)
+    span=float(ts[-1]-ts[0])
+    if span<=0:
         return result
-    opens,closes,duration = opens[valid],closes[valid],duration[valid]
-    # Reference the actual same-venue ticker when present, never an index
-    # or the price from a different exchange in the historical candle series.
-    if price_source=="COINBASE" and df.attrs.get("candle_source")=="COINBASE":
-        closes=closes.copy()
-        if duration[-1]<1.0:
-            closes[-1]=px
-    delta = closes - np.r_[opens[0],closes[:-1]]
-    rates = np.clip(delta/np.maximum(duration,.25), -1.5*scale, 1.5*scale)
-    ages = np.cumsum(duration[::-1])[::-1] - duration
-    weights = duration*np.exp(-ages/2.0)
-    recent_rate = float(np.average(rates,weights=weights))
-    round_rate = float(np.average(rates,weights=duration))
-    # More weight to movement in the current few minutes, but keep the
-    # broader context of this round so a brief rebound cannot dominate.
-    rate = .65*recent_rate+.35*round_rate
-    if df.attrs.get("candle_source")=="COINBASE" and isinstance(whale,dict):
-        path = [_plan_number(v) for v in (whale.get("trade_price_path") or [])]
-        path = [v for v in path if v is not None and v>0]
-        if len(path)>=4:
-            mid = len(path)//2
-            flow_delta = float(np.median(path[mid:])-np.median(path[:mid]))
-            flow_side = "UP" if flow_delta>0 else "DOWN" if flow_delta<0 else None
-            # A corroborated execution trend is useful as an adjustment;
-            # extrapolating a 10-second burst to 15m is not.
-            if flow_side and flow_side==whale.get("flow_direction"):
-                rate += .20*float(np.clip(2*flow_delta,-scale,scale))
-    effective_horizon = min(horizon, np.sqrt(horizon))
-    drift = float(rate*effective_horizon)
-    distance = px-strike
-    margin = float(distance+drift)
-    uncertainty = max(scale*np.sqrt(max(horizon,1/60)),1.0)
-    score = float(margin/uncertainty)
-    side = "UP" if margin>0 else "DOWN" if margin<0 else None
+    x=(ts-ts[0])/60.0
+
+    def slope(mask):
+        t=x[mask]; v=values[mask]
+        if len(t)<2:
+            return 0.0
+        centered=t-t.mean()
+        denominator=float(np.dot(centered,centered))
+        if denominator<=0:
+            return 0.0
+        return float(np.dot(centered,v-v.mean())/denominator)
+
+    round_rate=slope(np.ones(len(x),dtype=bool))
+    recent_mask=ts>=ts[-1]-120.0
+    recent_rate=slope(recent_mask) if recent_mask.sum()>=2 else round_rate
+    # Shrink short histories smoothly rather than extrapolate a brief burst.
+    # The existing one-minute observation is not extended.
+    coverage=min(1.0,span/60.0)
+    rate=(.65*recent_rate+.35*round_rate)*coverage
+
+    # 1-minute realized movement scale from the same Kalshi observations.
+    # A nonzero numerical floor is needed for a flat market, not an entry gate.
+    dx=np.diff(values)
+    elapsed_minutes=max(span/60.0,1/60.0)
+    realized=float(np.sqrt(np.dot(dx,dx)/elapsed_minutes))
+    range_scale=float((values.max()-values.min())/np.sqrt(elapsed_minutes))
+    # The current index price supplies a small volatility floor so a nearly
+    # flat early minute does not imply certainty for the next 14 minutes.
+    scale=max(realized,range_scale,px*.0005,1.0)
+    effective_horizon=min(horizon,np.sqrt(horizon))
+    drift=float(rate*effective_horizon)
+    distance=float(px-strike)
+    margin=float(distance+drift)
+    uncertainty=max(scale*np.sqrt(max(horizon,1/60)),1.0)
+    score=float(margin/uncertainty)
+    side="UP" if margin>0 else "DOWN" if margin<0 else None
     result.update(direction=side,valid=True,margin=margin,score=score,
-                  round_rate=round_rate,recent_rate=recent_rate,
-                  projected_drift=drift,round_candles=int(len(closes)),
-                  current_distance=float(distance),observed_seconds=float((now-start).total_seconds()),
-                  effective_horizon=float(effective_horizon))
+                  round_rate=float(round_rate),recent_rate=float(recent_rate),
+                  projected_drift=drift,sample_count=int(len(sampled)),
+                  raw_sample_count=int(len(ordered)),round_span_seconds=span,
+                  current_distance=distance,observed_at_ts=float(stamp),
+                  first_observation_ts=float(ts[0]),observed_seconds=float(stamp-start_ts),
+                  realized_scale=float(scale),effective_horizon=float(effective_horizon),
+                  sampled_points=[[float(t),float(v)] for t,v in sampled])
     return result
 
 
 def _entry_route_checks(sig, seconds_left):
     """Evaluate both sides from the same evidence; shared by engine and UI."""
+    if isinstance(sig,dict) and "round_projection_internal" in sig:
+        projection = sig.get("round_projection_internal") or {}
+        valid = sig.get("data_valid") is not False and projection.get("valid") is True
+        sides={}
+        for side in ("UP","DOWN"):
+            checks=[("Precios reales de Kalshi en esta ronda",valid),
+                    ("Proyección de cierre a favor",valid and projection.get("direction")==side)]
+            sides[side]=[{"name":"PROYECCIÓN DE RONDA","checks":checks,
+                          "met":sum(bool(ok) for _,ok in checks),"total":len(checks),
+                          "complete":all(bool(ok) for _,ok in checks)}]
+        return {"valid":valid,"sides":sides,"noise_ok":True}
     required = ("rsi", "rsi3", "rsi5", "adx", "vwap_atr", "macd1", "macd3",
                 "vol_ratio", "mom3", "mom5", "target_atr", "price_ema9_atr")
     if sig.get("data_valid") is False or any(_plan_number(sig.get(k)) is None for k in required):
@@ -2585,7 +2661,8 @@ def _opening_level_gate(df, price, atr, rvol, target=None):
 
 
 def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None,
-                                 round_close_time=None, observed_at=None, price_source=None):
+                                 round_close_time=None, observed_at=None, price_source=None,
+                                 kalshi_points=None,sample_ts=None):
     one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
     l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
     candle_price=float(l1["close"]); price=float(live_price) if live_price is not None else candle_price
@@ -2605,7 +2682,8 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     impulse = _internal_impulse_context(one, price, atr, mom3, mom5, mom15, rvol)
     recent_direction = _official_current_direction(df, atr, whale)
     projection = _round_settlement_projection(df,price,target,atr,seconds_left,
-                                               round_close_time,observed_at,whale,price_source)
+                                               round_close_time,observed_at,whale,price_source,
+                                               kalshi_points,sample_ts)
     # Evaluate all routes for both directions before choosing any candidate.
     flow_side = (whale or {}).get("flow_direction") if isinstance(whale,dict) else None
     flow_context = {"direction":flow_side, "valid":False}
@@ -2624,27 +2702,15 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     eligible = {side:[route for route in route_view["sides"].get(side,[])
                       if route["complete"] and route["name"]=="PROYECCIÓN DE RONDA"]
                 for side in ("UP","DOWN")}
-    # One coherent structure evaluation, shared by all official entry routes.
-    # PRESEÑAL is computed separately and is not modified.
-    structure = _structure_context(df, price, atr, rvol)
-    levels = _level_decision_context(
-        df, price, atr, seconds_left, target, mom3, rsi1, rvol, whale)
-    structure["level_decision"] = levels
-    if levels["veto"] in ("UP", "DOWN"):
-        eligible[levels["veto"]] = []
-    # Rejection/breakout evidence may protect an entry, but does not create
-    # an independent direction contrary to the current-round forecast.
-    # Preserve chart-level protection; confirmed breakouts may pass it.
-    if structure["up_blocked"] and levels["breakout"] != "UP":
-        eligible["UP"] = []
-    if structure["down_blocked"] and levels["breakout"] != "DOWN":
-        eligible["DOWN"] = []
-    # Mandatory boundary gate on the OFFICIAL entry candidate, independent
-    # of route scoring or EMA momentum. Presignal is untouched.
-    opening_levels = _opening_level_gate(df, price, atr, rvol, target)
-    structure["opening_level_gate"] = opening_levels
-    for blocked_side in opening_levels["blocked"]:
-        eligible[blocked_side] = []
+    # Preserve the existing chart and technical context independently.
+    # The Coinbase/Kraken levels cannot authorize or veto an index forecast
+    # based on another price source. The official route is determined solely
+    # by the timestamped Kalshi projection above.
+    structure = _structure_context(df,price,atr,rvol)
+    structure["level_decision"] = _level_decision_context(
+        df,price,atr,seconds_left,target,mom3,rsi1,rvol,whale)
+    structure["chart_opening_level_gate"] = _opening_level_gate(df,price,atr,rvol,target)
+    structure["opening_level_gate"] = {"blocked":[],"reason":"KALSHI_SAME_SOURCE"}
     choices = [side for side in ("UP","DOWN") if eligible[side]]
     candidate = choices[0] if len(choices)==1 else None
     quality = "PROYECCIÓN DE RONDA" if candidate else "SIN CONFIRMACIÓN"
@@ -3007,6 +3073,14 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
             state["active_since"] = None
         return
     source = signal.get("price_source") if signal else None
+    projection = (signal or {}).get("round_projection_internal") or {}
+    if projection.get("valid") is True and projection.get("source")=="KALSHI LIVE":
+        stamp = _plan_number(projection.get("observed_at_ts"))
+        previous = _plan_number(state.get("last_official_observation_ts"))
+        if stamp is None or (previous is not None and stamp<=previous):
+            # Same cached quote (or out-of-order response) is not another vote.
+            return
+        state["last_official_observation_ts"]=stamp
     if source in ("KALSHI LIVE", "COINBASE", "COINBASE CANDLE"):
         if state.get("pending_count", 0) and state.get("pending_price_source") != source:
             # Tres lecturas deben pertenecer a una misma referencia de precio.
@@ -3189,7 +3263,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "continuous_history_ia_shadow_v7_active_market_discovery_recent_support_v1_candle_sources_v2_early_signal_v2_multi_indicator49_v1"
+BACKGROUND_DATA_REVISION = "continuous_history_kalshi_same_source_projection_v10"
 _BACKGROUND_PRICE_SOURCE = threading.local()
 
 def _background_get_btc_data():
@@ -3325,7 +3399,8 @@ def _background_history_loop(stop_event=None):
                 background_whale = None
             sig = build_signal(btc_df, target, seconds_left, live_price,
                                getattr(_BACKGROUND_PRICE_SOURCE, "value", None),
-                               whale=background_whale,round_close_time=market.get("close_time"))
+                               whale=background_whale,round_close_time=market.get("close_time"),
+                               round_ticker=ticker)
             if stop_event and stop_event.is_set():
                 break
             active_state = _background_update_state(active_state, sig, market, seconds_left)
@@ -4376,7 +4451,7 @@ def live_dashboard():
     if btc_ok:
         sig = build_signal(
             btc_df, target, seconds_left, live_btc_price, source, whale=whale,
-            round_close_time=(market or {}).get("close_time")
+            round_close_time=(market or {}).get("close_time"),round_ticker=ticker
         )
     else:
         _TRACE_CONTEXT.build_id = None
@@ -4854,7 +4929,7 @@ def live_dashboard():
         st.warning("Coinbase live: " + live_price_error)
     if kalshi_live_error and coinbase_live_price is not None:
         st.warning(
-            "Kalshi BTC live falló temporalmente; usando Coinbase."
+            "Kalshi BTC live falló temporalmente; Coinbase solo para los paneles. Sin nueva confirmación oficial."
         )
     if kalshi_error:
         if market and market.get("_round_refresh_error"):
@@ -5077,16 +5152,23 @@ def _apply_ai_signal_gate(sig):
 
 
 def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None,
-                 round_close_time=None):
+                 round_close_time=None,round_ticker=None):
     _TRACE_CONTEXT.build_id = None
     _TRACE_CONTEXT.build_payload = None
+    snapshot = getattr(_PRICE_OBSERVATIONS,"official_round_snapshot",None) or {}
+    same_round = (price_source=="KALSHI LIVE" and round_ticker is not None
+                  and snapshot.get("ticker")==str(round_ticker))
+    points = snapshot.get("points",[]) if same_round else []
+    sample_ts = snapshot.get("observed_ts") if same_round else None
     sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale,
                                        round_close_time=round_close_time,
-                                       observed_at=datetime.now(timezone.utc),price_source=price_source)
+                                       observed_at=datetime.now(timezone.utc),price_source=price_source,
+                                       kalshi_points=points,sample_ts=sample_ts)
     sig["price_source"] = price_source
     try:
         candles = [[row.time.isoformat(), float(row.open), float(row.high), float(row.low), float(row.close), float(row.volume)] for row in df.itertuples()]
-        payload = {"candles":candles, "candle_metadata":dict(df.attrs), "target":target, "seconds_left":seconds_left, "live_price":live_price, "round_close_time":round_close_time, "signal":sig}
+        payload = {"candles":candles, "candle_metadata":dict(df.attrs), "target":target, "seconds_left":seconds_left, "live_price":live_price, "round_close_time":round_close_time, "signal":sig,
+                   "official_price_observed_at_ts":sample_ts}
         _TRACE_CONTEXT.build_payload = payload
         _TRACE_CONTEXT.build_id = _trace_event("build", payload)
     except Exception:
@@ -5096,9 +5178,9 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
 
 def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=None):
     before = dict(state)
-    if state.get("signal_engine_revision") != "unified_evidence_v9_settlement_projection":
+    if state.get("signal_engine_revision") != "unified_evidence_v10_kalshi_round_source":
         # Migrate state without deleting the already confirmed direction.
-        state["signal_engine_revision"] = "unified_evidence_v9_settlement_projection"
+        state["signal_engine_revision"] = "unified_evidence_v10_kalshi_round_source"
         state.update(pending_direction=None, pending_count=0,
                      pending_since=None, pending_last_at=None,
                      pending_price_source=None)
