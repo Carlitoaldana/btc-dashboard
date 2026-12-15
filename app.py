@@ -2888,7 +2888,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "titan_microstructure_v2"
+BACKGROUND_DATA_REVISION = "titan_brain_exclusive_v3"
 _BACKGROUND_PRICE_SOURCE = threading.local()
 
 def _background_get_btc_data():
@@ -5674,48 +5674,66 @@ _BRAIN_VENUES = ("Coinbase","Kraken","Bitstamp","Gemini","Bullish","Crypto.com")
 _BRAIN_MODEL_LOCK = threading.RLock()
 _BRAIN_MODEL_CACHE = {"at":-1000,"model":None,"status":"IA · aprendiendo"}
 
-def titan_brain_features(sig, m, cross, side):
-    return [float(cross.get("score",0)), float(cross.get("count",0)), float(m.get("flow",0)), float(m.get("ofi",0)), float(m.get("book",{}).get("imbalance",0)), float(m.get("move",0)), float(sig.get("final_score",0)), float(sig.get("target_score",0)), float(side=="UP")]
+def titan_brain_features(sig, m, cross, side=None):
+    return sig.get("brain_features", [])
 
 def titan_brain_record(ticker, sig, state, seconds_left):
-    side=state.get("first_direction")
-    if not ticker or side not in ("UP","DOWN") or not sig.get("data_valid") or not seconds_left or seconds_left<=0: return
-    if sig.get("candidate")!=side: return
-    m=sig.get("titan",{}); cross=m.get("cross",{})
-    if cross.get("count",0)<3: return
+    x=sig.get("brain_features")
+    if not ticker or not x or not sig.get("data_valid") or not seconds_left or seconds_left<=0: return
     try:
-        features=titan_brain_features(sig,m,cross,side)
-        if not all(math.isfinite(v) for v in features): return
         with _history_db() as db:
-            db.execute("CREATE TABLE IF NOT EXISTS titan_brain_samples (ticker TEXT PRIMARY KEY, observed REAL, side TEXT, features TEXT)")
-            db.execute("INSERT OR IGNORE INTO titan_brain_samples VALUES (?,?,?,?)",(ticker,time.time(),side,json.dumps(features)))
+            db.execute("CREATE TABLE IF NOT EXISTS titan_brain_v3 (ticker TEXT PRIMARY KEY, observed REAL, features TEXT)")
+            db.execute("INSERT OR IGNORE INTO titan_brain_v3 VALUES (?,?,?)",(ticker,time.time(),json.dumps(x,allow_nan=False)))
     except (sqlite3.Error,ValueError,TypeError): pass
 
 def titan_brain_model():
     with _BRAIN_MODEL_LOCK:
         c=_BRAIN_MODEL_CACHE
         if time.monotonic()-c['at']<60: return c['model'],c['status']
-        c.update(at=time.monotonic(),model=None,status="IA · aprendiendo")
+        c['at']=time.monotonic()
         try:
             with _history_db() as db:
-                db.execute("CREATE TABLE IF NOT EXISTS titan_brain_samples (ticker TEXT PRIMARY KEY, observed REAL, side TEXT, features TEXT)")
-                rows=db.execute("SELECT s.features,s.side,h.official_result FROM titan_brain_samples s JOIN round_history h ON h.ticker=s.ticker WHERE h.verification_status='official' AND h.official_result IN ('yes','no') ORDER BY s.observed").fetchall()
-            n=len(rows); c['status']=f"IA · aprendizaje {n}/80 rondas oficiales"
+                db.execute("CREATE TABLE IF NOT EXISTS titan_brain_v3 (ticker TEXT PRIMARY KEY, observed REAL, features TEXT)")
+                rows=db.execute("SELECT s.features,h.official_result FROM titan_brain_v3 s JOIN round_history h ON h.ticker=s.ticker WHERE h.verification_status='official' AND h.official_result IN ('yes','no') ORDER BY s.observed").fetchall()
+            n=len(rows)
+            if c['model'] is None: c['status']=f"Modelo inicial · {n}/80 rondas oficiales"
             if n>=80:
-                X=np.asarray([json.loads(r[0]) for r in rows],float); y=np.asarray([float((r[1]=='UP')==(r[2]=='yes')) for r in rows]); k=int(n*.8)
+                X=np.asarray([json.loads(r[0]) for r in rows],float); y=np.asarray([float(r[1]=='yes') for r in rows]); k=int(n*.8)
                 if len(np.unique(y[:k]))==2 and len(np.unique(y[k:]))==2:
                     model=_ai_fit_logistic(X[:k],y[:k],epochs=250)
-                    gain=float(np.mean((y[k:]-y[:k].mean())**2)-np.mean((y[k:]-_ai_predict_model(model,X[k:]))**2))
-                    c['status']=f"IA · en validación ({n} rondas)"
-                    if gain>.02: c.update(model=_ai_fit_logistic(X,y,epochs=250),status=f"IA · modelo validado en historial ({n} rondas)")
-        except (sqlite3.Error,ValueError,TypeError,FloatingPointError): c['status']='IA · datos de entrenamiento no disponibles'
+                    pred=_ai_predict_model(model,X[k:]); baseline=X[k:,0]
+                    if np.mean((pred-y[k:])**2)<np.mean((baseline-y[k:])**2):
+                        c.update(model=_ai_fit_logistic(X,y,epochs=250),status=f"IA · {n} rondas oficiales")
+        except (sqlite3.Error,ValueError,TypeError,FloatingPointError): pass
         return c['model'],c['status']
 
+# Single decision authority: a statistical cold-start model, then supervised
+# learning against official outcomes. No external signal or confirmation gate.
+def titan_brain_decide(price,target,left,atr,m,cross,market,row):
+    horizon=max(left/60,1/60); scale=max(atr,0.01)*math.sqrt(horizon)
+    book=m['book']; rows=cross['rows']
+    pressure=float(np.mean([v[1] for v in rows.values()]))
+    impulse=float(np.mean([v[2] for v in rows.values()]))
+    flow=.25*m['flow']+.20*m['ofi']+.15*book.get('imbalance',0)+.10*book.get('micro',0)+.20*pressure+.10*impulse
+    distance=(price-target)/scale
+    yes=get_yes_ask(market); no=get_no_ask(market)
+    quote=(yes/(yes+no)) if yes is not None and no is not None and yes+no>0 else None
+    # Quote is an input, not the direction. The prior remains explicitly uncalibrated.
+    z=distance+.65*flow+.15*math.tanh(m['move']/max(atr,.01))
+    prior=.5*(1+math.erf(z/math.sqrt(2)))
+    if quote is not None: prior=.85*prior+.15*quote
+    x=[prior,distance,left/900,atr/price,m['flow'],m['ofi'],book.get('imbalance',0),book.get('micro',0),m['move']/atr,pressure,impulse,quote if quote is not None else .5,float(quote is not None)]
+    for name in _BRAIN_VENUES:
+        v=rows.get(name); x.extend([v[1] if v else 0.,v[2] if v else 0.,float(v is not None)])
+    x=[float(v) for v in x]
+    model,status=titan_brain_model()
+    prob=float(_ai_predict_model(model,[x])[0]) if model is not None else prior
+    return prob,x,status
+
 def titan_brain_panel(sig,m,side,yes,no,price,source,volatility):
-    cross=titan_cross_snapshot(); rows=cross['rows']; model,status=titan_brain_model()
-    pred='—'
-    if model is not None and sig.get('data_valid') and side in ('UP','DOWN') and cross['count']>=3:
-        pred=f"{float(_ai_predict_model(model,[titan_brain_features(sig,m,cross,side)])[0])*100:.0f}%"
+    cross=m.get('cross',{'rows':{},'count':0,'errors':{}}); rows=cross['rows']
+    status=sig.get('brain_status','SIN DATOS'); pred='—'
+    if sig.get('data_valid'): pred=f"{sig['up_probability']}%"
     def fmt(v, suffix=''):
         return '—' if v is None else f'{v:+.2f}{suffix}'
     nodes=[]; paths=[]; cores=[]
@@ -5750,106 +5768,35 @@ def titan_brain_panel(sig,m,side,yes,no,price,source,volatility):
     diagnostics=' · '.join(f'{_nh.escape(k)}: {_nh.escape(v)}' for k,v in cross.get('errors',{}).items())
 
     signal_color='#55ffac' if side=='UP' else '#ff657a' if side=='DOWN' else '#8fa6b7'
-    return f'''<div class="p" style="padding:5px;margin:12px 0"><div class="sm" style="padding:8px">CEREBRO · {cross['count']}/6 MERCADOS CON DATOS RECIENTES</div><div style="position:relative;aspect-ratio:4/3;background:#061321 url(data:image/jpeg;base64,{_TITAN_BRAIN_IMAGE}) center/100% 100% no-repeat;border-radius:12px;overflow:hidden">{overlay}{''.join(nodes)}<div style="position:absolute;left:34%;top:86%;width:40%;height:10%;background:#071522ee;border:1px solid {signal_color};border-radius:10px;display:flex;align-items:center;justify-content:center;color:{signal_color};font-size:clamp(12px,4vw,24px);font-weight:800">{_nh.escape(side)}</div></div><div style="padding:9px;font-size:11px;color:#a9d6e9">{_nh.escape(status)} · Estimación de acierto: {pred}<br>IA consultiva; no cambia la señal. Mercado: { _nh.escape(str(source or 'sin fuente'))}. Actualización visual cada 2 s. Pulsos animados indican fuentes activas; valores reales. {diagnostics}</div></div>'''
-
-def titan_settlement_score(distance, atr, seconds_left, flow_score):
-    # Heuristic directional score, not a calibrated probability.
-    if distance is None or seconds_left is None or seconds_left <= 0:
-        return 0.0
-    minutes = max(float(seconds_left) / 60.0, 1.0 / 60.0)
-    scale = max(float(atr), 0.01) * math.sqrt(minutes)
-    # Bound the extrapolated impact of short-lived order flow.
-    drift = 0.55 * scale * float(np.clip(flow_score, -1, 1))
-    return math.tanh((float(distance) + drift) / scale)
-
+    return f'''<div class="p" style="padding:5px;margin:12px 0"><div class="sm" style="padding:8px">CEREBRO · {cross['count']}/6 MERCADOS CON DATOS RECIENTES</div><div style="position:relative;aspect-ratio:4/3;background:#061321 url(data:image/jpeg;base64,{_TITAN_BRAIN_IMAGE}) center/100% 100% no-repeat;border-radius:12px;overflow:hidden">{overlay}{''.join(nodes)}<div style="position:absolute;left:34%;top:86%;width:40%;height:10%;background:#071522ee;border:1px solid {signal_color};border-radius:10px;display:flex;align-items:center;justify-content:center;color:{signal_color};font-size:clamp(12px,4vw,24px);font-weight:800">{_nh.escape(side)}</div></div><div style="padding:9px;font-size:11px;color:#a9d6e9">{_nh.escape(status)} · Estimación UP: {pred}<br>Cerebro: única fuente de señales. Mercado: { _nh.escape(str(source or 'sin fuente'))}. Actualización visual cada 2 s. Pulsos animados indican fuentes activas; valores reales. {diagnostics}</div></div>'''
 
 def build_signal(df,target,seconds_left,live_price=None,price_source=None,whale=None,*,market=None,ut_live_price=None):
-    _TRACE_CONTEXT.build_id=None;_TRACE_CONTEXT.build_payload=None
-    m=titan_snapshot(); book=m["book"]
-    price=float(live_price) if live_price is not None else float(df.iloc[-1]["close"])
-    one=add_indicators(df); row=one.iloc[-1]
-    atr=float(row["atr"]); atr=atr if np.isfinite(atr) and atr>0 else max(price*.0005,1)
+    _TRACE_CONTEXT.build_id=None; _TRACE_CONTEXT.build_payload=None
+    m=titan_snapshot(); cross=titan_cross_snapshot(); m['cross']=cross
+    price=float(live_price) if live_price is not None else float(df.iloc[-1]['close'])
+    row=add_indicators(df).iloc[-1]; atr=float(row['atr'])
+    observed=getattr(_PRICE_OBSERVATIONS,'values',{}).get(price_source)
+    valid=bool(m['valid'] and cross['count']>=3 and target and price>0 and math.isfinite(atr) and atr>0 and observed and -5<=time.time()-observed<=LIVE_PRICE_MAX_AGE and seconds_left is not None and seconds_left>0)
+    prob=None; features=[]; status='SIN DATOS'; candidate=None
+    if valid:
+        prob,features,status=titan_brain_decide(price,float(target),seconds_left,atr,m,cross,market,row)
+        if not math.isfinite(prob): valid=False; prob=None
+        else: candidate='UP' if prob>=.5 else 'DOWN'
+    strength=round(prob*100) if prob is not None else None
+    score=(2*prob-1)*10 if prob is not None else 0.
     distance=price-target if target else None
-    score=.34*m["flow"]+.28*m["ofi"]+.20*book.get("imbalance",0)+.10*book.get("micro",0)+.08*math.tanh(m["move"]/atr)
-    cross=titan_cross_snapshot(); m["cross"]=cross
-    flow_score=.35*score+.65*cross["score"] if cross["count"]>=3 else score
-    score=titan_settlement_score(distance,atr,seconds_left,flow_score)
-    observed=getattr(_PRICE_OBSERVATIONS,"values",{}).get(price_source)
-    valid = bool(
-        m["valid"] and target and observed
-        and -5 <= time.time() - observed <= LIVE_PRICE_MAX_AGE
-        and seconds_left is not None and seconds_left > 0
-    )
-    candidate = None
-    if valid and abs(score) >= 0.19:
-        candidate = "UP" if score > 0 else "DOWN"
-    # Fast route only when independent pressure agrees with settlement direction.
-    if valid and cross["strong"] and abs(score)>=.12 and cross["direction"] == ("UP" if score>0 else "DOWN"):
-        candidate=cross["direction"]
-    strength = round(50 + 50 * float(np.clip(score, -1, 1)))
-    return dict(price=price,candle_price=float(row["close"]),candidate=candidate,quality="MICROESTRUCTURA",current_direction=candidate,data_valid=valid,price_source=price_source,price_observed_at=observed,final_score=score*10,technical_score=score*10,target_score=(distance or 0)/atr,distance=distance,distance_pct=distance/target*100 if target else None,momentum="ALCISTA" if score>0 else "BAJISTA",up_probability=strength,down_probability=100-strength,atr=atr,mom3=0,mom5=0,mom15=0,rsi=50,vol_ratio=0,ema="N/A",titan=m)
+    return dict(price=price,candle_price=float(row['close']),candidate=candidate,quality='CEREBRO',current_direction=candidate,data_valid=valid,price_source=price_source,price_observed_at=observed,final_score=score,technical_score=score,target_score=(distance or 0)/atr if atr>0 else 0,distance=distance,distance_pct=distance/target*100 if target else None,momentum='ALCISTA' if score>0 else 'BAJISTA',up_probability=strength,down_probability=100-strength if strength is not None else None,atr=atr,mom3=0,mom5=0,mom15=0,rsi=50,vol_ratio=0,ema='N/A',titan=m,brain_features=features,brain_status=status)
 
-
-def _reset_titan_pending(state):
-    state.update(pending_direction=None, pending_since=None, pending_count=0)
-
-
-def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=None):
-    """Confirma con muestras nuevas del libro y guarda la primera señal de la ronda."""
-    if state.get("signal_engine_revision") != BACKGROUND_DATA_REVISION:
-        state.update(signal_engine_revision=BACKGROUND_DATA_REVISION,
-                     active_direction=None, active_since=None, titan_last_sample_at=None)
-        _reset_titan_pending(state)
-
-    actual = get_seconds_remaining(market)
-    if actual is None or actual <= 0 or (seconds_left is not None and seconds_left <= 0):
-        state.update(active_direction=None, active_since=None)
-        _reset_titan_pending(state)
-        return
-
-    now_ts = now.timestamp()
-    previous = state.get("titan_last_sample_at")
-    if previous is not None and now_ts - previous > SIGNAL_CONFIRM_MAX_GAP:
-        state.update(active_direction=None, active_since=None)
-        _reset_titan_pending(state)
-
-    if not signal or not signal.get("data_valid"):
-        _reset_titan_pending(state)
-        return
-
-    book = signal["titan"]["book"]
-    sample_at = book["at"]
-    if not 0 <= now_ts - sample_at <= SIGNAL_CONFIRM_MAX_GAP:
-        _reset_titan_pending(state)
-        return
-    if previous is not None and sample_at <= previous:
-        return
-    state["titan_last_sample_at"] = sample_at
-
-    active = state.get("active_direction")
-    score = signal["final_score"] / 10
-    if not math.isfinite(score) or candidate not in ("UP", "DOWN") or candidate == active:
-        _reset_titan_pending(state)
-        return
-    cross=signal["titan"].get("cross",{})
-    fast=bool(active and cross.get("strong") and cross.get("direction")==candidate and abs(score)>=.12)
-    if active and abs(score) < 0.28 and not fast:
-        _reset_titan_pending(state)
-        return
-
-    if state.get("pending_direction") != candidate:
-        state.update(pending_direction=candidate, pending_since=sample_at, pending_count=1)
-        return
-    state["pending_count"] += 1
-    if sample_at - state["pending_since"] < (1 if fast else 8 if active else 4) or state["pending_count"] < (2 if fast else 3):
-        return
-
-    state.update(active_direction=candidate, active_since=now)
-    if state.get("first_direction") not in ("UP", "DOWN"):
-        first_price = get_yes_ask(market) if candidate == "UP" else get_no_ask(market)
-        state.update(first_direction=candidate, first_signal_time=now,
-                     first_signal_seconds=actual, first_signal_price=first_price)
-    _reset_titan_pending(state)
+def confirm_round_candidate(state,candidate,market,seconds_left,now,signal=None):
+    if state.get('signal_engine_revision')!=BACKGROUND_DATA_REVISION:
+        state.update(signal_engine_revision=BACKGROUND_DATA_REVISION,active_direction=None,active_since=None)
+    state.update(pending_direction=None,pending_since=None,pending_count=0,opening_conflict=None,retention_warning=None)
+    actual=get_seconds_remaining(market)
+    if not signal or not signal.get('data_valid') or actual is None or actual<=0 or seconds_left is None or seconds_left<=0 or candidate not in ('UP','DOWN'):
+        state.update(active_direction=None,active_since=None); return
+    if state.get('active_direction')!=candidate: state.update(active_direction=candidate,active_since=now)
+    if state.get('first_direction') not in ('UP','DOWN'):
+        state.update(first_direction=candidate,first_signal_time=now,first_signal_seconds=actual,first_signal_price=get_yes_ask(market) if candidate=='UP' else get_no_ask(market))
 
 
 # Native component protocol: no third-party package or separate deployment file.
@@ -5906,8 +5853,8 @@ def titan_dashboard():
     first = state.get('first_direction') or '—'
     saved_side = state.get('last_confirmed_display') or state.get('first_direction')
     live_signal = side in ('UP','DOWN') and bool(sig.get('data_valid')) and left is not None and left > 0
-    if not live_signal and left is not None and left > 0 and saved_side in ('UP','DOWN'):
-        side = saved_side
+    if not live_signal:
+        side = 'SIN SEÑAL'
     signal_status = 'VIGENTE' if live_signal else 'ÚLTIMA CONFIRMADA · REVALIDANDO' if side in ('UP','DOWN') else 'SIN CONFIRMACIÓN'
     stats = titan_new_stats()
     rate = f"{stats['win_rate']:.0f}%" if stats['decided'] else '—'
@@ -5961,7 +5908,7 @@ def titan_dashboard():
     change_text=f'{change:+.2f}%' if change is not None else '—'
     diff_text=f'{price-target:+,.2f} USD' if price is not None and target else '—'
     diff_color='#56f3aa' if price is not None and target and price>=target else '#ef7177'
-    html=f'''<style>.tx{{font-family:system-ui,-apple-system,sans-serif;color:#ecf4f1;max-width:550px;margin:auto;font-variant-numeric:tabular-nums}}.tx *{{box-sizing:border-box}}.tx svg{{display:block;margin-left:auto;margin-right:auto}}.tx .p{{background:linear-gradient(140deg,#172222,#0d1517 75%);border:1px solid #293c37;border-radius:16px;padding:14px;margin:10px 0;position:relative;overflow:hidden;box-shadow:inset 0 1px 0 #ffffff08,0 5px 18px #00000020}}.tx .p:before{{content:"";position:absolute;height:1px;top:0;width:60%;background:linear-gradient(90deg,transparent,#85ffbc,transparent);animation:txshine 4s infinite}}.tx .sm{{color:#849e95;font-size:10px;letter-spacing:1.5px}}.tx .f{{display:flex;justify-content:space-between;align-items:center;gap:10px}}.tx .g{{display:grid;grid-template-columns:1fr 1fr;gap:9px}}.tx .n{{font-size:25px;font-weight:700;margin-top:6px;letter-spacing:-1px}}.tx .green{{color:#56f3aa}}.tx .red{{color:#ef7177}}.tx .bars{{display:flex;gap:3px;height:17px;margin-top:8px}}.tx .bars span{{flex:1;border-radius:2px;transition:background-color .65s ease}}.tx .orbit{{transform-origin:50px 50px;animation:txspin 3s linear infinite}}.tx .scan{{transform-origin:75px 75px;animation:txspin 5s linear infinite}}@keyframes txshine{{from{{left:-60%}}to{{left:100%}}}}@keyframes txpulse{{50%{{opacity:.5}}}}@keyframes txspin{{to{{transform:rotate(360deg)}}}}</style><div class="tx"><div class="f" style="padding:7px 2px 10px"><div style="display:flex;align-items:center;gap:10px"><svg viewBox="0 0 58 62" width="48"><path d="M29 2L55 16V45L29 60L3 45V16Z" fill="#112920" stroke="#54d99b"/><path d="M12 19L29 12L46 19L29 44Z" fill="none" stroke="#a7ffd2" stroke-width="2"/><path d="M17 24L29 30L41 24M29 30V49" fill="none" stroke="#55eea4" stroke-width="3"/></svg><div><div style="font-size:25px;font-weight:900;letter-spacing:4px">TITAN <span class="green">X</span></div><div class="sm">MARKET INTELLIGENCE</div></div></div><div class="sm green">BTC · 15M</div></div><div class="p"><div class="f"><div><div class="sm">BITCOIN INDEX · {source or 'SIN DATOS'}</div><div class="n" style="font-size:32px">{fmt(price)}</div><div class="green" style="font-size:12px;margin-top:6px">{change_text} · BTC/USD</div></div></div></div><div class="p" style="text-align:center"><div class="sm">DIRECTIONAL ENGINE · {'ACTIVO' if sig.get('data_valid') else 'SIN DATOS SUFICIENTES'}</div><svg viewBox="0 0 360 233" style="width:100%;max-width:360px"><defs><linearGradient id="txg"><stop stop-color="#d75c4e"/><stop offset=".36" stop-color="#e4b879"/><stop offset=".54" stop-color="#d5d9c3"/><stop offset=".76" stop-color="#8cbbc2"/><stop offset="1" stop-color="#50eaa2"/></linearGradient></defs><path d="M44 161A140 140 0 0 1 316 161" stroke="#253a32" stroke-width="24" fill="none" stroke-linecap="round"/><path d="M44 161A140 140 0 0 1 316 161" stroke="url(#txg)" stroke-width="19" fill="none" stroke-linecap="round"/>{gauge_ticks}<g class="tx-needle"><path d="M173 143L180 30L188 150Z" fill="#eafff3"/><circle cx="180" cy="143" r="9" fill="#d5eae0"/></g><text x="180" y="191" fill="{'#56f3aa' if score is not None and score>=50 else '#ef7177' if score is not None else '#8ba99b'}" font-size="38" font-weight="bold" text-anchor="middle">{str(strength)+'%' if strength is not None else '—'}</text><text x="180" y="211" fill="#8ba99b" font-size="10" text-anchor="middle">FUERZA · NO PROBABILIDAD</text></svg><div style="border:1px solid {color};border-radius:10px;padding:12px;background:#0a1920;color:{color};font-weight:900;font-size:32px">{side}<div class="sm" style="font-size:9px;margin-top:4px">{signal_status}</div></div><div class="f" style="margin-top:15px;font-size:11px"><span class="green">COMPRAS {f'{pct:.0f}%' if pct is not None else '—'}</span><span class="red">VENTAS {f'{100-pct:.0f}%' if pct is not None else '—'}</span></div><div class="bars">{bars}</div></div><div class="p"><div class="sm green">KALSHI · BTC 15 MIN</div><div class="f"><div><div class="sm">TARGET DE RONDA</div><div class="n">{fmt(target)}</div><div class="sm">DISTANCIA</div><div style="color:{diff_color};margin-top:5px">{diff_text}</div></div><svg viewBox="0 0 100 100" width="105"><circle cx="50" cy="50" r="44" stroke="#273c33" fill="none" stroke-width="3"/><circle class="tx-clock-ring" cx="50" cy="50" r="44" fill="none" stroke="#54f5a8" stroke-width="3" stroke-dasharray="{max(0,min(900,left or 0))/900*277} 277" transform="rotate(-90 50 50)"/><g class="orbit"><circle cx="50" cy="6" r="3" fill="#c9ffe2"/></g><text class="tx-clock-text" x="50" y="53" text-anchor="middle" fill="#ecfff4" font-size="24">{countdown}</text><text x="50" y="67" text-anchor="middle" fill="#8bafa0" font-size="8">RESTANTE</text></svg></div><div class="g"><div class="p" style="background:#163a2b"><div class="sm green">↑ SUBE / YES</div><div class="n green">{cents(yes)}</div></div><div class="p" style="background:#2b2023"><div class="sm red">↓ BAJA / NO</div><div class="n red">{cents(no)}</div></div></div></div><div class="p chart-panel"><div class="f"><b>BTC/USD</b><span class="sm green">1m · VELAS</span></div><div class="chart-tools"><button id="chart-minus" type="button">−</button><button id="chart-plus" type="button">+</button><button id="chart-live" type="button">EN VIVO</button></div><canvas id="interactive-candles"></canvas><div class="f sm" style="margin-top:8px"><span>◆ TARGET</span><span class="green">● BTC INDEX</span><span>▥ VOLUMEN</span></div></div><div class="g"><div class="p"><div class="sm">RADAR DE LIQUIDEZ</div><svg viewBox="0 0 150 150" style="width:100%"><g fill="none" stroke="#29483b"><circle cx="75" cy="75" r="64"/><circle cx="75" cy="75" r="46"/><circle cx="75" cy="75" r="27"/><path d="M75 10V140M10 75H140M30 30L120 120M120 30L30 120"/></g><g class="scan"><path d="M75 75L75 11A64 64 0 0 1 139 75Z" fill="#55ff99" opacity="{.2 if m['valid'] else 0}"/><path d="M75 75L139 75" stroke="#62ffa6"/></g>{radarpoints}<circle cx="75" cy="75" r="3" fill="#aaffd0"/></svg><div class="sm">{'LECTURA ACTUAL' if m['valid'] else 'SIN DATOS'}</div></div><div class="p"><div class="sm">PROFUNDIDAD L2</div><div style="display:grid;gap:5px;margin-top:12px">{depth}</div><div class="sm green" style="margin-top:10px">{f"DESEQUILIBRIO {imbalance*100:+.0f}%" if imbalance is not None else "SIN DATOS"}</div></div></div><div class="p"><div class="sm">FLUJO NETO · 30 SEG</div><div class="n green">{fmt(m['buy']-m['sell']) if m['valid'] else '—'}</div><div class="f"><span class="green">{fmt(m['buy'])}</span><span class="red">{fmt(m['sell'])}</span></div></div><div class="g"><div class="p"><div class="sm">VELOCIDAD</div><div class="green" style="font-weight:bold;margin-top:10px">{velocity}</div><div style="display:flex;align-items:end;gap:3px;height:30px;margin-top:10px">{speedbars}</div></div><div class="p"><div class="sm">RANGO · 15 VELAS</div><div style="color:#eac78c;font-weight:bold;margin-top:10px">{volatility}</div></div></div><div class="p"><div class="sm">SINCRONIZACIÓN DEL MOTOR</div><div class="green">COINBASE · {'ACTIVO' if m['valid'] else 'CONECTANDO'} · MULTIMERCADO {m.get("cross",{}).get("count",0)}/6</div><div class="sm">KALSHI · {'RONDA ACTIVA' if market else 'SIN RONDA'}</div></div><div class="f sm" style="padding:17px 6px;text-align:center"><span class="green">⌁ MERCADO</span><a href="?page=settings" style="color:#849e95">▥ HISTORIAL / AJUSTES</a></div><div class="tx-status" style="text-align:center"></div></div>'''
+    html=f'''<style>.tx{{font-family:system-ui,-apple-system,sans-serif;color:#ecf4f1;max-width:550px;margin:auto;font-variant-numeric:tabular-nums}}.tx *{{box-sizing:border-box}}.tx svg{{display:block;margin-left:auto;margin-right:auto}}.tx .p{{background:linear-gradient(140deg,#172222,#0d1517 75%);border:1px solid #293c37;border-radius:16px;padding:14px;margin:10px 0;position:relative;overflow:hidden;box-shadow:inset 0 1px 0 #ffffff08,0 5px 18px #00000020}}.tx .p:before{{content:"";position:absolute;height:1px;top:0;width:60%;background:linear-gradient(90deg,transparent,#85ffbc,transparent);animation:txshine 4s infinite}}.tx .sm{{color:#849e95;font-size:10px;letter-spacing:1.5px}}.tx .f{{display:flex;justify-content:space-between;align-items:center;gap:10px}}.tx .g{{display:grid;grid-template-columns:1fr 1fr;gap:9px}}.tx .n{{font-size:25px;font-weight:700;margin-top:6px;letter-spacing:-1px}}.tx .green{{color:#56f3aa}}.tx .red{{color:#ef7177}}.tx .bars{{display:flex;gap:3px;height:17px;margin-top:8px}}.tx .bars span{{flex:1;border-radius:2px;transition:background-color .65s ease}}.tx .orbit{{transform-origin:50px 50px;animation:txspin 3s linear infinite}}.tx .scan{{transform-origin:75px 75px;animation:txspin 5s linear infinite}}@keyframes txshine{{from{{left:-60%}}to{{left:100%}}}}@keyframes txpulse{{50%{{opacity:.5}}}}@keyframes txspin{{to{{transform:rotate(360deg)}}}}</style><div class="tx"><div class="f" style="padding:7px 2px 10px"><div style="display:flex;align-items:center;gap:10px"><svg viewBox="0 0 58 62" width="48"><path d="M29 2L55 16V45L29 60L3 45V16Z" fill="#112920" stroke="#54d99b"/><path d="M12 19L29 12L46 19L29 44Z" fill="none" stroke="#a7ffd2" stroke-width="2"/><path d="M17 24L29 30L41 24M29 30V49" fill="none" stroke="#55eea4" stroke-width="3"/></svg><div><div style="font-size:25px;font-weight:900;letter-spacing:4px">TITAN <span class="green">X</span></div><div class="sm">MARKET INTELLIGENCE</div></div></div><div class="sm green">BTC · 15M</div></div><div class="p"><div class="f"><div><div class="sm">BITCOIN INDEX · {source or 'SIN DATOS'}</div><div class="n" style="font-size:32px">{fmt(price)}</div><div class="green" style="font-size:12px;margin-top:6px">{change_text} · BTC/USD</div></div></div></div><div class="p" style="text-align:center"><div class="sm">CEREBRO · MOTOR ÚNICO · {'ACTIVO' if sig.get('data_valid') else 'SIN DATOS SUFICIENTES'}</div><svg viewBox="0 0 360 233" style="width:100%;max-width:360px"><defs><linearGradient id="txg"><stop stop-color="#d75c4e"/><stop offset=".36" stop-color="#e4b879"/><stop offset=".54" stop-color="#d5d9c3"/><stop offset=".76" stop-color="#8cbbc2"/><stop offset="1" stop-color="#50eaa2"/></linearGradient></defs><path d="M44 161A140 140 0 0 1 316 161" stroke="#253a32" stroke-width="24" fill="none" stroke-linecap="round"/><path d="M44 161A140 140 0 0 1 316 161" stroke="url(#txg)" stroke-width="19" fill="none" stroke-linecap="round"/>{gauge_ticks}<g class="tx-needle"><path d="M173 143L180 30L188 150Z" fill="#eafff3"/><circle cx="180" cy="143" r="9" fill="#d5eae0"/></g><text x="180" y="191" fill="{'#56f3aa' if score is not None and score>=50 else '#ef7177' if score is not None else '#8ba99b'}" font-size="38" font-weight="bold" text-anchor="middle">{str(strength)+'%' if strength is not None else '—'}</text><text x="180" y="211" fill="#8ba99b" font-size="10" text-anchor="middle">ESTIMACIÓN DEL CEREBRO</text></svg><div style="border:1px solid {color};border-radius:10px;padding:12px;background:#0a1920;color:{color};font-weight:900;font-size:32px">{side}<div class="sm" style="font-size:9px;margin-top:4px">{signal_status}</div></div><div class="f" style="margin-top:15px;font-size:11px"><span class="green">COMPRAS {f'{pct:.0f}%' if pct is not None else '—'}</span><span class="red">VENTAS {f'{100-pct:.0f}%' if pct is not None else '—'}</span></div><div class="bars">{bars}</div></div><div class="p"><div class="sm green">KALSHI · BTC 15 MIN</div><div class="f"><div><div class="sm">TARGET DE RONDA</div><div class="n">{fmt(target)}</div><div class="sm">DISTANCIA</div><div style="color:{diff_color};margin-top:5px">{diff_text}</div></div><svg viewBox="0 0 100 100" width="105"><circle cx="50" cy="50" r="44" stroke="#273c33" fill="none" stroke-width="3"/><circle class="tx-clock-ring" cx="50" cy="50" r="44" fill="none" stroke="#54f5a8" stroke-width="3" stroke-dasharray="{max(0,min(900,left or 0))/900*277} 277" transform="rotate(-90 50 50)"/><g class="orbit"><circle cx="50" cy="6" r="3" fill="#c9ffe2"/></g><text class="tx-clock-text" x="50" y="53" text-anchor="middle" fill="#ecfff4" font-size="24">{countdown}</text><text x="50" y="67" text-anchor="middle" fill="#8bafa0" font-size="8">RESTANTE</text></svg></div><div class="g"><div class="p" style="background:#163a2b"><div class="sm green">↑ SUBE / YES</div><div class="n green">{cents(yes)}</div></div><div class="p" style="background:#2b2023"><div class="sm red">↓ BAJA / NO</div><div class="n red">{cents(no)}</div></div></div></div><div class="p chart-panel"><div class="f"><b>BTC/USD</b><span class="sm green">1m · VELAS</span></div><div class="chart-tools"><button id="chart-minus" type="button">−</button><button id="chart-plus" type="button">+</button><button id="chart-live" type="button">EN VIVO</button></div><canvas id="interactive-candles"></canvas><div class="f sm" style="margin-top:8px"><span>◆ TARGET</span><span class="green">● BTC INDEX</span><span>▥ VOLUMEN</span></div></div><div class="g"><div class="p"><div class="sm">RADAR DE LIQUIDEZ</div><svg viewBox="0 0 150 150" style="width:100%"><g fill="none" stroke="#29483b"><circle cx="75" cy="75" r="64"/><circle cx="75" cy="75" r="46"/><circle cx="75" cy="75" r="27"/><path d="M75 10V140M10 75H140M30 30L120 120M120 30L30 120"/></g><g class="scan"><path d="M75 75L75 11A64 64 0 0 1 139 75Z" fill="#55ff99" opacity="{.2 if m['valid'] else 0}"/><path d="M75 75L139 75" stroke="#62ffa6"/></g>{radarpoints}<circle cx="75" cy="75" r="3" fill="#aaffd0"/></svg><div class="sm">{'LECTURA ACTUAL' if m['valid'] else 'SIN DATOS'}</div></div><div class="p"><div class="sm">PROFUNDIDAD L2</div><div style="display:grid;gap:5px;margin-top:12px">{depth}</div><div class="sm green" style="margin-top:10px">{f"DESEQUILIBRIO {imbalance*100:+.0f}%" if imbalance is not None else "SIN DATOS"}</div></div></div><div class="p"><div class="sm">FLUJO NETO · 30 SEG</div><div class="n green">{fmt(m['buy']-m['sell']) if m['valid'] else '—'}</div><div class="f"><span class="green">{fmt(m['buy'])}</span><span class="red">{fmt(m['sell'])}</span></div></div><div class="g"><div class="p"><div class="sm">VELOCIDAD</div><div class="green" style="font-weight:bold;margin-top:10px">{velocity}</div><div style="display:flex;align-items:end;gap:3px;height:30px;margin-top:10px">{speedbars}</div></div><div class="p"><div class="sm">RANGO · 15 VELAS</div><div style="color:#eac78c;font-weight:bold;margin-top:10px">{volatility}</div></div></div><div class="p"><div class="sm">SINCRONIZACIÓN DEL MOTOR</div><div class="green">COINBASE · {'ACTIVO' if m['valid'] else 'CONECTANDO'} · MULTIMERCADO {m.get("cross",{}).get("count",0)}/6</div><div class="sm">KALSHI · {'RONDA ACTIVA' if market else 'SIN RONDA'}</div></div><div class="f sm" style="padding:17px 6px;text-align:center"><span class="green">⌁ MERCADO</span><a href="?page=settings" style="color:#849e95">▥ HISTORIAL / AJUSTES</a></div><div class="tx-status" style="text-align:center"></div></div>'''
     # Presentation only: official results are counted using the stored first signal.
     first_color = '#56f3aa' if first == 'UP' else '#ef7177' if first == 'DOWN' else '#91aabb'
     summary = f'''<div class="status-line"><span>{engine_label}</span><span>{connection_label}</span></div><div class="signal-strip"><div class="p"><div class="sm">SEÑAL ACTUAL</div><div class="n" style="color:{color}">{side}</div><div class="sm" style="font-size:9px">{signal_status}</div></div><div class="p"><div class="sm">PRIMERA SEÑAL</div><div class="n" style="color:{first_color}">{first}</div><div class="sm" style="font-size:9px">REGISTRO DE RONDA</div></div></div><div class="p"><div class="sm">EFECTIVIDAD · NUEVO REGISTRO</div><div class="f" style="margin-top:8px"><div><div class="green">WIN</div><div class="n green">{stats['wins']}</div></div><div><div class="red">LOSS</div><div class="n red">{stats['losses']}</div></div><svg class="stat-ring" width="74" viewBox="0 0 80 80"><circle cx="40" cy="40" r="33" fill="none" stroke="#263e50" stroke-width="5"/><circle cx="40" cy="40" r="33" fill="none" stroke="#56f3aa" stroke-width="5" stroke-linecap="round" stroke-dasharray="{stats['win_rate']/100*207.35} 207.35" transform="rotate(-90 40 40)"/><text x="40" y="45" text-anchor="middle" fill="#eafff5" font-size="17" font-weight="bold">{rate}</text></svg></div></div>'''
