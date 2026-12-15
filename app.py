@@ -1358,8 +1358,8 @@ def save_round_history(state):
                     observed_result=excluded.observed_result''',
                 (state['ticker'], target, price, observed, first, pending, first, fst,
                  datetime.now(timezone.utc).isoformat(), observed, observed_result))
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[TITAN HISTORY SAVE] {type(exc).__name__}: {exc}")
 
 
 def verified_binary_outcome(market, ticker, now=None):
@@ -1573,12 +1573,40 @@ def _kalshi_public_json(path, params=None, ttl=2.0, timeout=6):
     return _kalshi_public_reads().get(path, params=params, ttl=ttl, timeout=timeout)
 
 
-def reconcile_history_once(limit=4, fetch_market=None):
+def recover_history_signals():
+    """Recupera primeras señales confirmadas, incluso tras cerrar la página."""
+    conn = _round_db()
+    try:
+        rows = conn.execute("SELECT ticker,payload FROM round_state").fetchall()
+    finally:
+        conn.close()
+    with _history_db() as history:
+        for ticker, payload in rows:
+            state = json.loads(payload)
+            first = state.get('first_direction')
+            stamp = state.get('first_signal_time')
+            if first not in ('UP','DOWN') or not stamp:
+                continue
+            history.execute("""INSERT INTO round_history
+                (ticker,target,bot_signal,result,first_signal,first_signal_time,closed_at,verification_status)
+                VALUES (?,?,?,'PENDIENTE',?,?,?,'pending')
+                ON CONFLICT(ticker) DO UPDATE SET
+                first_signal=COALESCE(round_history.first_signal,excluded.first_signal),
+                first_signal_time=COALESCE(round_history.first_signal_time,excluded.first_signal_time),
+                bot_signal=COALESCE(round_history.first_signal,excluded.first_signal),
+                result=CASE WHEN round_history.verification_status='official' THEN
+                    CASE WHEN COALESCE(round_history.first_signal,excluded.first_signal)=round_history.final_outcome
+                    THEN 'GANADA' ELSE 'PERDIDA' END ELSE 'PENDIENTE' END""",
+                (ticker,state.get('last_target'),first,first,stamp,stamp))
+
+
+def reconcile_history_once(limit=12, fetch_market=None):
     """Consulta resultados públicos fuera del motor de señales."""
+    recover_history_signals()
     with _history_db() as conn:
         tickers = [row[0] for row in conn.execute('''SELECT ticker FROM round_history
             WHERE verification_status != 'official' AND ticker LIKE 'KXBTC15M-%'
-            ORDER BY COALESCE(last_verification_attempt,''),closed_at DESC LIMIT ?''', (int(limit),))]
+            ORDER BY CASE WHEN julianday(first_signal_time) >= julianday('now','-1 day') THEN 0 ELSE 1 END, COALESCE(last_verification_attempt,''),closed_at DESC LIMIT ?''', (int(limit),))]
     verified = 0
     for ticker in tickers:
         try:
@@ -1605,10 +1633,10 @@ def reconcile_history_once(limit=4, fetch_market=None):
                     final_btc=COALESCE(?,final_btc),
                     result=CASE WHEN first_signal NOT IN ('UP','DOWN') OR first_signal IS NULL THEN 'NO TRADE'
                                 WHEN first_signal=? THEN 'GANADA' ELSE 'PERDIDA' END,
-                    verification_status='official',official_result=?,settlement_at=?,verified_at=?,verified_expiration_value=?
+                    verification_status='official',official_result=?,settlement_at=?,verified_at=?,verified_expiration_value=?,closed_at=?
                     WHERE ticker=?''',
                     (outcome, expiration, outcome, market['result'], market['settlement_ts'],
-                     datetime.now(timezone.utc).isoformat(), expiration, ticker))
+                     datetime.now(timezone.utc).isoformat(), expiration, market['settlement_ts'], ticker))
             verified += 1
         except Exception:
             continue
@@ -5712,9 +5740,10 @@ def titan_new_stats():
             conn.execute("CREATE TABLE IF NOT EXISTS titan_eval_epoch (id INTEGER PRIMARY KEY, started TEXT NOT NULL)")
             conn.execute("INSERT OR IGNORE INTO titan_eval_epoch VALUES (1, ?)", (datetime.now(timezone.utc).isoformat(),))
             wins, losses = conn.execute("""SELECT COALESCE(SUM(CASE WHEN (first_signal='UP' AND official_result='yes') OR (first_signal='DOWN' AND official_result='no') THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN (first_signal='UP' AND official_result='no') OR (first_signal='DOWN' AND official_result='yes') THEN 1 ELSE 0 END),0) FROM round_history WHERE verification_status='official' AND official_result IN ('yes','no') AND julianday(first_signal_time) >= julianday((SELECT started FROM titan_eval_epoch WHERE id=1))""").fetchone()
-        return dict(wins=wins,losses=losses,decided=wins+losses,win_rate=100*wins/(wins+losses) if wins+losses else 0)
+            pending = conn.execute("""SELECT COUNT(*) FROM round_history WHERE verification_status!='official' AND first_signal IN ('UP','DOWN') AND julianday(first_signal_time)>=julianday((SELECT started FROM titan_eval_epoch WHERE id=1))""").fetchone()[0]
+        return dict(wins=wins,losses=losses,pending=pending,decided=wins+losses,win_rate=100*wins/(wins+losses) if wins+losses else 0)
     except Exception:
-        return dict(wins='—',losses='—',decided=0,win_rate=0)
+        return dict(wins='—',losses='—',pending='—',decided=0,win_rate=0)
 
 @st.fragment(run_every="2s")
 def titan_dashboard():
@@ -5805,7 +5834,7 @@ def titan_dashboard():
     html=f'''<style>.tx{{font-family:system-ui,-apple-system,sans-serif;color:#ecf4f1;max-width:550px;margin:auto;font-variant-numeric:tabular-nums}}.tx *{{box-sizing:border-box}}.tx svg{{display:block;margin-left:auto;margin-right:auto}}.tx .p{{background:linear-gradient(140deg,#172222,#0d1517 75%);border:1px solid #293c37;border-radius:16px;padding:14px;margin:10px 0;position:relative;overflow:hidden;box-shadow:inset 0 1px 0 #ffffff08,0 5px 18px #00000020}}.tx .p:before{{content:"";position:absolute;height:1px;top:0;width:60%;background:linear-gradient(90deg,transparent,#85ffbc,transparent);animation:txshine 4s infinite}}.tx .sm{{color:#849e95;font-size:10px;letter-spacing:1.5px}}.tx .f{{display:flex;justify-content:space-between;align-items:center;gap:10px}}.tx .g{{display:grid;grid-template-columns:1fr 1fr;gap:9px}}.tx .n{{font-size:25px;font-weight:700;margin-top:6px;letter-spacing:-1px}}.tx .green{{color:#56f3aa}}.tx .red{{color:#ef7177}}.tx .bars{{display:flex;gap:3px;height:17px;margin-top:8px}}.tx .bars span{{flex:1;border-radius:2px;transition:background-color .65s ease}}.tx .orbit{{transform-origin:50px 50px;animation:txspin 3s linear infinite}}.tx .scan{{transform-origin:75px 75px;animation:txspin 5s linear infinite}}@keyframes txshine{{from{{left:-60%}}to{{left:100%}}}}@keyframes txpulse{{50%{{opacity:.5}}}}@keyframes txspin{{to{{transform:rotate(360deg)}}}}</style><div class="tx"><div class="f" style="padding:7px 2px 10px"><div style="display:flex;align-items:center;gap:10px"><svg viewBox="0 0 58 62" width="48"><path d="M29 2L55 16V45L29 60L3 45V16Z" fill="#112920" stroke="#54d99b"/><path d="M12 19L29 12L46 19L29 44Z" fill="none" stroke="#a7ffd2" stroke-width="2"/><path d="M17 24L29 30L41 24M29 30V49" fill="none" stroke="#55eea4" stroke-width="3"/></svg><div><div style="font-size:25px;font-weight:900;letter-spacing:4px">TITAN <span class="green">X</span></div><div class="sm">MARKET INTELLIGENCE</div></div></div><div class="sm green">BTC · 15M</div></div><div class="p"><div class="f"><div><div class="sm">BITCOIN INDEX · {source or 'SIN DATOS'}</div><div class="n" style="font-size:32px">{fmt(price)}</div><div class="green" style="font-size:12px;margin-top:6px">{change_text} · BTC/USD</div></div></div></div><div class="p" style="text-align:center"><div class="sm">DIRECTIONAL ENGINE · {'ACTIVO' if sig.get('data_valid') else 'SIN DATOS SUFICIENTES'}</div><svg viewBox="0 0 360 233" style="width:100%;max-width:360px"><defs><linearGradient id="txg"><stop stop-color="#d75c4e"/><stop offset=".36" stop-color="#e4b879"/><stop offset=".54" stop-color="#d5d9c3"/><stop offset=".76" stop-color="#8cbbc2"/><stop offset="1" stop-color="#50eaa2"/></linearGradient></defs><path d="M44 161A140 140 0 0 1 316 161" stroke="#253a32" stroke-width="24" fill="none" stroke-linecap="round"/><path d="M44 161A140 140 0 0 1 316 161" stroke="url(#txg)" stroke-width="19" fill="none" stroke-linecap="round"/>{gauge_ticks}<g class="tx-needle"><path d="M173 143L180 30L188 150Z" fill="#eafff3"/><circle cx="180" cy="143" r="9" fill="#d5eae0"/></g><text x="180" y="191" fill="{'#56f3aa' if score is not None and score>=50 else '#ef7177' if score is not None else '#8ba99b'}" font-size="38" font-weight="bold" text-anchor="middle">{str(strength)+'%' if strength is not None else '—'}</text><text x="180" y="211" fill="#8ba99b" font-size="10" text-anchor="middle">FUERZA · NO PROBABILIDAD</text></svg><div style="border:1px solid {color};border-radius:10px;padding:12px;background:#0a1920;color:{color};font-weight:900;font-size:32px">{side}<div class="sm" style="font-size:9px;margin-top:4px">{signal_status}</div></div><div class="f" style="margin-top:15px;font-size:11px"><span class="green">COMPRAS {f'{pct:.0f}%' if pct is not None else '—'}</span><span class="red">VENTAS {f'{100-pct:.0f}%' if pct is not None else '—'}</span></div><div class="bars">{bars}</div></div><div class="p"><div class="sm green">KALSHI · BTC 15 MIN</div><div class="f"><div><div class="sm">TARGET DE RONDA</div><div class="n">{fmt(target)}</div><div class="sm">DISTANCIA</div><div style="color:{diff_color};margin-top:5px">{diff_text}</div></div><svg viewBox="0 0 100 100" width="105"><circle cx="50" cy="50" r="44" stroke="#273c33" fill="none" stroke-width="3"/><circle class="tx-clock-ring" cx="50" cy="50" r="44" fill="none" stroke="#54f5a8" stroke-width="3" stroke-dasharray="{max(0,min(900,left or 0))/900*277} 277" transform="rotate(-90 50 50)"/><g class="orbit"><circle cx="50" cy="6" r="3" fill="#c9ffe2"/></g><text class="tx-clock-text" x="50" y="53" text-anchor="middle" fill="#ecfff4" font-size="24">{countdown}</text><text x="50" y="67" text-anchor="middle" fill="#8bafa0" font-size="8">RESTANTE</text></svg></div><div class="g"><div class="p" style="background:#163a2b"><div class="sm green">↑ SUBE / YES</div><div class="n green">{cents(yes)}</div></div><div class="p" style="background:#2b2023"><div class="sm red">↓ BAJA / NO</div><div class="n red">{cents(no)}</div></div></div></div><div class="p chart-panel"><div class="f"><b>BTC/USD</b><span class="sm green">1m · VELAS</span></div><div class="chart-tools"><button id="chart-minus" type="button">−</button><button id="chart-plus" type="button">+</button><button id="chart-live" type="button">EN VIVO</button></div><canvas id="interactive-candles"></canvas><div class="f sm" style="margin-top:8px"><span>◆ TARGET</span><span class="green">● BTC INDEX</span><span>▥ VOLUMEN</span></div></div><div class="g"><div class="p"><div class="sm">RADAR DE LIQUIDEZ</div><svg viewBox="0 0 150 150" style="width:100%"><g fill="none" stroke="#29483b"><circle cx="75" cy="75" r="64"/><circle cx="75" cy="75" r="46"/><circle cx="75" cy="75" r="27"/><path d="M75 10V140M10 75H140M30 30L120 120M120 30L30 120"/></g><g class="scan"><path d="M75 75L75 11A64 64 0 0 1 139 75Z" fill="#55ff99" opacity="{.2 if m['valid'] else 0}"/><path d="M75 75L139 75" stroke="#62ffa6"/></g>{radarpoints}<circle cx="75" cy="75" r="3" fill="#aaffd0"/></svg><div class="sm">{'LECTURA ACTUAL' if m['valid'] else 'SIN DATOS'}</div></div><div class="p"><div class="sm">PROFUNDIDAD L2</div><div style="display:grid;gap:5px;margin-top:12px">{depth}</div><div class="sm green" style="margin-top:10px">{f"DESEQUILIBRIO {imbalance*100:+.0f}%" if imbalance is not None else "SIN DATOS"}</div></div></div><div class="p"><div class="sm">FLUJO NETO · 30 SEG</div><div class="n green">{fmt(m['buy']-m['sell']) if m['valid'] else '—'}</div><div class="f"><span class="green">{fmt(m['buy'])}</span><span class="red">{fmt(m['sell'])}</span></div></div><div class="g"><div class="p"><div class="sm">VELOCIDAD</div><div class="green" style="font-weight:bold;margin-top:10px">{velocity}</div><div style="display:flex;align-items:end;gap:3px;height:30px;margin-top:10px">{speedbars}</div></div><div class="p"><div class="sm">RANGO · 15 VELAS</div><div style="color:#eac78c;font-weight:bold;margin-top:10px">{volatility}</div></div></div><div class="p"><div class="sm">SINCRONIZACIÓN DEL MOTOR</div><div class="green">COINBASE · {'ACTIVO' if m['valid'] else 'CONECTANDO'}</div><div class="sm">KALSHI · {'RONDA ACTIVA' if market else 'SIN RONDA'}</div></div><div class="f sm" style="padding:17px 6px;text-align:center"><span class="green">⌁ MERCADO</span><a href="?page=settings" style="color:#849e95">▥ HISTORIAL / AJUSTES</a></div><div class="tx-status" style="text-align:center"></div></div>'''
     # Presentation only: official results are counted using the stored first signal.
     first_color = '#56f3aa' if first == 'UP' else '#ef7177' if first == 'DOWN' else '#91aabb'
-    summary = f'''<div class="status-line"><span>{engine_label}</span><span>{connection_label}</span></div><div class="signal-strip"><div class="p"><div class="sm">SEÑAL ACTUAL</div><div class="n" style="color:{color}">{side}</div><div class="sm" style="font-size:9px">{signal_status}</div></div><div class="p"><div class="sm">PRIMERA SEÑAL</div><div class="n" style="color:{first_color}">{first}</div><div class="sm" style="font-size:9px">REGISTRO DE RONDA</div></div></div><div class="p"><div class="sm">EFECTIVIDAD · NUEVO REGISTRO</div><div class="f" style="margin-top:8px"><div><div class="green">WIN</div><div class="n green">{stats['wins']}</div></div><div><div class="red">LOSS</div><div class="n red">{stats['losses']}</div></div><svg class="stat-ring" width="74" viewBox="0 0 80 80"><circle cx="40" cy="40" r="33" fill="none" stroke="#263e50" stroke-width="5"/><circle cx="40" cy="40" r="33" fill="none" stroke="#56f3aa" stroke-width="5" stroke-linecap="round" stroke-dasharray="{stats['win_rate']/100*207.35} 207.35" transform="rotate(-90 40 40)"/><text x="40" y="45" text-anchor="middle" fill="#eafff5" font-size="17" font-weight="bold">{rate}</text></svg></div></div>'''
+    summary = f'''<div class="status-line"><span>{engine_label}</span><span>{connection_label}</span></div><div class="signal-strip"><div class="p"><div class="sm">SEÑAL ACTUAL</div><div class="n" style="color:{color}">{side}</div><div class="sm" style="font-size:9px">{signal_status}</div></div><div class="p"><div class="sm">PRIMERA SEÑAL</div><div class="n" style="color:{first_color}">{first}</div><div class="sm" style="font-size:9px">REGISTRO DE RONDA</div></div></div><div class="p"><div class="sm">EFECTIVIDAD · NUEVO REGISTRO · {stats['pending']} PENDIENTES</div><div class="f" style="margin-top:8px"><div><div class="green">WIN</div><div class="n green">{stats['wins']}</div></div><div><div class="red">LOSS</div><div class="n red">{stats['losses']}</div></div><svg class="stat-ring" width="74" viewBox="0 0 80 80"><circle cx="40" cy="40" r="33" fill="none" stroke="#263e50" stroke-width="5"/><circle cx="40" cy="40" r="33" fill="none" stroke="#56f3aa" stroke-width="5" stroke-linecap="round" stroke-dasharray="{stats['win_rate']/100*207.35} 207.35" transform="rotate(-90 40 40)"/><text x="40" y="45" text-anchor="middle" fill="#eafff5" font-size="17" font-weight="bold">{rate}</text></svg></div></div>'''
     chart_start = html.index('<div class="p chart-panel">')
     chart_end = html.index('<div class="g"><div class="p"><div class="sm">RADAR', chart_start)
     chart_panel = html[chart_start:chart_end]
