@@ -2949,7 +2949,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "titan_brain_calibrated_v2"
+BACKGROUND_DATA_REVISION = "titan_brain_historical_v3"
 _BACKGROUND_PRICE_SOURCE = threading.local()
 
 def _background_get_btc_data():
@@ -5878,6 +5878,7 @@ def titan_brain_model():
 # Round-local temporal evidence, shared by the UI and background reader.
 _BRAIN_TEMP_LOCK = threading.RLock()
 _BRAIN_TEMP = {}
+_BRAIN_HIST_DIRECTION = {}
 
 def titan_market_probability(market):
     # A midpoint of executable bid/ask bounds is less biased than averaging asks.
@@ -5889,6 +5890,120 @@ def titan_market_probability(market):
     if bid is not None: lower=max(lower,bid)
     if not (0.<=lower<=yes<=1.): return None
     return (lower+yes)/2.
+
+# Historical bootstrap uses only fields present in both official minute candles
+# and live quotes. No fabricated historical L2/order flow.
+@st.cache_resource
+def _titan_historical_resource():
+    return {'lock':threading.RLock(),'model':None,'status':'IA · descargando historial','thread':None,'retry':0.}
+
+def _titan_historical_features(q,left,prior):
+    t=max(0.,min(1.,float(left)/900.)); q=float(q)
+    d=q-float(prior) if prior is not None else 0.
+    return [q,t,(q-.5)*t,(q-.5)**3,d,float(prior is not None),d*t]
+
+def _titan_historical_examples(market,candles):
+    end=pd.to_datetime(market.get('close_time'),utc=True,errors='coerce')
+    if pd.isna(end) or market.get('result') not in ('yes','no'): return []
+    end=int(end.timestamp()); start=end-900; out=[]; previous=None; prev_ts=None
+    for candle in sorted(candles,key=lambda c:c.get('end_period_ts',0)):
+        ts=int(candle.get('end_period_ts',0))
+        if not start<ts<end: continue # never include the settlement or pre-round data
+        b=candle.get('yes_bid') or {}; a=candle.get('yes_ask') or {}
+        bid=numeric_kalshi_price(b.get('close_dollars'),b.get('close'))
+        ask=numeric_kalshi_price(a.get('close_dollars'),a.get('close'))
+        if bid is None or ask is None or not 0<=bid<=ask<=1 or ask-bid>=1: continue
+        q=(bid+ask)/2; prior=previous if prev_ts is not None and ts-prev_ts==60 else None
+        out.append((end,market['ticker'],ts,_titan_historical_features(q,end-ts,prior),float(market['result']=='yes')))
+        previous=q; prev_ts=ts
+    return out
+
+def _titan_fit_historical(rows):
+    # Chronological holdout by complete market, not randomly split candles.
+    rows=sorted(rows,key=lambda r:(r[0],r[1],r[2]))
+    rounds=sorted({(r[0],r[1]) for r in rows}); n=len(rounds)
+    if n<100: return None,f'IA · historial insuficiente ({n})'
+    split=rounds[int(n*.75)][0]
+    train=[r for r in rows if r[0]<split]; test=[r for r in rows if r[0]>=split]
+    X=np.array([r[3] for r in train],float); y=np.array([r[4] for r in train],float)
+    T=np.array([r[3] for r in test],float); Y=np.array([r[4] for r in test],float)
+    if len(np.unique(y))<2 or len(np.unique(Y))<2: return None,'IA · historial sin ambas clases'
+    # Multiple training windows capture uncertainty without a fixed reversal percentage.
+    models=[]
+    for frac in (0.,.15,.30):
+        cut=int(len(train)*frac); models.append(_ai_fit_logistic(X[cut:],y[cut:],epochs=350))
+    P=np.stack([_ai_predict_model(model,T) for model in models]); p=np.mean(P,axis=0)
+    first=[]; active=None; key=None; flips=0; base_flips=0; base_active=None; correct=[]; base_correct=[]
+    for i,r in enumerate(test):
+        if r[1]!=key: key=r[1]; active=None; base_active=None; first.append(i)
+        base=int(T[i,0]>=.5)
+        if base_active is not None and base!=base_active: base_flips+=1
+        base_active=base
+        decision=int(p[i]>=.5)
+        if active is None: active=decision
+        elif decision!=active and np.all((P[:,i]>=.5)==decision): active=decision; flips+=1
+        correct.append(active==Y[i]); base_correct.append(base==Y[i])
+    first=np.asarray(first,int)
+    acc=float(np.mean(np.asarray(correct)[first])); base_acc=float(np.mean(np.asarray(base_correct)[first]))
+    brier=float(np.mean((p-Y)**2)); base_brier=float(np.mean((T[:,0]-Y)**2))
+    report=f'{len(first)} rondas prueba · inicio {acc:.1%} vs {base_acc:.1%} · giros {flips}/{base_flips}'
+    if brier>=base_brier or acc<base_acc or np.mean(correct)<np.mean(base_correct) or flips>base_flips:
+        return None,'IA · no supera referencia · '+report
+    return models,'IA histórica validada · '+report
+
+def _titan_download_historical():
+    base='https://external-api.kalshi.com/trade-api/v2'
+    with requests.Session() as session:
+        def get(path,params):
+            response=session.get(base+path,params=params,timeout=15)
+            response.raise_for_status(); return response.json()
+        markets={}; cursor=None
+        for _ in range(4):
+            params={'series_ticker':'KXBTC15M','status':'settled','limit':100}
+            if cursor: params['cursor']=cursor
+            data=get('/markets',params)
+            for m in data.get('markets',[]):
+                if str(m.get('ticker','')).startswith('KXBTC15M-') and m.get('result') in ('yes','no'):
+                    end=pd.to_datetime(m.get('close_time'),utc=True,errors='coerce')
+                    if not pd.isna(end) and end.timestamp()<time.time(): markets[m['ticker']]=m
+            cursor=data.get('cursor')
+            if not cursor: break
+        ordered=sorted(markets.values(),key=lambda m:m['close_time']); rows=[]
+        # Batches of 12 contiguous rounds stay below the 10,000 period limit.
+        for i in range(0,len(ordered),12):
+            batch=ordered[i:i+12]; ends=[int(pd.Timestamp(m['close_time']).timestamp()) for m in batch]
+            if (max(ends)-min(ends)+900)/60*len(batch)>10000:
+                groups=[[m] for m in batch]
+            else: groups=[batch]
+            for group in groups:
+                times=[int(pd.Timestamp(m['close_time']).timestamp()) for m in group]
+                data=get('/markets/candlesticks',{'market_tickers':','.join(m['ticker'] for m in group),'start_ts':min(times)-900,'end_ts':max(times)-1,'period_interval':1})
+                lookup={m['ticker']:m for m in group}
+                for item in data.get('markets',[]):
+                    m=lookup.get(item.get('market_ticker'))
+                    if m: rows.extend(_titan_historical_examples(m,item.get('candlesticks',[])))
+                time.sleep(.25)
+    rows.sort(key=lambda r:(r[0],r[1],r[2]))
+    return rows
+
+def _titan_historical_worker(resource):
+    try:
+        models,status=_titan_fit_historical(_titan_download_historical())
+        print('[TITAN HISTORICAL]',status)
+    except Exception as exc:
+        models=None; status='IA · historial no disponible ('+type(exc).__name__+')'; print('[TITAN HISTORICAL]',repr(exc))
+    with resource['lock']:
+        resource.update(model=models,status=status,retry=time.monotonic()+900)
+
+def _titan_historical_model():
+    resource=_titan_historical_resource()
+    with resource['lock']:
+        worker=resource['thread']
+        if (worker is None or not worker.is_alive()) and time.monotonic()>=resource['retry'] and resource['model'] is None:
+            worker=threading.Thread(target=_titan_historical_worker,args=(resource,),daemon=True,name='titan-historical-training')
+            resource['thread']=worker; worker.start()
+        return resource['model'],resource['status']
+
 
 def titan_brain_decide(price,target,left,atr,m,cross,market,row,observed,price_source):
     horizon=max(left/60,1/60); scale=max(atr,0.01)*math.sqrt(horizon)
@@ -5905,7 +6020,7 @@ def titan_brain_decide(price,target,left,atr,m,cross,market,row,observed,price_s
         if history and history[-1][7]!=price_source: history.clear()
         if not history or stamp>history[-1][0]:
             history.append((stamp,price,flow,pressure,impulse,{k:(v[0],v[1],v[2]) for k,v in rows.items()},m.get('venue',''),price_source,quote))
-        history[:]=[r for r in history if 0<=stamp-r[0]<=60][-60:]
+        history[:]=[r for r in history if 0<=stamp-r[0]<=85][-250:]
         for key in list(_BRAIN_TEMP):
             if key!=ticker and _BRAIN_TEMP[key] and stamp-_BRAIN_TEMP[key][-1][0]>900: _BRAIN_TEMP.pop(key,None)
         hist=list(history)
@@ -5930,8 +6045,26 @@ def titan_brain_decide(price,target,left,atr,m,cross,market,row,observed,price_s
     x=[float(v) for v in x]
     if not np.isfinite(x).all(): return None,[], 'ANALIZANDO RONDA'
     model,status=titan_brain_model()
-    prob=float(_ai_predict_model(model,[x])[0]) if model is not None else quote
-    if not math.isfinite(prob) or prob==.5: return None,[], 'ANALIZANDO RONDA'
+    if model is not None:
+        prob=float(_ai_predict_model(model,[x])[0])
+    else:
+        historical,status=_titan_historical_model()
+        if historical is None: return None,x,status
+        prior_rows=[r for r in hist if 45<=stamp-r[0]<=75]
+        prior=min(prior_rows,key=lambda r:abs(stamp-r[0]-60))[8] if prior_rows else None
+        hx=_titan_historical_features(quote,left,prior)
+        votes=[float(_ai_predict_model(h,[hx])[0]) for h in historical]
+        prob=float(np.mean(votes))
+        # Preserve the last valid direction if the learned models disagree on a reversal.
+        with _BRAIN_TEMP_LOCK:
+            # separate state from the temporal observations dictionary
+            previous=_BRAIN_HIST_DIRECTION.get(ticker)
+            proposed='UP' if prob>=.5 else 'DOWN'
+            if previous and proposed!=previous and not all((v>=.5)==(proposed=='UP') for v in votes):
+                pass  # keep the actual probability; the displayed direction is retained separately
+            elif prob!=.5:
+                _BRAIN_HIST_DIRECTION.clear(); _BRAIN_HIST_DIRECTION[ticker]=proposed
+    if not math.isfinite(prob) or prob==.5: return None,x,status
     return prob,x,status
 
 def titan_brain_panel(sig,m,side,yes,no,price,source,volatility):
@@ -6018,7 +6151,11 @@ def build_signal(df,target,seconds_left,live_price=None,price_source=None,whale=
     if valid:
         prob,features,status=titan_brain_decide(price,float(target),seconds_left,atr,m,cross,market,row,observed,price_source)
         if prob is None or not math.isfinite(prob): valid=False; prob=None
-        else: candidate='UP' if prob>=.5 else 'DOWN'
+        else:
+            candidate='UP' if prob>=.5 else 'DOWN'
+            if status.startswith('IA histórica validada'):
+                with _BRAIN_TEMP_LOCK:
+                    candidate=_BRAIN_HIST_DIRECTION.get(market['ticker'],candidate)
     strength=round(prob*100) if prob is not None else None
     score=(2*prob-1)*10 if prob is not None else 0.
     distance=price-target if target else None
@@ -6194,6 +6331,7 @@ except Exception as exc:
 titan_new_stats()
 titan_cross_feed()
 titan_feed_v2()
+_titan_historical_model()
 start_continuous_history_worker()
 start_history_verifier()
 page = str(st.query_params.get("page", "signal"))
