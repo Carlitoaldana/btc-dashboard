@@ -2765,102 +2765,25 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
 
 
 def build_presignal(sig, seconds_left):
-    """PRESEÑAL INDEPENDIENTE Y REACTIVA.
+    """Round-local forecast; correlated candle indicators do not vote repeatedly.
 
-    Usa la lectura ACTUAL y, a medida que se acerca
-    el cierre, reduce el peso de señales lentas (3M/5M) y aumenta el peso de la
-    posición actual frente al target. Así puede girar UP/DOWN sin quedarse
-    pegada a una tendencia vieja.
+    Support is a model score, not a calibrated probability of winning.
     """
-    bull = 0.0
-    bear = 0.0
+    projection = sig.get("round_projection_internal") or {}
+    if not projection.get("valid") or projection.get("source") != "KALSHI LIVE":
+        return {"direction":"NEUTRAL", "percent":50, "bull":0.0, "bear":0.0}
+    # Use the same index as settlement. Historical candle trends are not
+    # independent evidence of a new round's direction.
+    margin = float(projection.get("margin") or 0.0)
+    score = float(projection.get("score") or 0.0)
+    if not np.isfinite(margin) or not np.isfinite(score) or margin == 0:
+        return {"direction":"NEUTRAL", "percent":50, "bull":0.0, "bear":0.0}
+    # Smooth support, without a fixed entry threshold or a frozen direction.
+    up = float(0.5 + 0.5 * np.tanh(score))
+    direction = "UP" if margin > 0 else "DOWN"
+    percent = int(round(100 * (up if direction == "UP" else 1-up)))
+    return {"direction":direction, "percent":percent, "bull":up, "bear":1-up}
 
-    ema = sig.get("ema")
-    rsi1 = float(sig.get("rsi", 50) or 50)
-    rsi3 = float(sig.get("rsi3", 50) or 50)
-    rsi5 = float(sig.get("rsi5", 50) or 50)
-    mom3 = float(sig.get("mom3", 0) or 0)
-    mom5 = float(sig.get("mom5", 0) or 0)
-    trend3 = sig.get("trend3", "NEUTRAL")
-    trend5 = sig.get("trend5", "NEUTRAL")
-    macd3 = float(sig.get("macd3", 0) or 0)
-    macd5 = float(sig.get("macd5", 0) or 0)
-    plus_di = float(sig.get("plus_di", 0) or 0)
-    minus_di = float(sig.get("minus_di", 0) or 0)
-    vwap_atr = float(sig.get("vwap_atr", 0) or 0)
-    target_atr = float(sig.get("target_atr", 0) or 0)
-
-    secs = 900 if seconds_left is None else max(0, int(seconds_left))
-    # Los marcos lentos importan al principio; cerca del cierre mandan menos.
-    slow = 1.0 if secs > 300 else 0.70 if secs > 180 else 0.45 if secs > 90 else 0.25
-
-    if ema == "BULL": bull += 0.85
-    elif ema == "BEAR": bear += 0.85
-
-    if trend3 == "UP": bull += 1.10 * slow
-    elif trend3 == "DOWN": bear += 1.10 * slow
-    if trend5 == "UP": bull += 0.90 * slow
-    elif trend5 == "DOWN": bear += 0.90 * slow
-
-    if rsi1 >= 52: bull += 0.90
-    elif rsi1 <= 48: bear += 0.90
-    if rsi3 >= 51: bull += 0.55 * slow
-    elif rsi3 <= 49: bear += 0.55 * slow
-    if rsi5 >= 52: bull += 0.30 * slow
-    elif rsi5 <= 48: bear += 0.30 * slow
-
-    if mom3 > 0.015: bull += 1.15
-    elif mom3 < -0.015: bear += 1.15
-    elif mom3 > 0: bull += 0.30
-    elif mom3 < 0: bear += 0.30
-    if mom5 > 0.025: bull += 0.55 * slow
-    elif mom5 < -0.025: bear += 0.55 * slow
-
-    if macd3 > 0: bull += 0.70 * slow
-    elif macd3 < 0: bear += 0.70 * slow
-    if macd5 > 0: bull += 0.35 * slow
-    elif macd5 < 0: bear += 0.35 * slow
-    if plus_di > minus_di: bull += 0.50 * slow
-    elif minus_di > plus_di: bear += 0.50 * slow
-
-    if vwap_atr >= 0.03: bull += 0.70
-    elif vwap_atr <= -0.03: bear += 0.70
-
-    # El target gana importancia progresivamente. No inventa dirección:
-    # usa únicamente dónde está BTC respecto al target en este instante.
-    if secs > 300:
-        tw = 0.65
-    elif secs > 180:
-        tw = 1.40
-    elif secs > 90:
-        tw = 2.40
-    elif secs > 30:
-        tw = 3.60
-    else:
-        tw = 5.00
-
-    # Magnitud: una separación mayor en ATR da más convicción, sin bloquear
-    # cambios cuando BTC cruza el target.
-    target_strength = min(1.75, 0.55 + abs(target_atr) * 2.25)
-    if target_atr > 0:
-        bull += tw * target_strength
-    elif target_atr < 0:
-        bear += tw * target_strength
-
-    total = bull + bear
-    edge = bull - bear
-    if total < 1.5 or abs(edge) < 0.35:
-        return {"direction":"NEUTRAL", "percent":50, "bull":bull, "bear":bear}
-
-    direction = "UP" if edge > 0 else "DOWN"
-    dominant = max(bull, bear)
-    share = dominant / total if total else 0.5
-
-    # Porcentaje propio de la preseñal. Puede llegar a 100 solo cuando la
-    # lectura actual es realmente dominante; no copia la probabilidad oficial.
-    percent = int(round(np.clip(50 + (share - 0.5) * 92 + min(abs(edge), 6.0) * 1.8, 52, 100)))
-
-    return {"direction":direction, "percent":percent, "bull":bull, "bear":bear}
 
 def entry_quality(price, seconds_left):
     if price is None:
@@ -5071,9 +4994,9 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
 
 def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=None):
     before = dict(state)
-    if state.get("signal_engine_revision") != "presignal_direct_v14":
+    if state.get("signal_engine_revision") != "presignal_round_local_v15":
         # Migrate state without deleting the already confirmed direction.
-        state["signal_engine_revision"] = "presignal_direct_v14"
+        state["signal_engine_revision"] = "presignal_round_local_v15"
         state.update(pending_direction=None, pending_count=0,
                      pending_since=None, pending_last_at=None,
                      pending_price_source=None)
