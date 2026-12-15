@@ -5863,7 +5863,8 @@ def titan_brain_panel(sig,m,side,yes,no,price,source,volatility):
     if True:
         for i in range(12):
             angle=i*2*math.pi/12; x=500+150*math.cos(angle); y=360+100*math.sin(angle); c=cores[i%len(cores)] if cores else "#8294a7"
-            overlay+=f'<circle data-ui-key="core-{i}" visibility="{'visible' if cores else 'hidden'}" cx="{x:.1f}" cy="{y:.1f}" r="4" fill="{c}"><animate attributeName="opacity" values=".2;1;.2" dur="1.4s" begin="{i*.13}s" repeatCount="indefinite"/><animate attributeName="r" values="3;7;3" dur="1.4s" begin="{i*.13}s" repeatCount="indefinite"/></circle>'
+            visibility = "visible" if cores else "hidden"
+            overlay+=f'<circle data-ui-key="core-{i}" visibility="{visibility}" cx="{x:.1f}" cy="{y:.1f}" r="4" fill="{c}"><animate attributeName="opacity" values=".2;1;.2" dur="1.4s" begin="{i*.13}s" repeatCount="indefinite"/><animate attributeName="r" values="3;7;3" dur="1.4s" begin="{i*.13}s" repeatCount="indefinite"/></circle>'
     overlay+='</svg>'
     diagnostics=' · '.join(f'{_nh.escape(k)}: {_nh.escape(v)}' for k,v in cross.get('errors',{}).items())
 
