@@ -5907,7 +5907,17 @@ def confirm_round_candidate(state,candidate,market,seconds_left,now,signal=None)
     actual=get_seconds_remaining(market)
     if not signal or not signal.get('data_valid') or actual is None or actual<=0 or seconds_left is None or seconds_left<=0 or candidate not in ('UP','DOWN'):
         state.update(active_direction=None,active_since=None); return
-    if state.get('active_direction')!=candidate: state.update(active_direction=candidate,active_since=now)
+    # Hysteresis: retain the current direction through minor probability swings.
+    # First signal remains immediate; decisive reversals need no waiting period.
+    active=state.get('active_direction')
+    score=signal.get('final_score')
+    if score is None or not math.isfinite(score):
+        state.update(active_direction=None,active_since=None); return
+    if active=='UP' and candidate=='DOWN' and score>-1.2:
+        candidate='UP'
+    elif active=='DOWN' and candidate=='UP' and score<1.2:
+        candidate='DOWN'
+    if active!=candidate: state.update(active_direction=candidate,active_since=now)
     if state.get('first_direction') not in ('UP','DOWN'):
         state.update(first_direction=candidate,first_signal_time=now,first_signal_seconds=actual,first_signal_price=get_yes_ask(market) if candidate=='UP' else get_no_ask(market))
 
