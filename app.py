@@ -2801,7 +2801,8 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     # evidence contradicts it. Keep the active signal while reassessing.
     if candidate in ("UP", "DOWN") and not _direction_consistent(candidate, signal, state.get("active_direction")):
         candidate = None
-    candidate = _round_opening_crosscheck(state, candidate, signal, now)
+    # Sin filtro adicional de movimiento para la primera señal.
+    state["opening_conflict"] = None
     level_gate = ((signal or {}).get("structure_internal") or {}).get("opening_level_gate") or {}
     # Opening-only veto. Once the round has a confirmed first direction,
     # subsequent retention/reversal is governed by its separate checks.
