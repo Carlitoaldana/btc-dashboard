@@ -2800,18 +2800,50 @@ def _reset_withdrawal(state):
 
 
 def _review_active_retention(state, signal, seconds_left, now):
-    """Report weakening without silently withdrawing a confirmed direction.
-
-    Direction changes are handled by the same confirmation path as entries.
-    """
-    side = state.get("active_direction")
-    if side not in ("UP", "DOWN"):
-        _reset_withdrawal(state)
-        return
-    support, contrary = _retention_assessment(state, signal)
+    """Clear the old warning during confirmation. The informational notice
+    is refreshed afterwards using the actual confirmed side and forecast."""
     _reset_withdrawal(state)
-    if contrary > support and contrary >= 2:
-        state["retention_warning"] = side + " PERDIENDO FUERZA • REEVALUANDO RESPALDO"
+
+
+def _update_projection_notice(state, signal, seconds_left):
+    """One source of truth for both informational yellow notices.
+
+    Use the current settlement projection exclusively. A small contra-trend
+    candle, VWAP, UT or old momentum cannot trigger the notices independently.
+    Neither notice authorizes or blocks an official signal.
+    """
+    state["retention_warning"] = None
+    state["projection_notice"] = None
+    side = state.get("active_direction")
+    if side not in ("UP","DOWN"):
+        state["notice_projection_side"] = None
+        state["notice_projection_peak"] = None
+        return
+    if state.get("notice_projection_side") != side:
+        state["notice_projection_side"] = side
+        state["notice_projection_peak"] = None
+    if seconds_left is None or seconds_left<=0 or not isinstance(signal,dict) or signal.get("data_valid") is False:
+        return
+    projection = signal.get("round_projection_internal")
+    if not isinstance(projection,dict) or projection.get("valid") is not True:
+        return
+    score = _plan_number(projection.get("score"))
+    if score is None:
+        return
+    signed_score = score if side=="UP" else -score
+    previous_peak = _plan_number(state.get("notice_projection_peak"))
+    peak = max(0.0, signed_score, previous_peak if previous_peak is not None else 0.0)
+    state["notice_projection_peak"] = peak
+    opposite = signed_score<0 and projection.get("direction") in ("UP","DOWN") and projection.get("direction")!=side
+    # Score is margin divided by the expected movement until settlement.
+    # Warn of erosion only after at least one whole volatility-unit advantage
+    # shrinks to a quarter-unit or less. This is NOT a signal threshold.
+    eroded = peak>=1.0 and signed_score<=.25
+    weak = bool(opposite or eroded)
+    state["projection_notice"] = {"side":side,"weak":weak,"opposite":bool(opposite),
+                                  "score":float(signed_score),"peak":float(peak)}
+    if weak:
+        state["retention_warning"] = side + " PERDIENDO FUERZA • " + ("PROYECCIÓN CONTRARIA" if opposite else "VENTAJA REDUCIDA")
 
 
 def _direction_evidence(signal):
@@ -2913,51 +2945,6 @@ def _round_opening_crosscheck(state, candidate, signal, now):
         return wait("Sin fuerza actual suficiente para " + candidate)
     state["opening_conflict"] = None
     return candidate
-
-
-def _kalshi_exit_quote(market, side):
-    """Best displayed bid in dollars (not a guaranteed execution price)."""
-    if not isinstance(market, dict):
-        return None
-    prefix = "yes" if side == "UP" else "no"
-    quote = numeric_kalshi_price(market.get(prefix + "_bid_dollars"),
-                                 market.get(prefix + "_bid"))
-    return quote if quote is not None and 0 <= quote <= 1 else None
-
-
-def _update_public_profit_alert(state, signal, market, seconds_left):
-    """Round-level advisory; no user entry price, trading, or official signal changes."""
-    side = state.get("active_direction")
-    if side not in ("UP", "DOWN") or seconds_left is None or seconds_left <= 0:
-        state["public_profit_alert"] = None
-        return
-    quote = _kalshi_exit_quote(market, side)
-    if quote is None:
-        state["public_profit_alert"] = None
-        return
-    # No extrapolation from the ask, BTC target, or the engine's support %.
-    previous_peak = state.get("public_profit_peak")
-    if state.get("public_profit_side") != side:
-        previous_peak = None
-    peak = max(float(previous_peak or 0), quote)
-    state["public_profit_side"] = side
-    state["public_profit_peak"] = peak
-    try:
-        short_momentum = float(signal.get("mom3") or 0)
-        vwap_atr = float(signal.get("vwap_atr") or 0)
-        probability = float(signal.get("up_probability") if side == "UP" else signal.get("down_probability"))
-        direction = 1 if side == "UP" else -1
-        weakening = (direction * short_momentum < 0 or direction * vwap_atr < -0.12
-                     or probability < 55)
-    except (TypeError, ValueError):
-        weakening = False
-    pullback = peak - quote >= 0.05
-    # A high quote is not automatically a profit for every viewer.
-    state["public_profit_alert"] = (
-        {"side": side, "bid": round(quote * 100), "peak": round(peak * 100),
-         "risk": bool(weakening or pullback)}
-        if peak >= 0.80 and (weakening or pullback) else None
-    )
 
 
 def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
@@ -3162,31 +3149,8 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
     reversal = False
     reversal_text = ""
 
-    # Aviso informativo solamente; nunca bloquea ni congela la señal.
-    if active == "UP":
-        weakness_points = 0
-        if sig.get("impulse_internal", {}).get("exhaust_up"): weakness_points += 1
-        if score < 0: weakness_points += 1
-        if score_change <= -1.25: weakness_points += 1
-        if sig.get("mom3",0) < -0.02: weakness_points += 1
-        if sig.get("mom5",0) < 0: weakness_points += 1
-        if price_change < -8: weakness_points += 1
-        if weakness_points >= 2:
-            reversal = True
-            reversal_text = "UP PERDIENDO FUERZA • PRESIÓN CONTRARIA DETECTADA"
-
-    elif active == "DOWN":
-        weakness_points = 0
-        if sig.get("impulse_internal", {}).get("exhaust_down"): weakness_points += 1
-        if score > 0: weakness_points += 1
-        if score_change >= 1.25: weakness_points += 1
-        if sig.get("mom3",0) > 0.02: weakness_points += 1
-        if sig.get("mom5",0) > 0: weakness_points += 1
-        if price_change > 8: weakness_points += 1
-        if weakness_points >= 2:
-            reversal = True
-            reversal_text = "DOWN PERDIENDO FUERZA • PRESIÓN CONTRARIA DETECTADA"
-
+    # The same warning computed after confirmation in both the background
+    # worker and the screen. Do not reintroduce the old candle/UT warning.
     if active and state.get("retention_warning"):
         reversal = True
         reversal_text = state["retention_warning"]
@@ -4643,17 +4607,13 @@ def live_dashboard():
     </div>'''
 
     # Advertencia compacta únicamente visual; usa el aviso existente del motor.
-    ut_warning = active in ("UP", "DOWN") and ut.get("ut_short") in ("UP", "DOWN") and ut["ut_short"] != active
-    profit_notice = state.get("public_profit_alert") if state else None
-    # Independent notices: neither hides the other or modifies the signal.
+    # Aviso informativo: no modifica la señal.
     weakness_html = (
         '<div class="weakness-inline" role="status">⚠ ' +
-        html.escape(f"{active} PERDIENDO FUERZA" if ut_warning else round_signal.get("reversal_text") or "SEÑAL PERDIENDO FUERZA") +
+        html.escape(round_signal.get("reversal_text") or "SEÑAL PERDIENDO FUERZA") +
         '</div>'
-        if (ut_warning or round_signal.get("reversal")) and active in ("UP", "DOWN") else ""
+        if round_signal.get("reversal") and active in ("UP", "DOWN") else ""
     )
-    if active in ("UP", "DOWN") and isinstance(profit_notice, dict):
-        weakness_html += '<div class="weakness-inline" role="status">💰 ASEGURAR GANANCIAS</div>'
 
     reader_html = f'''
   <section class="reader jcclose" style="--rb:{reader['border']};--rbg:{reader['bg']};--rr:{reader['color']}">
@@ -5149,7 +5109,7 @@ def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=
     if not isinstance(state.get("exit_plan"), dict) and state.get("first_direction") in ("UP", "DOWN"):
         state["exit_plan"] = make_exit_plan(state, signal, seconds_left, now)
     update_exit_plan(state, signal, seconds_left, now)
-    _update_public_profit_alert(state, signal, market, seconds_left)
+    _update_projection_notice(state, signal, seconds_left)
     _capture_recent_alert(state, signal, market, now)
 
     try:
