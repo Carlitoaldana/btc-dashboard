@@ -2778,7 +2778,15 @@ def build_presignal(sig, seconds_left):
     score = float(projection.get("score") or 0.0)
     if not np.isfinite(margin) or not np.isfinite(score) or margin == 0:
         return {"direction":"NEUTRAL", "percent":50, "bull":0.0, "bear":0.0}
-    # Smooth support, without a fixed entry threshold or a frozen direction.
+    # Abstain when the projected margin is indistinguishable from observed
+    # short-term noise. Scale the band with remaining time, not support %.
+    scale = float(projection.get("realized_scale") or 0.0)
+    noise = float(projection.get("reversal_noise_band") or 0.0)
+    span = float(projection.get("round_span_seconds") or 0.0)
+    horizon = max(float(seconds_left or 0.0), 0.0) / 60.0
+    band = max(noise, scale * np.sqrt(min(horizon, 0.5)))
+    if (not np.isfinite(band) or span <= 0 or abs(margin) <= band):
+        return {"direction":"NEUTRAL", "percent":50, "bull":0.0, "bear":0.0}
     up = float(0.5 + 0.5 * np.tanh(score))
     direction = "UP" if margin > 0 else "DOWN"
     percent = int(round(100 * (up if direction == "UP" else 1-up)))
@@ -4994,9 +5002,9 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
 
 def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=None):
     before = dict(state)
-    if state.get("signal_engine_revision") != "presignal_round_local_v15":
+    if state.get("signal_engine_revision") != "presignal_round_noise_v16":
         # Migrate state without deleting the already confirmed direction.
-        state["signal_engine_revision"] = "presignal_round_local_v15"
+        state["signal_engine_revision"] = "presignal_round_noise_v16"
         state.update(pending_direction=None, pending_count=0,
                      pending_since=None, pending_last_at=None,
                      pending_price_source=None)
