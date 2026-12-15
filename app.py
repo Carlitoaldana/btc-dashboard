@@ -6019,10 +6019,6 @@ def titan_dashboard():
     html = html[:chart_start] + html[chart_end:]
     insert_at = html.index('<div class="p"><div class="sm green">KALSHI · BTC 15 MIN')
     html = html[:insert_at] + summary + chart_panel + titan_brain_panel(sig,m,side,yes,no,price,source,volatility) + html[insert_at:]
-    # Remove only the six decorative panels after the original layout is assembled.
-    _extra_start = html.index('<div class="g"><div class="p"><div class="sm">RADAR DE LIQUIDEZ')
-    _extra_end = html.index('<div class="f sm" style="padding:17px 6px;text-align:center">', _extra_start)
-    html = html[:_extra_start] + html[_extra_end:]
     # Send new values to a persistent Streamlit component rather than recreating an iframe.
     html = html.replace('class="tx-needle"', f'class="tx-needle" style="transform:rotate({needle}deg)"')
     html = html.replace('href="?page=settings"', 'href="?page=settings" target="_top"')
