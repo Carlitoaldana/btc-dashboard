@@ -6049,7 +6049,9 @@ def titan_brain_decide(price,target,left,atr,m,cross,market,row,observed,price_s
         prob=float(_ai_predict_model(model,[x])[0])
     else:
         historical,status=_titan_historical_model()
-        if historical is None: return None,x,status
+        if historical is None:
+            # Explicit market reference, not a trained AI prediction.
+            return quote,x,'REFERENCIA KALSHI · '+status
         prior_rows=[r for r in hist if 45<=stamp-r[0]<=75]
         prior=min(prior_rows,key=lambda r:abs(stamp-r[0]-60))[8] if prior_rows else None
         hx=_titan_historical_features(quote,left,prior)
@@ -6233,8 +6235,8 @@ def titan_dashboard():
     saved_side = state.get('last_confirmed_display') or state.get('first_direction')
     live_signal = side in ('UP','DOWN') and bool(sig.get('data_valid')) and left is not None and left > 0
     if not live_signal:
-        side = 'SIN SEÑAL'
-    signal_status = 'VIGENTE' if live_signal else 'ÚLTIMA CONFIRMADA · REVALIDANDO' if side in ('UP','DOWN') else 'SIN CONFIRMACIÓN'
+        side = saved_side if saved_side in ('UP','DOWN') and left is not None and left > 0 else 'SIN SEÑAL'
+    signal_status = ('REFERENCIA KALSHI' if sig.get('brain_status','').startswith('REFERENCIA KALSHI') else 'VIGENTE') if live_signal else 'ÚLTIMA CONFIRMADA · REVALIDANDO' if side in ('UP','DOWN') else 'SIN CONFIRMACIÓN'
     stats = titan_new_stats()
     rate = f"{stats['win_rate']:.0f}%" if stats['decided'] else '—'
     worker = start_continuous_history_worker()
@@ -6313,7 +6315,7 @@ def titan_dashboard():
     chart_panel = html[chart_start:chart_end]
     html = html[:chart_start] + html[chart_end:]
     insert_at = html.index('<div class="p"><div class="sm green">KALSHI · BTC 15 MIN')
-    html = html[:insert_at] + summary + chart_panel + titan_brain_panel(sig,m,side,yes,no,price,source,volatility) + html[insert_at:]
+    html = html[:insert_at] + summary + chart_panel + titan_brain_panel(sig,m,side if live_signal else 'SIN SEÑAL',yes,no,price,source,volatility) + html[insert_at:]
     # Hide only the six redundant visual panels after the chart has been relocated.
     hidden_start = html.index('<div class="g"><div class="p"><div class="sm">RADAR DE LIQUIDEZ')
     hidden_end = html.index('<div class="f sm" style="padding:17px 6px;text-align:center">', hidden_start)
