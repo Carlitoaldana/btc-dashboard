@@ -5552,21 +5552,26 @@ import math
 from collections import deque
 
 @st.cache_resource
-def titan_feed():
-    data,lock,errors,primary=titan_live_streams()
+def titan_feed_v2():
+    data,lock,errors,primary=titan_live_streams_v2()
     return primary,lock
 
 def titan_snapshot():
-    data,lock=titan_feed()
+    data,lock=titan_feed_v2()
     now=time.time()
     with lock:
+        def fresh_book(v):
+            book=v.get("book") or {}
+            return bool(book and 0<=now-book.get("at",0)<6)
         def usable(v):
-            return (v["book"] and 0<=now-v["book"]["at"]<6 and v["flow"]
-                    and 0<=now-v["flow"][0]<15 and len([x for x in v["samples"] if now-x[0]<=60])>=3
-                    and v["flow"][1].get("buy30",0)+v["flow"][1].get("sell30",0)>0)
-        name=next((n for n in ("Coinbase","Kraken") if usable(data[n])),None)
-        selected=data[name] if name else next((data[n] for n in ("Coinbase","Kraken") if data[n]["book"] and 0<=now-data[n]["book"]["at"]<6),data["Coinbase"])
-        book=copy.deepcopy(selected["book"]); samples=list(selected["samples"]); flow=copy.deepcopy(selected["flow"]); error=selected["error"]
+            flow=v.get("flow")
+            return (fresh_book(v) and flow and 0<=now-flow[0]<15
+                    and len([x for x in v.get("samples",()) if now-x[0]<=60])>=3
+                    and flow[1].get("buy30",0)+flow[1].get("sell30",0)>0)
+        candidates=[(n,data.get(n,{})) for n in ("Coinbase","Kraken")]
+        name=next((n for n,v in candidates if usable(v)),None)
+        selected=data.get(name,{}) if name else next((v for n,v in candidates if fresh_book(v)),{})
+        book=copy.deepcopy(selected.get("book")); samples=list(selected.get("samples",())); flow=copy.deepcopy(selected.get("flow")); error=selected.get("error","Conectando")
     recent=[x for x in samples if now-x[0]<=60]
     valid=bool(name and book and 0<=now-book["at"]<6 and flow and 0<=now-flow[0]<15 and len(recent)>=3)
     f=flow[1] if flow else {}; buy=float(f.get("buy30",0)); sell=float(f.get("sell30",0)); total=buy+sell
@@ -5606,7 +5611,7 @@ def _titan_websocket_module():
     return importlib.import_module("websocket")
 
 @st.cache_resource
-def titan_live_streams():
+def titan_live_streams_v2():
     websocket = _titan_websocket_module()
     import heapq
     import random
@@ -5749,7 +5754,7 @@ def titan_live_streams():
     return data,lock,errors,primary
 
 def titan_cross_feed():
-    data,lock,errors,primary=titan_live_streams()
+    data,lock,errors,primary=titan_live_streams_v2()
     return data,lock,errors
 
 def titan_cross_snapshot():
@@ -6022,7 +6027,7 @@ def titan_dashboard():
 
 titan_new_stats()
 titan_cross_feed()
-titan_feed()
+titan_feed_v2()
 start_continuous_history_worker()
 start_history_verifier()
 page = str(st.query_params.get("page", "signal"))
