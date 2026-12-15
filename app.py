@@ -2358,12 +2358,24 @@ def _round_settlement_projection(df, price, target, atr, seconds_left,
         return float(np.dot(centered,v-v.mean())/denominator)
 
     round_rate=slope(np.ones(len(x),dtype=bool))
-    recent_mask=ts>=ts[-1]-120.0
+    recent_mask=ts>=ts[-1]-45.0
     recent_rate=slope(recent_mask) if recent_mask.sum()>=2 else round_rate
-    # Shrink short histories smoothly rather than extrapolate a brief burst.
-    # The existing one-minute observation is not extended.
-    coverage=min(1.0,span/60.0)
-    rate=(.65*recent_rate+.35*round_rate)*coverage
+    fast_mask=ts>=ts[-1]-15.0
+    fast_rate=slope(fast_mask) if fast_mask.sum()>=2 else recent_rate
+    # Robust multi-window evidence. A single burst must not dominate the
+    # settlement forecast; disagreement shrinks the estimated drift.
+    windows = [fast_rate, recent_rate, round_rate]
+    local_rate = float(np.median(windows))
+    agreement = abs(sum(windows))/max(sum(abs(v) for v in windows), 1e-9)
+    coverage = min(1.0, span/60.0)
+    travel = float(np.abs(np.diff(values)).sum())
+    efficiency = abs(float(values[-1]-values[0]))/max(travel, 1e-9)
+    # When the latest movement opposes the earlier trend, use the latest
+    # direction but shrink its extrapolation instead of chasing the reversal.
+    if fast_rate*local_rate < 0:
+        local_rate = fast_rate
+        agreement *= .5
+    rate = local_rate*coverage*agreement*efficiency
 
     # 1-minute realized movement scale from the same Kalshi observations.
     # A nonzero numerical floor is needed for a flat market, not an entry gate.
@@ -2374,8 +2386,28 @@ def _round_settlement_projection(df, price, target, atr, seconds_left,
     # The current index price supplies a small volatility floor so a nearly
     # flat early minute does not imply certainty for the next 14 minutes.
     scale=max(realized,range_scale,px*.0005,1.0)
-    effective_horizon=min(horizon,np.sqrt(horizon))
-    drift=float(rate*effective_horizon)
+    # Momentum is transient: do not project it farther than the observed
+    # history, one minute, or the time actually remaining. This replaces
+    # the earlier sqrt(horizon) multiplier that inflated the first-minute
+    # trend up to almost four minutes.
+    effective_horizon=min(horizon,span/60.0,1.0)
+    # Shrink trend continuation when the remaining horizon is much longer
+    # than the observed path. Bound drift by observed realized movement.
+    reliability = span/60.0 / max(span/60.0 + horizon, 1e-9)
+    drift=float(np.clip(rate*effective_horizon*reliability,-scale,scale))
+    # Actual short-horizon movement scale for the active-signal reversal
+    # decision, independent of the displayed support percentage.
+    # It contracts as settlement approaches and does not gate first entries.
+    recent_noise_mask=ts>=ts[-1]-60.0
+    noise_t=ts[recent_noise_mask]
+    noise_p=values[recent_noise_mask]
+    if len(noise_t)>=2 and noise_t[-1]>noise_t[0]:
+        noise_dx=np.diff(noise_p)
+        noise_span=(noise_t[-1]-noise_t[0])/60.0
+        recent_movement=float(np.sqrt(np.dot(noise_dx,noise_dx)/noise_span))
+    else:
+        recent_movement=realized
+    reversal_noise_band=float(recent_movement*np.sqrt(min(horizon,.5)))
     distance=float(px-strike)
     margin=float(distance+drift)
     uncertainty=max(scale*np.sqrt(max(horizon,1/60)),1.0)
@@ -2383,7 +2415,9 @@ def _round_settlement_projection(df, price, target, atr, seconds_left,
     side="UP" if margin>0 else "DOWN" if margin<0 else None
     result.update(direction=side,valid=True,margin=margin,score=score,
                   round_rate=float(round_rate),recent_rate=float(recent_rate),
-                  projected_drift=drift,sample_count=int(len(sampled)),
+                  fast_rate=float(fast_rate),local_rate=float(local_rate),
+                  reversal_noise_band=reversal_noise_band,
+                  projected_drift=drift,trend_agreement=float(agreement),path_efficiency=float(efficiency),forecast_reliability=float(reliability),sample_count=int(len(sampled)),
                   raw_sample_count=int(len(ordered)),round_span_seconds=span,
                   current_distance=distance,observed_at_ts=float(stamp),
                   first_observation_ts=float(ts[0]),observed_seconds=float(stamp-start_ts),
@@ -2966,7 +3000,7 @@ def _round_opening_crosscheck(state, candidate, signal, now):
     """Require fresh directional evidence before the first entry of this ticker.
 
     Old candles remain context, never sufficient evidence for an opening entry.
-    Each live feed has a separate short tape. Later reversals are unrestricted.
+    Each live feed has a separate short tape. The confirmed first direction is fixed.
     """
     if state.get("first_direction") in ("UP", "DOWN"):
         state["opening_conflict"] = None
@@ -3025,7 +3059,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     state["opening_conflict"] = None
     level_gate = ((signal or {}).get("structure_internal") or {}).get("opening_level_gate") or {}
     # Opening-only veto. Once the round has a confirmed first direction,
-    # subsequent retention/reversal is governed by its separate checks.
+    # the first confirmed direction is fixed until the round closes.
     if (state.get("first_direction") not in ("UP", "DOWN")
             and candidate in level_gate.get("blocked", ["UP", "DOWN"])):
         candidate = None
@@ -3048,6 +3082,18 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
             state[key] = None
         state["pending_count"] = 0
         return
+    # UNA SOLA SEÑAL OFICIAL POR RONDA: la primera confirmación del ticker
+    # es inmutable hasta el cierre. Se conserva también al reconectar o
+    # restaurar una ronda guardada por una versión que permitía giros.
+    first = state.get("first_direction")
+    if first in ("UP", "DOWN"):
+        state["active_direction"] = first
+        state["active_since"] = state.get("first_signal_time") or state.get("active_since")
+        state.update(pending_direction=None, pending_count=0, pending_since=None,
+                     pending_last_at=None, pending_price_source=None)
+        _reset_withdrawal(state)
+        return
+
     # OBSERVACIÓN INICIAL: durante el primer minuto de cada ronda de 15m,
     # seguir calculando indicadores y recogiendo precios, pero sin confirmar
     # ni dejar pendiente una primera señal. El reloj viene del cierre real
@@ -3263,7 +3309,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "continuous_history_kalshi_same_source_projection_v10"
+BACKGROUND_DATA_REVISION = "continuous_history_kalshi_fixed_first_v12"
 _BACKGROUND_PRICE_SOURCE = threading.local()
 
 def _background_get_btc_data():
@@ -4502,11 +4548,8 @@ def live_dashboard():
     # No se consulta por segunda vez ni modifica las confirmaciones temporales.
 
     state = round_signal.get("round_state")
-    active = (
-        state.get("active_direction")
-        if state and btc_ok
-        else None
-    )
+    active = state.get("active_direction") if state else None
+    current_signal_data = btc_ok and sig.get("data_valid") is not False
 
     # Read-only notices. These do not alter the official UP/DOWN or trading.
     # Render del panel de ballenas. Solo visual; no altera el motor v4.6.1.
@@ -4757,7 +4800,7 @@ def live_dashboard():
 
   <section class="rhero {'waiting' if active not in ('UP','DOWN') else ''}" data-official-signal="{hero_word}">
     <div class="rsignal"><span class="cssarrow"></span><span>{hero_word}</span></div>
-    <div class="rconf">{'APOYO DEL MOTOR ' + str(confidence) + '%' if active in ('UP','DOWN') else round_signal["signal"]}</div>
+    <div class="rconf">{('APOYO DEL MOTOR ' + str(confidence) + '%' if current_signal_data else 'SEÑAL FIJADA · SIN DATOS ACTUALES') if active in ('UP','DOWN') else round_signal["signal"]}</div>
   </section>
 
   {weakness_html}
@@ -5178,9 +5221,9 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
 
 def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=None):
     before = dict(state)
-    if state.get("signal_engine_revision") != "unified_evidence_v10_kalshi_round_source":
+    if state.get("signal_engine_revision") != "unified_evidence_v12_fixed_first":
         # Migrate state without deleting the already confirmed direction.
-        state["signal_engine_revision"] = "unified_evidence_v10_kalshi_round_source"
+        state["signal_engine_revision"] = "unified_evidence_v12_fixed_first"
         state.update(pending_direction=None, pending_count=0,
                      pending_since=None, pending_last_at=None,
                      pending_price_source=None)
