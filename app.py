@@ -1882,19 +1882,19 @@ def _chart_30s_feed():
     return snapshot, lock, worker
 
 
-def get_coinbase_whale_flow(flow_state=None):
+def get_coinbase_whale_flow(flow_state=None, *, rows=None):
     """Lee presión agresiva de Coinbase en ventanas 10s/30s/60s y conserva alertas breves."""
-    response = requests.get(
-        "https://api.exchange.coinbase.com/products/BTC-USD/trades",
-        params={"limit": 100},
-        headers={"User-Agent": "MacalyAlphaBot/4.6.1"},
-        timeout=6,
-    )
-    response.raise_for_status()
-    rows = response.json()
-    if not isinstance(rows, list) or not rows:
-        raise ValueError("Coinbase no devolvió operaciones recientes.")
-
+    if rows is None:
+        response = requests.get(
+            "https://api.exchange.coinbase.com/products/BTC-USD/trades",
+            params={"limit": 100},
+            headers={"User-Agent": "MacalyAlphaBot/4.6.1"},
+            timeout=6,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("Coinbase no devolvió operaciones recientes.")
     now = pd.Timestamp.now(tz="UTC").timestamp()
     if flow_state is None:
         flow_state = st.session_state
@@ -5553,40 +5553,8 @@ from collections import deque
 
 @st.cache_resource
 def titan_feed():
-    data = {"book": None, "samples": deque(maxlen=180), "flow": None, "error": "Conectando"}
-    lock = threading.RLock()
-    def worker():
-        session = requests.Session()
-        flow_state = {}
-        previous = None
-        while True:
-            try:
-                response = session.get("https://api.exchange.coinbase.com/products/BTC-USD/book", params={"level":2}, timeout=5)
-                response.raise_for_status(); raw = response.json()
-                bids = [(float(p),float(q)) for p,q,*_ in raw["bids"][:20]]
-                asks = [(float(p),float(q)) for p,q,*_ in raw["asks"][:20]]
-                b,bq=bids[0]; a,aq=asks[0]
-                if not 0<b<a or min(bq,aq)<=0: raise ValueError("Libro inválido")
-                buy=sum(p*q for p,q in bids); sell=sum(p*q for p,q in asks)
-                mid=(a+b)/2; micro=(a*bq+b*aq)/(bq+aq)
-                ofi=0.0
-                if previous:
-                    pb,pq,pa,pr=previous
-                    ofi=(bq if b>=pb else 0)-(pq if b<=pb else 0)-(aq if a<=pa else 0)+(pr if a>=pa else 0)
-                previous=(b,bq,a,aq)
-                stamp=time.time()
-                with lock:
-                    data["book"]={"bids":bids,"asks":asks,"imbalance":(buy-sell)/(buy+sell),"micro":float(np.clip((micro-mid)/((a-b)/2),-1,1)),"mid":mid,"at":stamp}
-                    data["samples"].append((stamp,ofi,mid,bq+aq));data["error"]=""
-                try:
-                    f=get_coinbase_whale_flow(flow_state)
-                    with lock: data["flow"]=(time.time(),f)
-                except Exception: pass
-            except Exception as exc:
-                with lock: data["error"]=str(exc)
-            time.sleep(2)
-    threading.Thread(target=worker,daemon=True,name="titan-market-feed").start()
-    return data,lock
+    data,lock,errors,primary=titan_live_streams()
+    return primary,lock
 
 def titan_snapshot():
     data,lock=titan_feed()
@@ -5603,70 +5571,144 @@ def titan_snapshot():
     return dict(book=book or {},valid=valid,flow=imbalance,ofi=ofi,buy=buy,sell=sell,move=movement,error=error, samples=recent)
 
 # Independent public order books; experimental cross-venue pressure, not BRTI.
+# Public push streams. No repeated REST depth requests.
 @st.cache_resource
-def titan_cross_feed():
+def titan_live_streams():
+    import websocket  # pip install websocket-client
+    import heapq
+    import random
     lock=threading.RLock(); data={}; errors={}
+    primary={"book":None,"samples":deque(maxlen=180),"flow":None,"error":"Conectando"}
     venues={
-      "Coinbase":("https://api.exchange.coinbase.com/products/BTC-USD/book",{"level":2}),
-      "Kraken":("https://api.kraken.com/0/public/Depth",{"pair":"XBTUSD","count":20}),
-      "Bitstamp":("https://www.bitstamp.net/api/v2/order_book/btcusd/",{}),
-      "Gemini":("https://api.gemini.com/v1/book/btcusd",{"limit_bids":20,"limit_asks":20}),
-      "Bullish":("https://api.exchange.bullish.com/trading-api/v1/markets/BTCUSD/orderbook/hybrid",{}),
-      "Crypto.com":("https://api.crypto.com/exchange/v1/public/get-book",{"instrument_name":"BTC_USD","depth":10}),
+      "Coinbase":("wss://ws-feed.exchange.coinbase.com",{"type":"subscribe","product_ids":["BTC-USD"],"channels":["level2","matches","heartbeat"]}),
+      "Kraken":("wss://ws.kraken.com/v2",{"method":"subscribe","params":{"channel":"book","symbol":["BTC/USD"],"depth":25,"snapshot":True}}),
+      "Bitstamp":("wss://ws.bitstamp.net",{"event":"bts:subscribe","data":{"channel":"order_book_btcusd"}}),
+      "Gemini":("wss://ws.gemini.com?snapshot=-1",{"id":"1","method":"subscribe","params":["btcusd@depth@100ms"]}),
+      "Bullish":("wss://api.exchange.bullish.com/trading-api/v1/market-data/orderbook",{"method":"subscribe","id":"1","jsonrpc":"2.0","type":"command","params":{"topic":"l2Orderbook","symbol":"BTCUSD"}}),
+      "Crypto.com":("wss://stream.crypto.com/exchange/v1/market",{"id":1,"method":"subscribe","params":{"channels":["book.BTC_USD.10"],"book_subscription_type":"SNAPSHOT_AND_UPDATE","book_update_frequency":100}}),
     }
-    def worker(name,url,params):
-        session=requests.Session(); previous=None; backoff=5
+    def update_levels(side,rows):
+        if rows and isinstance(rows[0],(str,int,float)):
+            if len(rows)%2: raise ValueError("Libro incompleto")
+            rows=zip(rows[::2],rows[1::2])
+        for row in rows:
+            p,q=(row["price"],row["qty"]) if isinstance(row,dict) else row[:2]
+            p,q=float(p),float(q)
+            if not math.isfinite(p) or not math.isfinite(q) or p<=0 or q<0: raise ValueError("Nivel inválido")
+            if q: side[p]=q
+            else: side.pop(p,None)
+    def worker(name,url,subscription):
+        backoff=1
         while True:
-            delay=3 if name=="Bullish" else 2
+            ws=None; bids={}; asks={}; ready=False; seq=None; previous=None; prev_primary=None; sample_at=0.; ref_at=0.; last_book=time.monotonic(); last_flow=0.; flow_state={}
             try:
-                start=time.monotonic(); r=session.get(url,params=params,timeout=4); r.raise_for_status(); raw=r.json()
-                if name=="Kraken": raw=next(iter(raw["result"].values()))
-                if name=="Crypto.com": raw=raw["result"]["data"][0]
-                if name=="Bullish":
-                    raw=raw.get("data",raw)
-                    if isinstance(raw,list): raw=raw[0]
-                    raw={"bids":raw.get("bids",raw.get("bid",[])),"asks":raw.get("asks",raw.get("ask",[]))}
-                def levels(rows,reverse):
-                    result=[]
-                    for row in rows:
-                        p,q=(row.get("price",row.get("priceLevel")),row.get("amount",row.get("quantity",row.get("size",row.get("priceLevelQuantity"))))) if isinstance(row,dict) else row[:2]
-                        p,q=float(p),float(q)
-                        if math.isfinite(p) and math.isfinite(q) and p>0 and q>0: result.append((p,q))
-                    return sorted(result,reverse=reverse)[:20]
-                bids=levels(raw['bids'],True); asks=levels(raw['asks'],False)
-                b,bq=bids[0]; a,aq=asks[0]; mid=(a+b)/2
-                if not b<a or (a-b)/mid>.005 or time.monotonic()-start>3: raise ValueError('Libro inválido o lento')
-                bv=sum(p*q for p,q in bids if p>=mid*.999); av=sum(p*q for p,q in asks if p<=mid*1.001)
-                imbalance=(bv-av)/max(bv+av,1e-9); micro=(bq-aq)/(bq+aq); stamp=time.time()
-                impulse=0.; liquidity=0.
-                if previous and stamp-previous[0]<10:
-                    _,pm,pbv,pav=previous
-                    impulse=math.tanh((mid/pm-1)*10000/2)
-                    liquidity=float(np.clip(((bv-pbv)/max(bv+pbv,1)-(av-pav)/max(av+pav,1)),-1,1))
-                previous=(stamp,mid,bv,av)
-                score=.30*imbalance+.20*micro+.30*impulse+.20*liquidity
-                with lock:
-                    data[name]=(stamp,score,impulse); errors.pop(name,None)
-                backoff=5
+                ws=websocket.create_connection(url,timeout=10,enable_multithread=True)
+                if name=="Crypto.com": time.sleep(1)
+                sub=copy.deepcopy(subscription)
+                if name=="Crypto.com": sub["nonce"]=int(time.time()*1000)
+                ws.send(json.dumps(sub)); ws.settimeout(12)
+                while True:
+                    if time.monotonic()-last_book>15: raise TimeoutError("Sin actualizaciones de profundidad")
+                    raw=ws.recv()
+                    if not raw: raise ConnectionError("Conexión cerrada")
+                    d=json.loads(raw); typ=d.get("type"); reset=False; br=ar=None
+                    if name=="Coinbase":
+                        if typ=="error": raise ValueError(str(d.get("message")))
+                        if typ=="match":
+                            # Existing whale-flow formulas, fed with actual streamed trades.
+                            f=get_coinbase_whale_flow(flow_state, rows=[d])
+                            last_flow=time.time()
+                            with lock: primary["flow"]=(last_flow,f)
+                            continue
+                        if typ=="snapshot": reset=True; br=d["bids"]; ar=d["asks"]
+                        elif typ=="l2update":
+                            br=[r[1:] for r in d["changes"] if r[0]=="buy"]; ar=[r[1:] for r in d["changes"] if r[0]=="sell"]
+                    elif name=="Kraken":
+                        if d.get("success") is False: raise ValueError(str(d.get("error")))
+                        if d.get("channel")=="book":
+                            row=d["data"][0]; reset=typ=="snapshot"; br=row.get("bids",[]); ar=row.get("asks",[])
+                    elif name=="Bitstamp":
+                        if d.get("event") in ("bts:error","bts:request_reconnect"): raise ConnectionError(str(d.get("event")))
+                        if d.get("event")=="data": reset=True; br=d["data"]["bids"]; ar=d["data"]["asks"]
+                    elif name=="Gemini":
+                        if d.get("error"): raise ValueError(str(d["error"]))
+                        if d.get("e")=="depthUpdate":
+                            reset=not ready; br=d["b"]; ar=d["a"]
+                            end=int(d["u"])
+                            if seq is not None and end<=seq: continue
+                            if seq is not None and int(d["U"])>seq+1: raise ValueError("Secuencia Gemini perdida")
+                            seq=end
+                    elif name=="Bullish":
+                        if d.get("error"): raise ValueError(str(d["error"]))
+                        if d.get("dataType")=="V1TALevel2" and typ in ("snapshot","update"):
+                            row=d["data"]; reset=typ=="snapshot"; br=row.get("bids",[]); ar=row.get("asks",[])
+                            span=row.get("sequenceNumberRange")
+                            if span:
+                                first,end=map(int,span)
+                                if not reset and seq is not None and end<=seq: continue
+                                if not reset and seq is not None and first>seq+1: raise ValueError("Secuencia Bullish perdida")
+                                seq=end
+                    elif name=="Crypto.com":
+                        if d.get("method")=="public/heartbeat":
+                            ws.send(json.dumps({"id":d["id"],"method":"public/respond-heartbeat"})); continue
+                        if d.get("code",0)!=0: raise ValueError(str(d.get("message",d["code"])))
+                        result=d.get("result",{}); channel=result.get("channel","")
+                        if channel in ("book","book.update") and result.get("data"):
+                            row=result["data"][0]; reset=channel=="book"; levels=row.get("update",row); br=levels.get("bids",[]); ar=levels.get("asks",[])
+                            if not reset and seq is not None and int(row.get("pu",-1))!=seq: raise ValueError("Secuencia Crypto.com perdida")
+                            seq=int(row["u"]) if "u" in row else None
+                    if br is None or ar is None: continue
+                    if reset: bids.clear(); asks.clear(); ready=True
+                    if not ready: continue
+                    update_levels(bids,br); update_levels(asks,ar)
+                    if name in ("Kraken","Crypto.com"):
+                        depth=25 if name=="Kraken" else 10
+                        bids=dict(heapq.nlargest(depth,bids.items())); asks=dict(heapq.nsmallest(depth,asks.items()))
+                    bl=heapq.nlargest(20,bids.items()); al=heapq.nsmallest(20,asks.items())
+                    if not bl or not al: raise ValueError("Libro vacío")
+                    b,bq=bl[0]; a,aq=al[0]; mid=(a+b)/2
+                    if not b<a or (a-b)/mid>.005: raise ValueError("Libro inválido")
+                    stamp=time.time(); last_book=time.monotonic(); backoff=1
+                    bv=sum(p*q for p,q in bl if p>=mid*.999); av=sum(p*q for p,q in al if p<=mid*1.001)
+                    imbalance=(bv-av)/max(bv+av,1e-9); micro=(bq-aq)/(bq+aq)
+                    impulse=liquidity=0.
+                    if previous and stamp-previous[0]<10:
+                        _,pm,pbv,pav=previous
+                        impulse=math.tanh((mid/pm-1)*10000/2)
+                        liquidity=float(np.clip(((bv-pbv)/max(bv+pbv,1)-(av-pav)/max(av+pav,1)),-1,1))
+                    # Keep the original approximately two-second comparison horizon,
+                    # but publish current book and score on every incoming message.
+                    if not previous or stamp-ref_at>=2:
+                        previous=(stamp,mid,bv,av); ref_at=stamp
+                    score=.30*imbalance+.20*micro+.30*impulse+.20*liquidity
+                    with lock:
+                        data[name]=(stamp,score,impulse); errors.pop(name,None)
+                        if name=="Coinbase":
+                            buy=sum(p*q for p,q in bl); sell=sum(p*q for p,q in al)
+                            mp=(a*bq+b*aq)/(bq+aq)
+                            primary["book"]={"bids":bl,"asks":al,"imbalance":(buy-sell)/(buy+sell),"micro":float(np.clip((mp-mid)/((a-b)/2),-1,1)),"mid":mid,"at":stamp}
+                            primary["error"]=""
+                            if stamp-sample_at>=2:
+                                ofi=0.
+                                if prev_primary:
+                                    pb,pq,pa,pr=prev_primary
+                                    ofi=(bq if b>=pb else 0)-(pq if b<=pb else 0)-(aq if a<=pa else 0)+(pr if a>=pa else 0)
+                                primary["samples"].append((stamp,ofi,mid,bq+aq)); prev_primary=(b,bq,a,aq); sample_at=stamp
             except Exception as exc:
                 with lock:
                     data.pop(name,None); errors[name]=str(exc)[:160]
-                response=getattr(exc,"response",None)
-                if response is not None and response.status_code==429:
-                    retry=response.headers.get("Retry-After","")
-                    try: wait=float(retry)
-                    except (ValueError,TypeError):
-                        try:
-                            from email.utils import parsedate_to_datetime
-                            wait=parsedate_to_datetime(retry).timestamp()-time.time()
-                        except Exception: wait=0
-                    delay=max(backoff,wait,15 if name=="Bullish" else 5)
-                    backoff=min(max(backoff*2,30),300)
-                else:
-                    delay=5
-            time.sleep(delay)
-    for name,(url,params) in venues.items():
-        threading.Thread(target=worker,args=(name,url,params),daemon=True,name='titan-cross-'+name).start()
+                    if name=="Coinbase": primary.update(book=None,flow=None,error=str(exc)); primary["samples"].clear()
+            finally:
+                if ws is not None:
+                    try: ws.close()
+                    except Exception: pass
+            time.sleep(backoff+random.random()); backoff=min(backoff*2,60)
+    for name,(url,sub) in venues.items():
+        threading.Thread(target=worker,args=(name,url,sub),daemon=True,name="titan-live-"+name).start()
+    return data,lock,errors,primary
+
+def titan_cross_feed():
+    data,lock,errors,primary=titan_live_streams()
     return data,lock,errors
 
 def titan_cross_snapshot():
@@ -5818,7 +5860,7 @@ from pathlib import Path as _TitanPath
 from streamlit.components.v1 import declare_component as _titan_declare
 _titan_component_dir = _TitanPath(_titan_tempfile.gettempdir()) / "titan_persistent_ui_v8"
 _titan_component_dir.mkdir(parents=True, exist_ok=True)
-_titan_component_html = '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>\nhtml,body{margin:0;padding:0;background:#07111c;color:#ecf4f1;overflow:hidden}#root{width:100%;display:flow-root}.tx svg{display:block;overflow:visible}.tx .n{white-space:nowrap}.tx .tx-needle{transform-origin:180px 143px;transition:transform .75s cubic-bezier(.2,.75,.25,1)}.tx .tx-clock-ring{transition:stroke-dasharray .8s linear}.tx .tx-depth-fill{transition:width .7s ease}.tx .bars span{transition:background-color .65s ease}.tx .p{box-shadow:inset 0 1px 0 #ffffff09,0 5px 18px #0004}.tx .scan,.tx .orbit{will-change:transform;transform-box:view-box}.tx .p .f>div{min-width:0}.tx .p .f>svg{flex-shrink:0}.tx .sm{line-height:1.5}.tx .g{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}@media(max-width:370px){.tx .n{font-size:21px!important}.tx .p{padding:11px!important}.tx .sm{letter-spacing:1px!important}}\n\n.tx .chart-panel{background:radial-gradient(ellipse at 75% 0%,#112b3a55,transparent 75%),#09131d!important}.tx .chart-panel svg{overflow:visible}.tx .signal-strip{display:grid;grid-template-columns:1fr 1fr;gap:9px}.tx .signal-strip .p{margin:0}.tx .status-line{display:flex;flex-wrap:wrap;gap:8px;font-size:10px;color:#a6c2d7}.tx .status-line span{padding:6px 8px;border:1px solid #254354;border-radius:8px;background:#0b1c29}.tx .live-dot{animation:txpulse 1.4s ease-in-out infinite;filter:drop-shadow(0 0 5px #56f3aa)}.tx .p{border-color:#263f50!important;background:linear-gradient(140deg,#101f2b,#08121c 85%)!important}.tx .sm{color:#91aabb!important}.tx .n{letter-spacing:-.7px}.tx .stat-ring{flex-shrink:0}.tx .chart-panel .sm{letter-spacing:.7px}@media(prefers-reduced-motion:reduce){.tx *{animation:none!important;transition:none!important}}\n.tx .chart-panel{background:#101724!important}.tx .chart-panel svg{overflow:hidden!important}#interactive-candles{display:block;width:100%;height:340px;touch-action:none;cursor:grab}.chart-tools{display:flex;gap:7px;margin:10px 0}.chart-tools button{background:#122938;color:#d5e8ef;border:1px solid #35536a;border-radius:7px;padding:7px 12px;font-size:13px} \nhtml,body{background:#030b18;color:#e4faff}\n.tx .p{background:radial-gradient(ellipse at 12% 0%,#006eaa26,transparent 64%),radial-gradient(ellipse at 95% 100%,#00e0c510,transparent 58%),linear-gradient(145deg,#071c32,#040e20 75%)!important;border:1px solid #14617b!important;box-shadow:inset 0 1px 0 #49e7ff30,0 0 14px #00b8ff13,0 6px 20px #0005!important}\n.tx .p:before{background:linear-gradient(90deg,transparent,#00cfff99,#43ffbc77,transparent)!important}\n.tx .sm{color:#93d9ec!important}.tx .green{color:#4affb9!important}.tx .status-line span{background:#052437;border-color:#16829a;color:#9befff;box-shadow:0 0 8px #00d9ff20}.tx .chart-panel{background:radial-gradient(ellipse at top,#092c45,#050f20 75%)!important}.tx .chart-tools button{background:#082c43;border-color:#1687a8;color:#adf4ff}.tx .stat-ring,.tx .tx-clock-ring{filter:drop-shadow(0 0 4px #00ffc455)}.tx .tx-depth-fill{box-shadow:0 0 7px currentColor}.tx .n{ text-shadow:0 0 12px #35d7ff20}.tx .scan{filter:drop-shadow(0 0 5px #00dfff88)}.tx .signal-strip .n{ text-shadow:0 0 12px currentColor}\n\nhtml,body{background:#030710!important;color:#edf7ff}\n.tx{background:radial-gradient(ellipse at 100% 0%,#09213a35,transparent 55%),#030710;border-radius:14px}\n.tx .p{background-image:linear-gradient(115deg,rgba(4,10,20,.96) 0%,rgba(4,10,20,.94) 55%,rgba(5,14,25,.86) 100%),url(data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzNjAiIGhlaWdodD0iMjIwIiB2aWV3Qm94PSIwIDAgMzYwIDIyMCI+PGcgc3Ryb2tlPSIjMjY4OWFmIiBzdHJva2Utd2lkdGg9Ii43IiBmaWxsPSJub25lIj48cGF0aCBkPSJNMjYwIDE4OUwyMzIgMjA4Ii8+PHBhdGggZD0iTTI2MCAxODlMMjI4IDE5OSIvPjxwYXRoIGQ9Ik0xNTYgODNMMTQ0IDEwNSIvPjxwYXRoIGQ9Ik0xMTUgMjhMMTQxIDcxIi8+PHBhdGggZD0iTTQ4IDc1TDY1IDExMCIvPjxwYXRoIGQ9Ik0yOTEgOTVMMjQwIDk5Ii8+PHBhdGggZD0iTTI5MSA5NUwyNTkgNzQiLz48cGF0aCBkPSJNMjkxIDk1TDI4MyA0NiIvPjxwYXRoIGQ9Ik0yOTEgOTVMMjg2IDMxIi8+PHBhdGggZD0iTTE0NCAxMDVMMTQxIDcxIi8+PHBhdGggZD0iTTIyMSA1NkwyNjYgMjgiLz48cGF0aCBkPSJNMjIxIDU2TDI0MCA5OSIvPjxwYXRoIGQ9Ik0yMjEgNTZMMjU5IDc0Ii8+PHBhdGggZD0iTTIyMSA1NkwyODMgNDYiLz48cGF0aCBkPSJNMjY2IDI4TDI1OSA3NCIvPjxwYXRoIGQ9Ik01NSAxNjZMMjEgMTc0Ii8+PHBhdGggZD0iTTU1IDE2Nkw4NSAxNjYiLz48cGF0aCBkPSJNNTUgMTY2TDY1IDExMCIvPjxwYXRoIGQ9Ik01NSAxNjZMMzQgMjA4Ii8+PHBhdGggZD0iTTIzMiAyMDhMMTg3IDE2NiIvPjxwYXRoIGQ9Ik0yMzIgMjA4TDE2OSAyMDEiLz48cGF0aCBkPSJNMjI4IDE5OUwxODcgMTY2Ii8+PHBhdGggZD0iTTIyOCAxOTlMMTY5IDIwMSIvPjxwYXRoIGQ9Ik00MSAxNzhMODUgMTY2Ii8+PHBhdGggZD0iTTQxIDE3OEwzNCAyMDgiLz48cGF0aCBkPSJNMjQwIDk5TDI1OSA3NCIvPjxwYXRoIGQ9Ik0yMSAxNzRMODUgMTY2Ii8+PHBhdGggZD0iTTIxIDE3NEwzNCAyMDgiLz48cGF0aCBkPSJNMjU5IDc0TDI4MyA0NiIvPjxwYXRoIGQ9Ik0yNTkgNzRMMjg2IDMxIi8+PHBhdGggZD0iTTg1IDE2NkwxMzEgMTkwIi8+PHBhdGggZD0iTTg1IDE2Nkw2NSAxMTAiLz48cGF0aCBkPSJNODUgMTY2TDM0IDIwOCIvPjxwYXRoIGQ9Ik0xODcgMTY2TDEzMSAxOTAiLz48cGF0aCBkPSJNMTg3IDE2NkwxNjkgMjAxIi8+PHBhdGggZD0iTTEzMSAxOTBMMTY5IDIwMSIvPjwvZz48ZyBmaWxsPSIjNDNjOWU4Ij48Y2lyY2xlIGN4PSIyNjAiIGN5PSIxODkiIHI9IjEuNCIvPjxjaXJjbGUgY3g9IjE1NiIgY3k9IjgzIiByPSIxLjQiLz48Y2lyY2xlIGN4PSIxMTUiIGN5PSIyOCIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iNDgiIGN5PSI3NSIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMjkxIiBjeT0iOTUiIHI9IjEuNCIvPjxjaXJjbGUgY3g9IjE0NCIgY3k9IjEwNSIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMjIxIiBjeT0iNTYiIHI9IjEuNCIvPjxjaXJjbGUgY3g9IjE0MSIgY3k9IjcxIiByPSIxLjQiLz48Y2lyY2xlIGN4PSIyNjYiIGN5PSIyOCIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMzQxIiBjeT0iMTU2IiByPSIxLjQiLz48Y2lyY2xlIGN4PSI1NSIgY3k9IjE2NiIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMjMyIiBjeT0iMjA4IiByPSIxLjQiLz48Y2lyY2xlIGN4PSIyMjgiIGN5PSIxOTkiIHI9IjEuNCIvPjxjaXJjbGUgY3g9IjQxIiBjeT0iMTc4IiByPSIxLjQiLz48Y2lyY2xlIGN4PSIyNDAiIGN5PSI5OSIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMjEiIGN5PSIxNzQiIHI9IjEuNCIvPjxjaXJjbGUgY3g9IjI1OSIgY3k9Ijc0IiByPSIxLjQiLz48Y2lyY2xlIGN4PSI4NSIgY3k9IjE2NiIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMTg3IiBjeT0iMTY2IiByPSIxLjQiLz48Y2lyY2xlIGN4PSIxMzEiIGN5PSIxOTAiIHI9IjEuNCIvPjxjaXJjbGUgY3g9IjI4MyIgY3k9IjQ2IiByPSIxLjQiLz48Y2lyY2xlIGN4PSI2NSIgY3k9IjExMCIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMTY5IiBjeT0iMjAxIiByPSIxLjQiLz48Y2lyY2xlIGN4PSIzNCIgY3k9IjIwOCIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMjg2IiBjeT0iMzEiIHI9IjEuNCIvPjwvZz48L3N2Zz4=)!important;background-color:#040a14!important;background-size:auto,360px 220px!important;border:1px solid #17415c!important;box-shadow:inset 0 1px 0 #5acdf016,0 5px 15px #0007!important}\n.tx .p:before{background:linear-gradient(90deg,transparent,#27c4f460,#36e5bd45,transparent)!important;opacity:.75;pointer-events:none}\n.tx .sm{color:#a3bacd!important}.tx .n{ text-shadow:none!important}.tx .signal-strip .n{text-shadow:0 0 8px #35c8fc25!important}.tx .green{color:#53f1b1!important}.tx .red{color:#ff7785!important}\n.tx .chart-panel{background:linear-gradient(145deg,#07121f,#040913)!important}.tx .chart-tools button{background:#091a29;border-color:#24536a;color:#c7e7f3}.tx .status-line span{background:#071521;border-color:#23465a;color:#a7d8e7;box-shadow:none}.tx .stat-ring,.tx .tx-clock-ring{filter:drop-shadow(0 0 3px #00ffc430)}.tx .scan{filter:none}.tx .tx-depth-fill{box-shadow:none}\n\n#interactive-candles{height:520px!important;background:#050d18;border-radius:9px;touch-action:none!important;user-select:none;-webkit-user-select:none;overscroll-behavior:contain}\n@media(max-width:480px){#interactive-candles{height:490px!important}}\n.tx .chart-panel{padding:8px!important}.chart-tools{flex-wrap:wrap;align-items:center}.chart-tools button{min-height:34px}\n.tx .chart-panel.chart-expanded #interactive-candles{height:76vh!important}\n</style></head><body><div id="root"></div><script>\nconst root=document.getElementById(\'root\');let deadline=null,lastHeight=0;\nfunction send(type,extra={}){parent.postMessage({isStreamlitMessage:true,type,...extra},\'*\')}\nfunction height(){let h=Math.ceil(root.getBoundingClientRect().height)+2;if(h!==lastHeight){lastHeight=h;send(\'streamlit:setFrameHeight\',{height:h})}}\nconst motions=new WeakMap();\nfunction smoothAttr(el,name,value){const end=Number(value),start=Number(el.getAttribute(name));if(!Number.isFinite(end)||!Number.isFinite(start)||start===end){el.setAttribute(name,value);return}let map=motions.get(el);if(!map){map={};motions.set(el,map)}if(map[name])cancelAnimationFrame(map[name]);const t=performance.now();function frame(now){if(!el.isConnected)return;let f=Math.min(1,(now-t)/1450);let eased=1-Math.pow(1-f,3);el.setAttribute(name,String(start+(end-start)*eased));if(f<1)map[name]=requestAnimationFrame(frame);else delete map[name]}map[name]=requestAnimationFrame(frame)}\nfunction reconcile(a,b){if(a.nodeType!==b.nodeType||a.nodeName!==b.nodeName){a.replaceWith(b.cloneNode(true));return}if(a.nodeType===3){if(a.nodeValue!==b.nodeValue)a.nodeValue=b.nodeValue;return}if(a.nodeType!==1)return;if(a.id==="interactive-candles")return;if(a.hasAttribute("data-bar")&&a.getAttribute("data-bar")!==b.getAttribute("data-bar")){a.replaceWith(b.cloneNode(true));return}for(const at of [...a.attributes])if(!b.hasAttribute(at.name))a.removeAttribute(at.name);for(const at of [...b.attributes])if(a.getAttribute(at.name)!==at.value){if(a.closest?.("[data-scale]")&&a.namespaceURI==="http://www.w3.org/2000/svg"&&["x","y","x1","x2","y1","y2","cx","cy","height","width"].includes(at.name)&&!matchMedia("(prefers-reduced-motion: reduce)").matches)smoothAttr(a,at.name,at.value);else a.setAttribute(at.name,at.value);}if(a.hasAttribute(\'data-scale\')){const keys=new Set([...b.children].map(el=>el.getAttribute(\'data-bar\')).filter(k=>k!==null));for(const el of [...a.children])if(el.hasAttribute(\'data-bar\')&&!keys.has(el.getAttribute(\'data-bar\')))el.remove()}for(let i=0;i<b.childNodes.length;i++){const wanted=b.childNodes[i];const key=wanted.nodeType===1?wanted.getAttribute(\'data-bar\'):null;if(key!==null){const match=[...a.children].find(el=>el.getAttribute(\'data-bar\')===key);if(match){if(match!==a.childNodes[i])a.insertBefore(match,a.childNodes[i]||null);reconcile(match,wanted)}else{const fresh=wanted.cloneNode(true);a.insertBefore(fresh,a.childNodes[i]||null)}}else if(a.childNodes[i])reconcile(a.childNodes[i],wanted);else a.appendChild(wanted.cloneNode(true))}while(a.childNodes.length>b.childNodes.length)a.lastChild.remove()}\n\nlet candles=[],shown=null, goal=null, animationStart=0, targetPrice=null,indexPrice=null, offset=0, count=24, frame=0, pointers=new Map(), gesture=null, manual=null, viewBounds=null, cross=null;\nfunction canvas(){return root.querySelector(\'#interactive-candles\')}\nfunction redraw(){if(!frame)frame=requestAnimationFrame(draw)}\nfunction draw(now){frame=0;const c=canvas();if(!c)return;const w=c.clientWidth,H=c.clientHeight;if(!w||!H)return;const d=Math.min(devicePixelRatio||1,3);if(c.width!==Math.round(w*d)||c.height!==Math.round(H*d)){c.width=Math.round(w*d);c.height=Math.round(H*d)}const ctx=c.getContext(\'2d\');ctx.setTransform(d,0,0,d,0,0);ctx.clearRect(0,0,w,H);ctx.font=\'11px system-ui\';if(!candles.length){ctx.fillStyle=\'#82c8e0\';ctx.fillText(\'Esperando datos de mercado\',12,30);return}\nif(goal&&shown){const f=Math.min(1,(now-animationStart)/650);const e=1-(1-f)**3;shown={...goal,close:goal.startClose+(goal.close-goal.startClose)*e,high:goal.startHigh+(goal.high-goal.startHigh)*e,low:goal.startLow+(goal.low-goal.startLow)*e};if(f<1)redraw()}\nconst plot=w-77, top=18,bottom=H-86, end=Math.max(1,candles.length-offset), start=Math.max(0,end-count), first=Math.floor(start),last=Math.min(candles.length,Math.ceil(end));const data=candles.slice(first,last).map((v,i)=>first+i===candles.length-1&&shown?shown:v);if(!data.length)return;let lo=Math.min(...data.map(v=>v.low)),hi=Math.max(...data.map(v=>v.high));if(offset<1&&Number.isFinite(indexPrice)){lo=Math.min(lo,indexPrice);hi=Math.max(hi,indexPrice)}const pad=Math.max((hi-lo)*.13,1);lo-=pad;hi+=pad;if(manual){lo=manual.lo;hi=manual.hi}viewBounds={lo,hi,top,bottom,plot};const y=v=>top+(hi-v)/(hi-lo)*(bottom-top), step=plot/count,x=i=>(i-start+.5)*step;ctx.lineWidth=1;for(let j=0;j<=8;j++){const yy=top+(bottom-top)*j/8;ctx.strokeStyle=\'#142638\';ctx.beginPath();ctx.moveTo(0,yy);ctx.lineTo(plot,yy);ctx.stroke();ctx.fillStyle=\'#82c8e0\';ctx.fillText((hi-(hi-lo)*j/8).toLocaleString(\'en-US\',{maximumFractionDigits:2}),plot+5,yy+4)}\nctx.save();ctx.beginPath();ctx.rect(0,top,plot,bottom-top);ctx.clip();const maxVol=Math.max(1,...data.map(v=>v.volume));data.forEach((v,i)=>{const xx=x(first+i),col=v.close>=v.open?\'#25ec65\':\'#ff434e\',bw=Math.max(1,step*.68);ctx.strokeStyle=col;ctx.fillStyle=col;ctx.beginPath();ctx.moveTo(xx,y(v.high));ctx.lineTo(xx,y(v.low));ctx.stroke();ctx.fillRect(xx-bw/2,Math.min(y(v.open),y(v.close)),bw,Math.max(1.5,Math.abs(y(v.close)-y(v.open))));ctx.restore();ctx.save();ctx.beginPath();ctx.rect(0,bottom,plot,H-bottom);ctx.clip();ctx.globalAlpha=.40;const vh=48*v.volume/maxVol;ctx.fillRect(xx-bw/2,H-22-vh,bw,vh);ctx.globalAlpha=1;if(i%Math.max(1,Math.ceil(count/4))===0){ctx.fillStyle=\'#82c8e0\';ctx.fillText(new Date(v.time*1000).toLocaleTimeString(\'en-US\',{hour:\'2-digit\',minute:\'2-digit\',hour12:false,timeZone:\'UTC\'}),xx-15,H-5)}ctx.restore();ctx.save();ctx.beginPath();ctx.rect(0,top,plot,bottom-top);ctx.clip()});ctx.restore();function line(v,col,label){if(!Number.isFinite(v))return;const yy=Math.max(top,Math.min(bottom,y(v)));ctx.strokeStyle=col;ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(0,yy);ctx.lineTo(plot,yy);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle=col;ctx.fillText(label+(v>hi?\' ↑\':v<lo?\' ↓\':\'\'),4,yy-5)}line(targetPrice,\'#dbbd85\',\'TARGET\');if(offset<1&&Number.isFinite(indexPrice)){const yy=Math.max(top,Math.min(bottom,y(indexPrice)));line(indexPrice,\'#56f3aa\',\'\');ctx.fillStyle=\'#56f3aa\';ctx.fillRect(plot,yy-9,77,18);ctx.fillStyle=\'#07111c\';ctx.fillText(indexPrice.toFixed(2),plot+3,yy+4)}\nif(cross&&cross.x>=0&&cross.x<plot&&cross.y>=top&&cross.y<=bottom){const k=Math.max(0,Math.min(candles.length-1,Math.floor(start+cross.x/step))),v=candles[k];ctx.strokeStyle=\'#7399b4\';ctx.setLineDash([3,4]);ctx.beginPath();ctx.moveTo(x(k),top);ctx.lineTo(x(k),bottom);ctx.moveTo(0,cross.y);ctx.lineTo(plot,cross.y);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle=\'#18354b\';ctx.fillRect(plot,cross.y-9,77,18);ctx.fillStyle=\'#e1f3ff\';ctx.fillText((hi-(cross.y-top)/(bottom-top)*(hi-lo)).toFixed(2),plot+3,cross.y+4);ctx.fillStyle=\'#c7dfed\';ctx.font=\'10px system-ui\';ctx.fillText(\'O \'+v.open.toFixed(2)+\'  H \'+v.high.toFixed(2)+\'  L \'+v.low.toFixed(2)+\'  C \'+v.close.toFixed(2),5,11,plot-8)} }\nfunction clamp(){count=Math.max(6,Math.min(150,count));offset=Math.max(0,Math.min(Math.max(0,candles.length-1),offset));redraw()}\nfunction lockPrice(){if(!manual&&viewBounds)manual={lo:viewBounds.lo,hi:viewBounds.hi}}\nfunction panPrice(dy){if(!viewBounds)return;lockPrice();const shift=dy*(manual.hi-manual.lo)/Math.max(1,viewBounds.bottom-viewBounds.top);manual={lo:manual.lo+shift,hi:manual.hi+shift}}\nfunction zoomPrice(f,y){if(!viewBounds)return;lockPrice();const ratio=Math.max(0,Math.min(1,(y-viewBounds.top)/(viewBounds.bottom-viewBounds.top)));const span=manual.hi-manual.lo, anchor=manual.hi-ratio*span, next=Math.max(.02,Math.min(1e8,span*f));manual={lo:anchor-(1-ratio)*next,hi:anchor+ratio*next}}\nfunction zoomTime(f,x){const plot=Math.max(1,canvas().clientWidth-77),ratio=Math.max(0,Math.min(1,x/plot)),old=count;count=Math.max(6,Math.min(150,count*f));offset+=(old-count)*(1-ratio)}\nfunction hookChart(){const c=canvas();if(!c||c.dataset.bound)return;c.dataset.bound=\'yes\';\nconst point=e=>{const r=c.getBoundingClientRect();return {x:e.clientX-r.left,y:e.clientY-r.top}};\nc.addEventListener(\'pointerdown\',e=>{c.setPointerCapture(e.pointerId);pointers.set(e.pointerId,point(e));cross=null});\nc.addEventListener(\'pointermove\',e=>{const p=point(e);if(!pointers.has(e.pointerId)){if(e.pointerType===\'mouse\'){cross=p;redraw()}return}const before=[...pointers.values()];const old=pointers.get(e.pointerId);pointers.set(e.pointerId,p);const after=[...pointers.values()];if(after.length===2){const [a,b]=before,[u,v]=after;const d0=Math.max(12,Math.hypot(a.x-b.x,a.y-b.y)),d1=Math.max(12,Math.hypot(u.x-v.x,u.y-v.y));const mx=(u.x+v.x)/2,my=(u.y+v.y)/2,dx=mx-(a.x+b.x)/2,dy=my-(a.y+b.y)/2;offset+=dx*count/Math.max(1,c.clientWidth-77);panPrice(dy);zoomTime(d0/d1,mx);zoomPrice(d0/d1,my)}else if(after.length===1){if(old.x>c.clientWidth-77){zoomPrice(Math.exp((p.y-old.y)*.012),c.clientHeight/2)}else if(viewBounds&&old.y>c.clientHeight-20){zoomTime(Math.exp((p.x-old.x)*.009),p.x)}else{offset+=(p.x-old.x)*count/Math.max(1,c.clientWidth-77);panPrice(p.y-old.y)}}clamp()});\nfor(const event of [\'pointerup\',\'pointercancel\',\'lostpointercapture\'])c.addEventListener(event,e=>{pointers.delete(e.pointerId)});c.addEventListener(\'pointerleave\',()=>{cross=null;redraw()});\nc.addEventListener(\'wheel\',e=>{e.preventDefault();const p=point(e);if(p.x>c.clientWidth-77||e.shiftKey)zoomPrice(Math.exp(e.deltaY*.002),p.y);else zoomTime(Math.exp(e.deltaY*.002),p.x);clamp()},{passive:false});\nc.addEventListener(\'dblclick\',()=>{manual=null;redraw()});root.querySelector(\'#chart-plus\').onclick=()=>{zoomTime(.75,(c.clientWidth-77)/2);clamp()};root.querySelector(\'#chart-minus\').onclick=()=>{zoomTime(1.33,(c.clientWidth-77)/2);clamp()};root.querySelector(\'#chart-live\').onclick=()=>{offset=0;count=24;manual=null;cross=null;clamp()};new ResizeObserver(redraw).observe(c)}\nfunction chartUpdate(args){hookChart();if(Array.isArray(args.candles)&&args.candles.length){const next=args.candles;const last=next[next.length-1];if(offset>0&&candles.length){const oldTime=candles[candles.length-1].time;offset+=next.filter(v=>v.time>oldTime).length}if(!goal||goal.time!==last.time){shown={...last};goal=null}else if(last.close!==goal.close||last.high!==goal.high||last.low!==goal.low){animationStart=performance.now();goal={...last,startClose:shown.close,startHigh:shown.high,startLow:shown.low}}if(!goal)goal={...last,startClose:last.close,startHigh:last.high,startLow:last.low};candles=next}targetPrice=args.target;indexPrice=args.index_price;clamp()}\n\nfunction tick(){if(deadline===null)return;const left=Math.max(0,Math.ceil((deadline-Date.now())/1000));const t=root.querySelector(\'.tx-clock-text\'),r=root.querySelector(\'.tx-clock-ring\');if(t)t.textContent=String(Math.floor(left/60)).padStart(2,\'0\')+\':\'+String(left%60).padStart(2,\'0\');if(r)r.setAttribute(\'stroke-dasharray\',Math.min(left,900)/900*277+\' 277\')}\nwindow.addEventListener(\'message\',ev=>{if(ev.source!==parent||ev.data?.type!==\'streamlit:render\')return;const args=ev.data.args||{};if(typeof args.markup!==\'string\')return;const template=document.createElement(\'template\');template.innerHTML=args.markup;const fresh=template.content;for(let i=0;i<fresh.childNodes.length;i++){if(root.childNodes[i])reconcile(root.childNodes[i],fresh.childNodes[i]);else root.appendChild(fresh.childNodes[i].cloneNode(true))}while(root.childNodes.length>fresh.childNodes.length)root.lastChild.remove();deadline=typeof args.remaining===\'number\'?Date.now()+args.remaining*1000:null;chartUpdate(args);tick();height()});\nnew ResizeObserver(height).observe(root);setInterval(tick,250);send(\'streamlit:componentReady\',{apiVersion:1});height();\n</script></body></html>'
+_titan_component_html = '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>\nhtml,body{margin:0;padding:0;background:#07111c;color:#ecf4f1;overflow:hidden}#root{width:100%;display:flow-root}.tx svg{display:block;overflow:visible}.tx .n{white-space:nowrap}.tx .tx-needle{transform-origin:180px 143px;transition:transform .75s cubic-bezier(.2,.75,.25,1)}.tx .tx-clock-ring{transition:stroke-dasharray .8s linear}.tx .tx-depth-fill{transition:width .7s ease}.tx .bars span{transition:background-color .65s ease}.tx .p{box-shadow:inset 0 1px 0 #ffffff09,0 5px 18px #0004}.tx .scan,.tx .orbit{will-change:transform;transform-box:view-box}.tx .p .f>div{min-width:0}.tx .p .f>svg{flex-shrink:0}.tx .sm{line-height:1.5}.tx .g{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}@media(max-width:370px){.tx .n{font-size:21px!important}.tx .p{padding:11px!important}.tx .sm{letter-spacing:1px!important}}\n\n.tx .chart-panel{background:radial-gradient(ellipse at 75% 0%,#112b3a55,transparent 75%),#09131d!important}.tx .chart-panel svg{overflow:visible}.tx .signal-strip{display:grid;grid-template-columns:1fr 1fr;gap:9px}.tx .signal-strip .p{margin:0}.tx .status-line{display:flex;flex-wrap:wrap;gap:8px;font-size:10px;color:#a6c2d7}.tx .status-line span{padding:6px 8px;border:1px solid #254354;border-radius:8px;background:#0b1c29}.tx .live-dot{animation:txpulse 1.4s ease-in-out infinite;filter:drop-shadow(0 0 5px #56f3aa)}.tx .p{border-color:#263f50!important;background:linear-gradient(140deg,#101f2b,#08121c 85%)!important}.tx .sm{color:#91aabb!important}.tx .n{letter-spacing:-.7px}.tx .stat-ring{flex-shrink:0}.tx .chart-panel .sm{letter-spacing:.7px}@media(prefers-reduced-motion:reduce){.tx *{animation:none!important;transition:none!important}}\n.tx .chart-panel{background:#101724!important}.tx .chart-panel svg{overflow:hidden!important}#interactive-candles{display:block;width:100%;height:340px;touch-action:none;cursor:grab}.chart-tools{display:flex;gap:7px;margin:10px 0}.chart-tools button{background:#122938;color:#d5e8ef;border:1px solid #35536a;border-radius:7px;padding:7px 12px;font-size:13px} \nhtml,body{background:#030b18;color:#e4faff}\n.tx .p{background:radial-gradient(ellipse at 12% 0%,#006eaa26,transparent 64%),radial-gradient(ellipse at 95% 100%,#00e0c510,transparent 58%),linear-gradient(145deg,#071c32,#040e20 75%)!important;border:1px solid #14617b!important;box-shadow:inset 0 1px 0 #49e7ff30,0 0 14px #00b8ff13,0 6px 20px #0005!important}\n.tx .p:before{background:linear-gradient(90deg,transparent,#00cfff99,#43ffbc77,transparent)!important}\n.tx .sm{color:#93d9ec!important}.tx .green{color:#4affb9!important}.tx .status-line span{background:#052437;border-color:#16829a;color:#9befff;box-shadow:0 0 8px #00d9ff20}.tx .chart-panel{background:radial-gradient(ellipse at top,#092c45,#050f20 75%)!important}.tx .chart-tools button{background:#082c43;border-color:#1687a8;color:#adf4ff}.tx .stat-ring,.tx .tx-clock-ring{filter:drop-shadow(0 0 4px #00ffc455)}.tx .tx-depth-fill{box-shadow:0 0 7px currentColor}.tx .n{ text-shadow:0 0 12px #35d7ff20}.tx .scan{filter:drop-shadow(0 0 5px #00dfff88)}.tx .signal-strip .n{ text-shadow:0 0 12px currentColor}\n\nhtml,body{background:#030710!important;color:#edf7ff}\n.tx{background:radial-gradient(ellipse at 100% 0%,#09213a35,transparent 55%),#030710;border-radius:14px}\n.tx .p{background-image:linear-gradient(115deg,rgba(4,10,20,.96) 0%,rgba(4,10,20,.94) 55%,rgba(5,14,25,.86) 100%),url(data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzNjAiIGhlaWdodD0iMjIwIiB2aWV3Qm94PSIwIDAgMzYwIDIyMCI+PGcgc3Ryb2tlPSIjMjY4OWFmIiBzdHJva2Utd2lkdGg9Ii43IiBmaWxsPSJub25lIj48cGF0aCBkPSJNMjYwIDE4OUwyMzIgMjA4Ii8+PHBhdGggZD0iTTI2MCAxODlMMjI4IDE5OSIvPjxwYXRoIGQ9Ik0xNTYgODNMMTQ0IDEwNSIvPjxwYXRoIGQ9Ik0xMTUgMjhMMTQxIDcxIi8+PHBhdGggZD0iTTQ4IDc1TDY1IDExMCIvPjxwYXRoIGQ9Ik0yOTEgOTVMMjQwIDk5Ii8+PHBhdGggZD0iTTI5MSA5NUwyNTkgNzQiLz48cGF0aCBkPSJNMjkxIDk1TDI4MyA0NiIvPjxwYXRoIGQ9Ik0yOTEgOTVMMjg2IDMxIi8+PHBhdGggZD0iTTE0NCAxMDVMMTQxIDcxIi8+PHBhdGggZD0iTTIyMSA1NkwyNjYgMjgiLz48cGF0aCBkPSJNMjIxIDU2TDI0MCA5OSIvPjxwYXRoIGQ9Ik0yMjEgNTZMMjU5IDc0Ii8+PHBhdGggZD0iTTIyMSA1NkwyODMgNDYiLz48cGF0aCBkPSJNMjY2IDI4TDI1OSA3NCIvPjxwYXRoIGQ9Ik01NSAxNjZMMjEgMTc0Ii8+PHBhdGggZD0iTTU1IDE2Nkw4NSAxNjYiLz48cGF0aCBkPSJNNTUgMTY2TDY1IDExMCIvPjxwYXRoIGQ9Ik01NSAxNjZMMzQgMjA4Ii8+PHBhdGggZD0iTTIzMiAyMDhMMTg3IDE2NiIvPjxwYXRoIGQ9Ik0yMzIgMjA4TDE2OSAyMDEiLz48cGF0aCBkPSJNMjI4IDE5OUwxODcgMTY2Ii8+PHBhdGggZD0iTTIyOCAxOTlMMTY5IDIwMSIvPjxwYXRoIGQ9Ik00MSAxNzhMODUgMTY2Ii8+PHBhdGggZD0iTTQxIDE3OEwzNCAyMDgiLz48cGF0aCBkPSJNMjQwIDk5TDI1OSA3NCIvPjxwYXRoIGQ9Ik0yMSAxNzRMODUgMTY2Ii8+PHBhdGggZD0iTTIxIDE3NEwzNCAyMDgiLz48cGF0aCBkPSJNMjU5IDc0TDI4MyA0NiIvPjxwYXRoIGQ9Ik0yNTkgNzRMMjg2IDMxIi8+PHBhdGggZD0iTTg1IDE2NkwxMzEgMTkwIi8+PHBhdGggZD0iTTg1IDE2Nkw2NSAxMTAiLz48cGF0aCBkPSJNODUgMTY2TDM0IDIwOCIvPjxwYXRoIGQ9Ik0xODcgMTY2TDEzMSAxOTAiLz48cGF0aCBkPSJNMTg3IDE2NkwxNjkgMjAxIi8+PHBhdGggZD0iTTEzMSAxOTBMMTY5IDIwMSIvPjwvZz48ZyBmaWxsPSIjNDNjOWU4Ij48Y2lyY2xlIGN4PSIyNjAiIGN5PSIxODkiIHI9IjEuNCIvPjxjaXJjbGUgY3g9IjE1NiIgY3k9IjgzIiByPSIxLjQiLz48Y2lyY2xlIGN4PSIxMTUiIGN5PSIyOCIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iNDgiIGN5PSI3NSIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMjkxIiBjeT0iOTUiIHI9IjEuNCIvPjxjaXJjbGUgY3g9IjE0NCIgY3k9IjEwNSIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMjIxIiBjeT0iNTYiIHI9IjEuNCIvPjxjaXJjbGUgY3g9IjE0MSIgY3k9IjcxIiByPSIxLjQiLz48Y2lyY2xlIGN4PSIyNjYiIGN5PSIyOCIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMzQxIiBjeT0iMTU2IiByPSIxLjQiLz48Y2lyY2xlIGN4PSI1NSIgY3k9IjE2NiIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMjMyIiBjeT0iMjA4IiByPSIxLjQiLz48Y2lyY2xlIGN4PSIyMjgiIGN5PSIxOTkiIHI9IjEuNCIvPjxjaXJjbGUgY3g9IjQxIiBjeT0iMTc4IiByPSIxLjQiLz48Y2lyY2xlIGN4PSIyNDAiIGN5PSI5OSIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMjEiIGN5PSIxNzQiIHI9IjEuNCIvPjxjaXJjbGUgY3g9IjI1OSIgY3k9Ijc0IiByPSIxLjQiLz48Y2lyY2xlIGN4PSI4NSIgY3k9IjE2NiIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMTg3IiBjeT0iMTY2IiByPSIxLjQiLz48Y2lyY2xlIGN4PSIxMzEiIGN5PSIxOTAiIHI9IjEuNCIvPjxjaXJjbGUgY3g9IjI4MyIgY3k9IjQ2IiByPSIxLjQiLz48Y2lyY2xlIGN4PSI2NSIgY3k9IjExMCIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMTY5IiBjeT0iMjAxIiByPSIxLjQiLz48Y2lyY2xlIGN4PSIzNCIgY3k9IjIwOCIgcj0iMS40Ii8+PGNpcmNsZSBjeD0iMjg2IiBjeT0iMzEiIHI9IjEuNCIvPjwvZz48L3N2Zz4=)!important;background-color:#040a14!important;background-size:auto,360px 220px!important;border:1px solid #17415c!important;box-shadow:inset 0 1px 0 #5acdf016,0 5px 15px #0007!important}\n.tx .p:before{background:linear-gradient(90deg,transparent,#27c4f460,#36e5bd45,transparent)!important;opacity:.75;pointer-events:none}\n.tx .sm{color:#a3bacd!important}.tx .n{ text-shadow:none!important}.tx .signal-strip .n{text-shadow:0 0 8px #35c8fc25!important}.tx .green{color:#53f1b1!important}.tx .red{color:#ff7785!important}\n.tx .chart-panel{background:linear-gradient(145deg,#07121f,#040913)!important}.tx .chart-tools button{background:#091a29;border-color:#24536a;color:#c7e7f3}.tx .status-line span{background:#071521;border-color:#23465a;color:#a7d8e7;box-shadow:none}.tx .stat-ring,.tx .tx-clock-ring{filter:drop-shadow(0 0 3px #00ffc430)}.tx .scan{filter:none}.tx .tx-depth-fill{box-shadow:none}\n</style></head><body><div id="root"></div><script>\nconst root=document.getElementById(\'root\');let deadline=null,lastHeight=0;\nfunction send(type,extra={}){parent.postMessage({isStreamlitMessage:true,type,...extra},\'*\')}\nfunction height(){let h=Math.ceil(root.getBoundingClientRect().height)+2;if(h!==lastHeight){lastHeight=h;send(\'streamlit:setFrameHeight\',{height:h})}}\nconst motions=new WeakMap();\nfunction smoothAttr(el,name,value){const end=Number(value),start=Number(el.getAttribute(name));if(!Number.isFinite(end)||!Number.isFinite(start)||start===end){el.setAttribute(name,value);return}let map=motions.get(el);if(!map){map={};motions.set(el,map)}if(map[name])cancelAnimationFrame(map[name]);const t=performance.now();function frame(now){if(!el.isConnected)return;let f=Math.min(1,(now-t)/1450);let eased=1-Math.pow(1-f,3);el.setAttribute(name,String(start+(end-start)*eased));if(f<1)map[name]=requestAnimationFrame(frame);else delete map[name]}map[name]=requestAnimationFrame(frame)}\nfunction reconcile(a,b){if(a.nodeType!==b.nodeType||a.nodeName!==b.nodeName){a.replaceWith(b.cloneNode(true));return}if(a.nodeType===3){if(a.nodeValue!==b.nodeValue)a.nodeValue=b.nodeValue;return}if(a.nodeType!==1)return;if(a.id==="interactive-candles")return;if(a.hasAttribute("data-bar")&&a.getAttribute("data-bar")!==b.getAttribute("data-bar")){a.replaceWith(b.cloneNode(true));return}for(const at of [...a.attributes])if(!b.hasAttribute(at.name))a.removeAttribute(at.name);for(const at of [...b.attributes])if(a.getAttribute(at.name)!==at.value){if(a.closest?.("[data-scale]")&&a.namespaceURI==="http://www.w3.org/2000/svg"&&["x","y","x1","x2","y1","y2","cx","cy","height","width"].includes(at.name)&&!matchMedia("(prefers-reduced-motion: reduce)").matches)smoothAttr(a,at.name,at.value);else a.setAttribute(at.name,at.value);}if(a.hasAttribute(\'data-scale\')){const keys=new Set([...b.children].map(el=>el.getAttribute(\'data-bar\')).filter(k=>k!==null));for(const el of [...a.children])if(el.hasAttribute(\'data-bar\')&&!keys.has(el.getAttribute(\'data-bar\')))el.remove()}for(let i=0;i<b.childNodes.length;i++){const wanted=b.childNodes[i];const key=wanted.nodeType===1?wanted.getAttribute(\'data-bar\'):null;if(key!==null){const match=[...a.children].find(el=>el.getAttribute(\'data-bar\')===key);if(match){if(match!==a.childNodes[i])a.insertBefore(match,a.childNodes[i]||null);reconcile(match,wanted)}else{const fresh=wanted.cloneNode(true);a.insertBefore(fresh,a.childNodes[i]||null)}}else if(a.childNodes[i])reconcile(a.childNodes[i],wanted);else a.appendChild(wanted.cloneNode(true))}while(a.childNodes.length>b.childNodes.length)a.lastChild.remove()}\n\nlet candles=[],shown=null, goal=null, animationStart=0, targetPrice=null,indexPrice=null, offset=0, count=24, frame=0, pointers=new Map(), gesture=null;\nfunction canvas(){return root.querySelector(\'#interactive-candles\')}\nfunction redraw(){if(!frame)frame=requestAnimationFrame(draw)}\nfunction draw(now){frame=0;const c=canvas();if(!c)return;const w=c.clientWidth,H=c.clientHeight;if(!w||!H)return;const d=Math.min(devicePixelRatio||1,3);if(c.width!==Math.round(w*d)||c.height!==Math.round(H*d)){c.width=Math.round(w*d);c.height=Math.round(H*d)}const ctx=c.getContext(\'2d\');ctx.setTransform(d,0,0,d,0,0);ctx.clearRect(0,0,w,H);ctx.font=\'11px system-ui\';if(!candles.length){ctx.fillStyle=\'#82c8e0\';ctx.fillText(\'Esperando datos de mercado\',12,30);return}\nif(goal&&shown){const f=Math.min(1,(now-animationStart)/650);const e=1-(1-f)**3;shown={...goal,close:goal.startClose+(goal.close-goal.startClose)*e,high:goal.startHigh+(goal.high-goal.startHigh)*e,low:goal.startLow+(goal.low-goal.startLow)*e};if(f<1)redraw()}\nconst plot=w-77, top=15,bottom=H-65, end=Math.max(1,candles.length-offset), start=Math.max(0,end-count), first=Math.floor(start),last=Math.min(candles.length,Math.ceil(end));const data=candles.slice(first,last).map((v,i)=>first+i===candles.length-1&&shown?shown:v);if(!data.length)return;let lo=Math.min(...data.map(v=>v.low)),hi=Math.max(...data.map(v=>v.high));if(offset<1&&Number.isFinite(indexPrice)){lo=Math.min(lo,indexPrice);hi=Math.max(hi,indexPrice)}const pad=Math.max((hi-lo)*.13,1);lo-=pad;hi+=pad;const y=v=>top+(hi-v)/(hi-lo)*(bottom-top), step=plot/count,x=i=>(i-start+.5)*step;ctx.lineWidth=1;for(let j=0;j<=4;j++){const yy=top+(bottom-top)*j/4;ctx.strokeStyle=\'#16435a\';ctx.beginPath();ctx.moveTo(0,yy);ctx.lineTo(plot,yy);ctx.stroke();ctx.fillStyle=\'#82c8e0\';ctx.fillText((hi-(hi-lo)*j/4).toLocaleString(\'en-US\',{maximumFractionDigits:2}),plot+5,yy+4)}\nctx.save();ctx.beginPath();ctx.rect(0,0,plot,H);ctx.clip();const maxVol=Math.max(1,...data.map(v=>v.volume));data.forEach((v,i)=>{const xx=x(first+i),col=v.close>=v.open?\'#25ec65\':\'#ff434e\',bw=Math.max(2,step*.69);ctx.strokeStyle=col;ctx.fillStyle=col;ctx.beginPath();ctx.moveTo(xx,y(v.high));ctx.lineTo(xx,y(v.low));ctx.stroke();ctx.fillRect(xx-bw/2,Math.min(y(v.open),y(v.close)),bw,Math.max(1.5,Math.abs(y(v.close)-y(v.open))));ctx.globalAlpha=.32;const vh=28*v.volume/maxVol;ctx.fillRect(xx-bw/2,H-22-vh,bw,vh);ctx.globalAlpha=1;if(i%Math.max(1,Math.ceil(count/4))===0){ctx.fillStyle=\'#82c8e0\';ctx.fillText(new Date(v.time*1000).toLocaleTimeString(\'en-US\',{hour:\'2-digit\',minute:\'2-digit\',hour12:false,timeZone:\'UTC\'}),xx-15,H-5)}});ctx.restore();function line(v,col,label){if(!Number.isFinite(v))return;const yy=Math.max(top,Math.min(bottom,y(v)));ctx.strokeStyle=col;ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(0,yy);ctx.lineTo(plot,yy);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle=col;ctx.fillText(label+(v>hi?\' ↑\':v<lo?\' ↓\':\'\'),4,yy-5)}line(targetPrice,\'#dbbd85\',\'TARGET\');if(offset<1&&Number.isFinite(indexPrice)){const yy=y(indexPrice);line(indexPrice,\'#56f3aa\',\'\');ctx.fillStyle=\'#56f3aa\';ctx.fillRect(plot,yy-9,77,18);ctx.fillStyle=\'#07111c\';ctx.fillText(indexPrice.toFixed(2),plot+3,yy+4)} }\nfunction clamp(){count=Math.max(6,Math.min(150,count));offset=Math.max(0,Math.min(Math.max(0,candles.length-1),offset));redraw()}\nfunction hookChart(){const c=canvas();if(!c||c.dataset.bound)return;c.dataset.bound=\'yes\';c.addEventListener(\'pointerdown\',e=>{c.setPointerCapture(e.pointerId);pointers.set(e.pointerId,e.clientX);gesture=null});c.addEventListener(\'pointermove\',e=>{if(!pointers.has(e.pointerId))return;const old=pointers.get(e.pointerId);pointers.set(e.pointerId,e.clientX);if(pointers.size===2){const p=[...pointers.values()],dist=Math.max(12,Math.abs(p[0]-p[1]));if(gesture)count*=gesture/dist;gesture=dist}else{offset+=(e.clientX-old)*count/Math.max(1,c.clientWidth-77)}clamp()});for(const event of [\'pointerup\',\'pointercancel\',\'lostpointercapture\'])c.addEventListener(event,e=>{pointers.delete(e.pointerId);gesture=null});c.addEventListener(\'wheel\',e=>{e.preventDefault();count*=Math.exp(e.deltaY*.002);clamp()},{passive:false});root.querySelector(\'#chart-plus\').onclick=()=>{count*=.75;clamp()};root.querySelector(\'#chart-minus\').onclick=()=>{count*=1.33;clamp()};root.querySelector(\'#chart-live\').onclick=()=>{offset=0;count=24;clamp()};new ResizeObserver(redraw).observe(c)}\nfunction chartUpdate(args){hookChart();if(Array.isArray(args.candles)&&args.candles.length){const next=args.candles;const last=next[next.length-1];if(offset>0&&candles.length){const oldTime=candles[candles.length-1].time;offset+=next.filter(v=>v.time>oldTime).length}if(!goal||goal.time!==last.time){shown={...last};goal=null}else if(last.close!==goal.close||last.high!==goal.high||last.low!==goal.low){animationStart=performance.now();goal={...last,startClose:shown.close,startHigh:shown.high,startLow:shown.low}}if(!goal)goal={...last,startClose:last.close,startHigh:last.high,startLow:last.low};candles=next}targetPrice=args.target;indexPrice=args.index_price;clamp()}\n\nfunction tick(){if(deadline===null)return;const left=Math.max(0,Math.ceil((deadline-Date.now())/1000));const t=root.querySelector(\'.tx-clock-text\'),r=root.querySelector(\'.tx-clock-ring\');if(t)t.textContent=String(Math.floor(left/60)).padStart(2,\'0\')+\':\'+String(left%60).padStart(2,\'0\');if(r)r.setAttribute(\'stroke-dasharray\',Math.min(left,900)/900*277+\' 277\')}\nwindow.addEventListener(\'message\',ev=>{if(ev.source!==parent||ev.data?.type!==\'streamlit:render\')return;const args=ev.data.args||{};if(typeof args.markup!==\'string\')return;const template=document.createElement(\'template\');template.innerHTML=args.markup;const fresh=template.content;for(let i=0;i<fresh.childNodes.length;i++){if(root.childNodes[i])reconcile(root.childNodes[i],fresh.childNodes[i]);else root.appendChild(fresh.childNodes[i].cloneNode(true))}while(root.childNodes.length>fresh.childNodes.length)root.lastChild.remove();deadline=typeof args.remaining===\'number\'?Date.now()+args.remaining*1000:null;chartUpdate(args);tick();height()});\nnew ResizeObserver(height).observe(root);setInterval(tick,250);send(\'streamlit:componentReady\',{apiVersion:1});height();\n</script></body></html>'
 _titan_component_file = _titan_component_dir / "index.html"
 if not _titan_component_file.exists() or _titan_component_file.read_text(encoding="utf-8") != _titan_component_html:
     _titan_component_file.write_text(_titan_component_html, encoding="utf-8")
