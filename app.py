@@ -2888,7 +2888,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "titan_brain_exclusive_v4_round_live"
+BACKGROUND_DATA_REVISION = "titan_brain_temporal_v1"
 _BACKGROUND_PRICE_SOURCE = threading.local()
 
 def _background_get_btc_data():
@@ -5783,8 +5783,8 @@ def titan_brain_record(ticker, sig, state, seconds_left):
     if not ticker or not x or not sig.get("data_valid") or not seconds_left or seconds_left<=0: return
     try:
         with _history_db() as db:
-            db.execute("CREATE TABLE IF NOT EXISTS titan_brain_v3 (ticker TEXT PRIMARY KEY, observed REAL, features TEXT)")
-            db.execute("INSERT OR IGNORE INTO titan_brain_v3 VALUES (?,?,?)",(ticker,time.time(),json.dumps(x,allow_nan=False)))
+            db.execute("CREATE TABLE IF NOT EXISTS titan_brain_temporal_v1 (ticker TEXT PRIMARY KEY, observed REAL, features TEXT)")
+            db.execute("INSERT OR IGNORE INTO titan_brain_temporal_v1 VALUES (?,?,?)",(ticker,time.time(),json.dumps(x,allow_nan=False)))
     except (sqlite3.Error,ValueError,TypeError): pass
 
 def titan_brain_model():
@@ -5794,8 +5794,8 @@ def titan_brain_model():
         c['at']=time.monotonic()
         try:
             with _history_db() as db:
-                db.execute("CREATE TABLE IF NOT EXISTS titan_brain_v3 (ticker TEXT PRIMARY KEY, observed REAL, features TEXT)")
-                rows=db.execute("SELECT s.features,h.official_result FROM titan_brain_v3 s JOIN round_history h ON h.ticker=s.ticker WHERE h.verification_status='official' AND h.official_result IN ('yes','no') ORDER BY s.observed").fetchall()
+                db.execute("CREATE TABLE IF NOT EXISTS titan_brain_temporal_v1 (ticker TEXT PRIMARY KEY, observed REAL, features TEXT)")
+                rows=db.execute("SELECT s.features,h.official_result FROM titan_brain_temporal_v1 s JOIN round_history h ON h.ticker=s.ticker WHERE h.verification_status='official' AND h.official_result IN ('yes','no') ORDER BY s.observed").fetchall()
             n=len(rows)
             if c['model'] is None: c['status']=f"Modelo inicial · {n}/80 rondas oficiales"
             if n>=80:
@@ -5810,25 +5810,78 @@ def titan_brain_model():
 
 # Single decision authority: a statistical cold-start model, then supervised
 # learning against official outcomes. No external signal or confirmation gate.
+# Round-local temporal evidence, shared by the UI and background reader.
+_BRAIN_TEMP_LOCK = threading.RLock()
+_BRAIN_TEMP = {}
+
 def titan_brain_decide(price,target,left,atr,m,cross,market,row):
     horizon=max(left/60,1/60); scale=max(atr,0.01)*math.sqrt(horizon)
     book=m['book']; rows=cross['rows']
-    pressure=float(np.mean([v[1] for v in rows.values()]))
-    impulse=float(np.mean([v[2] for v in rows.values()]))
-    flow=.25*m['flow']+.20*m['ofi']+.15*book.get('imbalance',0)+.10*book.get('micro',0)+.20*pressure+.10*impulse
+    pressure=float(np.median([v[1] for v in rows.values()]))
+    impulse=float(np.median([v[2] for v in rows.values()]))
+    flow=float(np.mean([m['flow'],m['ofi'],book.get('imbalance',0),book.get('micro',0),pressure,impulse]))
+    ticker=market['ticker']; stamp=float(book['at'])
+    # Distinct book observations only; UI reruns do not count as evidence.
+    with _BRAIN_TEMP_LOCK:
+        history=_BRAIN_TEMP.setdefault(ticker,[])
+        if not history or stamp>history[-1][0]:
+            history.append((stamp,price,flow,pressure,impulse,{k:(v[0],v[1],v[2]) for k,v in rows.items()},m.get('venue','')))
+        history[:]=[r for r in history if stamp-r[0]<=60][-60:]
+        for key in list(_BRAIN_TEMP):
+            if key!=ticker and _BRAIN_TEMP[key] and stamp-_BRAIN_TEMP[key][-1][0]>900:
+                _BRAIN_TEMP.pop(key,None)
+        hist=list(history)
+    # At least three distinct readings are needed to compare two transitions.
+    if len(hist)<3 or hist[-1][0]<=hist[0][0]:
+        return None,[], 'ANALIZANDO RONDA'
+    t=np.array([r[0] for r in hist],float); t-=t[0]
+    prices=np.array([r[1] for r in hist],float)
+    flows=np.array([r[2] for r in hist],float)
+    dt=np.diff(t); dp=np.diff(prices)
+    usable=dt>0
+    if not np.any(usable): return None,[], 'ANALIZANDO RONDA'
+    speeds=dp[usable]/dt[usable]
+    # Robust short-term velocity and acceleration; don't extrapolate a short burst
+    # across the entire settlement horizon.
+    velocity=float(np.median(speeds)); newest=float(speeds[-1]); acceleration=newest-velocity
+    span=float(t[-1]); trend=float(np.median(flows)); change=float(flows[-1]-flows[0])
+    persistence=float(np.mean(np.sign(flows)))
+    # Cross-venue changes, comparing only venues present in consecutive observations.
+    leads=[]; agreements=[]
+    for prev,cur in zip(hist,hist[1:]):
+        common=set(prev[5]) & set(cur[5]); changes=[cur[5][k][2] for k in common if cur[5][k][0]>prev[5][k][0]]
+        if changes:
+            leads.append(float(np.median(changes)))
+            agreements.append(float(np.mean(np.sign(changes))))
+    cross_trend=float(np.mean(leads)) if leads else 0.
+    agreement=float(np.mean(agreements)) if agreements else 0.
+    # Disagreement and reversal reduce the extrapolated movement rather than
+    # imposing a fixed probability threshold or a fixed countdown.
+    consistency=abs(persistence+agreement)/2
+    projection=velocity*min(span,float(left))*consistency
+    exhaustion=math.tanh(acceleration*min(span,float(left))/max(atr,.01))
     distance=(price-target)/scale
+    evidence=np.array([trend,flow,change,cross_trend,agreement,exhaustion],float)
+    z=(price-target+projection)/scale+float(np.mean(evidence))
+    prior=.5*(1+math.erf(z/math.sqrt(2)))
     yes=get_yes_ask(market); no=get_no_ask(market)
     quote=(yes/(yes+no)) if yes is not None and no is not None and yes+no>0 else None
-    # Quote is an input, not the direction. The prior remains explicitly uncalibrated.
-    z=distance+.65*flow+.15*math.tanh(m['move']/max(atr,.01))
-    prior=.5*(1+math.erf(z/math.sqrt(2)))
-    if quote is not None: prior=.85*prior+.15*quote
+    # Quote is an input; not a separate decision authority.
+    if quote is not None: prior=(prior+quote)/2
     x=[prior,distance,left/900,atr/price,m['flow'],m['ofi'],book.get('imbalance',0),book.get('micro',0),m['move']/atr,pressure,impulse,quote if quote is not None else .5,float(quote is not None)]
     for name in _BRAIN_VENUES:
         v=rows.get(name); x.extend([v[1] if v else 0.,v[2] if v else 0.,float(v is not None)])
+    x.extend([trend,change,persistence,cross_trend,agreement,projection/scale,exhaustion,span])
     x=[float(v) for v in x]
     model,status=titan_brain_model()
     prob=float(_ai_predict_model(model,[x])[0]) if model is not None else prior
+    # Estimate ambiguity from the observed variation in pressure and price changes.
+    # When the directional evidence overlaps zero, the brain abstains.
+    variability=float(np.std(flows))/math.sqrt(len(flows))
+    noise=float(np.median(np.abs(dp[usable])))/scale
+    uncertainty=.5*math.erf((variability+noise)/math.sqrt(2))
+    if abs(prob-.5)<=uncertainty:
+        return None,[], 'ANALIZANDO RONDA'
     return prob,x,status
 
 def titan_brain_panel(sig,m,side,yes,no,price,source,volatility):
@@ -5914,7 +5967,7 @@ def build_signal(df,target,seconds_left,live_price=None,price_source=None,whale=
     prob=None; features=[]; status='ANALIZANDO RONDA'; candidate=None
     if valid:
         prob,features,status=titan_brain_decide(price,float(target),seconds_left,atr,m,cross,market,row)
-        if not math.isfinite(prob): valid=False; prob=None
+        if prob is None or not math.isfinite(prob): valid=False; prob=None
         else: candidate='UP' if prob>=.5 else 'DOWN'
     strength=round(prob*100) if prob is not None else None
     score=(2*prob-1)*10 if prob is not None else 0.
