@@ -1116,8 +1116,24 @@ def new_round_state(ticker, seconds_left):
 # Solo guarda el estado de la ronda; NO cambia el cerebro.
 # =========================================================
 
-LEGACY_ROUND_STATE_DB = 'titan_legacy_round_state.db'
-ROUND_STATE_DB = 'titan_round_state_v1.db'
+# Stable storage directory; use a mounted persistent volume when configured.
+import os as _storage_os
+from pathlib import Path as _StoragePath
+_TITAN_DATA = _StoragePath(_storage_os.environ.get("TITAN_DATA_DIR") or ("/data" if _StoragePath("/data").is_dir() and _storage_os.access("/data", _storage_os.W_OK) else str(_StoragePath(__file__).resolve().parent)))
+_TITAN_DATA.mkdir(parents=True, exist_ok=True)
+
+def _titan_db_path(name):
+    destination = _TITAN_DATA / name
+    if not destination.exists():
+        for source in (_StoragePath.cwd() / name, _StoragePath(__file__).resolve().parent / name):
+            if source.resolve() != destination.resolve() and source.is_file():
+                with sqlite3.connect(str(source)) as old, sqlite3.connect(str(destination)) as new:
+                    old.backup(new)
+                break
+    return str(destination)
+
+LEGACY_ROUND_STATE_DB = _titan_db_path('titan_legacy_round_state.db')
+ROUND_STATE_DB = _titan_db_path('titan_round_state_v1.db')
 _ROUND_TRANSACTION = threading.local()
 
 
@@ -1234,7 +1250,9 @@ def process_round_signal(ticker, sig, market, seconds_left):
         if latest is not None:
             st.session_state.rounds[ticker] = latest
         return _process_round_signal_without_coordinator(ticker,sig,market,seconds_left)
-    return _run_round_transaction(apply)
+    result = _run_round_transaction(apply)
+    _register_pending_first((result or {}).get("round_state"))
+    return result
 
 
 def _background_update_state(state, sig, market, seconds_left):
@@ -1243,7 +1261,9 @@ def _background_update_state(state, sig, market, seconds_left):
         current = latest if latest is not None else state
         current.pop('_restored_from_disk',None)
         return _background_update_state_without_coordinator(current,sig,market,seconds_left)
-    return _run_round_transaction(apply)
+    result = _run_round_transaction(apply)
+    _register_pending_first(result)
+    return result
 
 
 
@@ -1253,8 +1273,8 @@ def _background_update_state(state, sig, market, seconds_left):
 # No modifica build_signal(), preseñal, lector, ballenas ni gráfico.
 # =========================================================
 
-LEGACY_HISTORY_DB = "titan_legacy_history.db"
-HISTORY_DB = "titan_history_v1.db"
+LEGACY_HISTORY_DB = _titan_db_path("titan_legacy_history.db")
+HISTORY_DB = _titan_db_path("titan_history_v1.db")
 
 def _history_db():
     conn = sqlite3.connect(HISTORY_DB, timeout=5)
@@ -1360,6 +1380,46 @@ def save_round_history(state):
                  datetime.now(timezone.utc).isoformat(), observed, observed_result))
     except Exception:
         pass
+
+
+def _register_pending_first(state):
+    if not state or state.get("first_direction") not in ("UP", "DOWN"):
+        return
+    ticker = state.get("ticker")
+    first = state.get("first_direction")
+    stamp = state.get("first_signal_time")
+    if isinstance(stamp, datetime):
+        stamp = stamp.isoformat()
+    if not ticker or not stamp:
+        return
+    try:
+        with _history_db() as conn:
+            conn.execute("""INSERT INTO round_history
+                (ticker,target,bot_signal,result,first_signal,first_signal_time,closed_at,verification_status)
+                VALUES(?,?,?,'PENDIENTE',?,?,?,'pending')
+                ON CONFLICT(ticker) DO UPDATE SET first_signal=excluded.first_signal,
+                first_signal_time=excluded.first_signal_time,bot_signal=excluded.bot_signal,
+                result=CASE WHEN round_history.verification_status='official' THEN
+                    CASE WHEN round_history.official_result=CASE excluded.first_signal WHEN 'UP' THEN 'yes' ELSE 'no' END THEN 'GANADA' ELSE 'PERDIDA' END
+                    ELSE 'PENDIENTE' END
+                WHERE round_history.first_signal IS NULL OR round_history.first_signal NOT IN ('UP','DOWN')""",
+                (ticker,state.get("last_target"),first,first,stamp,stamp))
+    except Exception as exc:
+        print(f"[TITAN PERSISTENCE] {type(exc).__name__}: {exc}")
+
+
+def _recover_pending_rounds():
+    # Recover a committed first signal even if the worker stopped before round rollover.
+    with _history_db() as conn:
+        known = {row[0] for row in conn.execute("SELECT ticker FROM round_history WHERE first_signal IN ('UP','DOWN')")}
+    with _round_db() as conn:
+        rows = conn.execute("SELECT ticker,payload FROM round_state").fetchall()
+    for ticker, payload in rows:
+        if ticker not in known:
+            try:
+                _register_pending_first(_decode_round_payload(payload))
+            except (ValueError, TypeError):
+                continue
 
 
 def verified_binary_outcome(market, ticker, now=None):
@@ -1619,6 +1679,7 @@ def _history_verification_loop():
     started = time.monotonic()
     while True:
         try:
+            _recover_pending_rounds()
             reconcile_history_once()
         except Exception as exc:
             print(f"[ALPHA HISTORY VERIFY] {type(exc).__name__}: {exc}")
@@ -2924,7 +2985,7 @@ def _background_get_live_price(market):
 # Stores one immutable decision-time snapshot per ticker.
 # Training labels must come from official Kalshi settlement.
 # =========================================================
-SHADOW_AI_DB = "alpha_ai_shadow.db"
+SHADOW_AI_DB = _titan_db_path("alpha_ai_shadow.db")
 SHADOW_FEATURES = ("rsi", "rsi3", "rsi5", "mom3", "mom5", "mom15", "vol_ratio",
                    "technical_score", "target_score", "adx", "macd3", "macd5",
                    "atr", "vwap_atr", "target_atr", "distance_pct")
@@ -4819,7 +4880,7 @@ def live_dashboard():
 
 import zlib
 
-SIGNAL_TRACE_DB = "btc_signal_decisions.db"
+SIGNAL_TRACE_DB = _titan_db_path("btc_signal_decisions.db")
 _TRACE_CONTEXT = threading.local()
 
 
@@ -5302,7 +5363,7 @@ _ALPHA_STABLE_PANEL = r"""
 # No propone, confirma, retira ni cambia una señal del motor.
 # Reutiliza los resultados oficiales del historial existente.
 # =========================================================
-RECENT_ALERTS_DB = 'btc_signal_recent_alerts.db'
+RECENT_ALERTS_DB = _titan_db_path('btc_signal_recent_alerts.db')
 
 
 def _recent_alert_time(value):
@@ -6137,6 +6198,10 @@ def titan_dashboard():
     _titan_component(markup=html, candles=chart_data, target=float(target) if target is not None and math.isfinite(float(target)) else None, index_price=float(price) if price is not None and math.isfinite(float(price)) else None, remaining=float(display_left) if display_left is not None else None, close_ms=close_ms, key="titan-persistent-ui")
 
 
+try:
+    _recover_pending_rounds()
+except Exception as exc:
+    print(f"[TITAN RECOVERY] {type(exc).__name__}: {exc}")
 titan_new_stats()
 titan_cross_feed()
 titan_feed_v2()
