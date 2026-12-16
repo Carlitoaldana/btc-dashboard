@@ -4023,7 +4023,7 @@ _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name
 #canvas canvas{touch-action:none!important}
 #rsi-pane{position:relative;overflow:hidden}
 @media(max-width:480px){#canvas{height:440px!important}}
-.depth-caption{font-size:10px;letter-spacing:.5px;color:#99a9c7;padding:7px 15px 8px;display:flex;align-items:center;gap:7px}.depth-caption i{display:inline-block;width:48px;height:4px;border-radius:5px;background:linear-gradient(90deg,#5429a1,#b13de0,#fc487b,#ffd371)}
+
 
 </style>
 <section class="panel">
@@ -4033,7 +4033,7 @@ _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name
 <details id="momentum"><summary>⚡ SHORT-TERM MOMENTUM <small>EN VIVO · TOCA PARA ABRIR</small></summary><div class="detail"><h3>MOVIMIENTO RECIENTE DE BTC</h3><div class="metrics" id="momrows"></div><p class="note">Cambio porcentual calculado por el motor en 3, 5 y 15 minutos. La temporalidad de la gráfica no cambia estos valores.</p></div></details>
 <div class="tools"><h3>INDICADORES</h3><div class="toggles" id="toggles"></div><div class="legend" id="legend"></div></div>
 <div class="floatcounts"><div>🐋 BUY WHALES <b id="floatbuy"></b></div><div>🐋 SELL WHALES <b id="floatsell"></b></div></div>
-<div class="tooltip" id="tooltip">Arrastra velas y escala de precios · pellizca para zoom · AHORA regresa al presente.</div><div class="depth-caption"><i></i><span id="depthCaption">Libro Coinbase · esperando datos</span></div><div class="canvas" id="canvas"></div><div id="rsi-pane" style="height:110px;display:none;background:#06121a;border-top:1px solid #294c69"></div>
+<div class="tooltip" id="tooltip">Arrastra velas y escala de precios · pellizca para zoom · AHORA regresa al presente.</div><div class="canvas" id="canvas"></div><div id="rsi-pane" style="height:110px;display:none;background:#06121a;border-top:1px solid #294c69"></div>
 <div class="chartnav"><button id="older" aria-label="Velas anteriores">←</button><button id="newer" aria-label="Velas siguientes">→</button><button id="zoomin" aria-label="Acercar">＋</button><button id="zoomout" aria-label="Alejar">−</button><button id="reset">AHORA</button><span id="viewtf"></span></div>
 </section>
 <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
@@ -4136,7 +4136,7 @@ function redrawData(preserve=true){
  rsiSeries.setData(seriesRows('rsi'));
  $('rsi-pane').style.display=toggles.rsi?'block':'none';
  for(const l of levelLines)candleSeries.removePriceLine(l);levelLines=[];
- for(const [value,label,color] of [[D.target,'TARGET','#f1c46b']]){
+ for(const [value,label,color] of [[D.target,'TARGET','#f1c46b'],[D.support,'SUPPORT','#00dfb5'],[D.resistance,'RESISTANCE','#e64b4b']]){
   if(Number.isFinite(value))levelLines.push(candleSeries.createPriceLine({price:value,color,lineWidth:1,lineStyle:LightweightCharts.LineStyle.Dashed,axisLabelVisible:true,title:label}));
  }
  try{
@@ -4379,7 +4379,7 @@ const jcGuardian=(()=>{
   const now=performance.now(),rows=d.rows||[],c=rows.at(-1);
   if(tf!==d.timeframe){tf=d.timeframe;position=.13;patrol=.45;nextWalk=now+1000;previousPrice=null;previousCandle=null;effect=null;fire=null;lastTrade=null;}
   market=d;receipt=now;profile=getProfile(d);
-  const cap=document.getElementById('depthCaption');if(cap)cap.textContent=profile.length?'Liquidez Coinbase · órdenes actuales':'Liquidez Coinbase · esperando libro';
+
   if(c&&d.mascot_live&&Number.isFinite(d.price)){
    const sample=rows.slice(-26,-1);
    const typicalRange=median(sample.map(r=>r.high-r.low));
@@ -4429,39 +4429,6 @@ const jcGuardian=(()=>{
   const ts=lwChart.timeScale(),x=ts.timeToCoordinate(c.t),r=ts.getVisibleLogicalRange();
   if(!r||!Number.isFinite(x)||x<0||x>W||r.to<d.rows.length-1)return null;
   return{c,x,ts};
- }
- function color(v){return v>.86?'255,210,105':v>.67?'255,128,55':v>.50?'255,73,131':v>.28?'198,62,234':'88,57,170'}
- function heat(g,W,H,now){
-  if(!freshBook(now)||!marketCoords(W,H))return;
-  const bins=new Map(),h=6;
-  for(const l of profile){const y=candleSeries.priceToCoordinate(l.p);if(!Number.isFinite(y)||y<0||y>=H)continue;
-   const k=Math.round(y/h)*h;const old=bins.get(k)||{value:0,weighted:0};
-   old.value+=l.value;old.weighted+=l.p*l.value;bins.set(k,old);
-  }
-  const sorted=[...bins.entries()].sort((a,b)=>b[1].value-a[1].value);if(!sorted.length)return;
-  const max=sorted[0][1].value, main=sorted.slice(0,10);
-  g.save();
-  // Horizontal glow is an order-book snapshot projected across the visible chart, not historical data.
-  for(const [y,b] of sorted){
-   const v=Math.pow(b.value/max,.48),c=color(v),w=Math.max(3,W*.21*v);
-   g.fillStyle='rgba('+c+','+(.12+.65*v)+')';g.fillRect(W-w,y-h/2,w,h-1);
-  }
-  for(const [y,b] of main){
-   const v=Math.pow(b.value/max,.46);if(v<.27)continue;const c=color(v);
-   const grad=g.createLinearGradient(0,0,W,0);
-   grad.addColorStop(0,'rgba('+c+','+(.03+v*.13)+')');
-   grad.addColorStop(.58,'rgba('+c+','+(.07+v*.22)+')');
-   grad.addColorStop(1,'rgba('+c+','+(.13+v*.30)+')');
-   g.fillStyle=grad;g.fillRect(0,y-4-v*5,W,8+v*10);
-   g.shadowColor='rgb('+c+')';g.shadowBlur=8+v*10;g.strokeStyle='rgba('+c+','+(.15+v*.65)+')';g.lineWidth=1+v;g.beginPath();g.moveTo(0,y);g.lineTo(W,y);g.stroke();g.shadowBlur=0;
-   const cells=12;for(let j=0;j<cells;j++){const a=.22+v*.58;g.fillStyle=j>8&&v>.68?'rgba(255,239,190,'+a+')':'rgba('+c+','+a+')';g.fillRect(W-3-(cells-j)*5,y-3.5,4,7);}
-  }
-  for(let j=0;j<Math.min(4,main.length);j++){
-   const [y,b]=main[j];if(main.slice(0,j).some(([p])=>Math.abs(p-y)<16))continue;
-   const label=compact(b.value);g.font='bold 10px Inter,system-ui';const w=g.measureText(label).width+10;
-   g.fillStyle='#101329e8';g.fillRect(W-65-w,y-10,w,16);g.fillStyle='#fff4df';g.fillText(label,W-60-w,y+1);
-  }
-  g.restore();
  }
  function electric(g,ax,ay,bx,by,t,alpha){
   const dx=bx-ax,dy=by-ay,length=Math.hypot(dx,dy);if(length<8)return;
@@ -4539,12 +4506,11 @@ const jcGuardian=(()=>{
   g.restore();
   lastPaint={time:now,x:cx,y:floor,moving,shooting,fire:!!(fresh&&fire&&now<fire.until&&fire.t===c.c.t),model:!!model,liquidity:profile.length};
  }
- const heatView={zOrder:()=> 'bottom',renderer:()=>({draw(target){target.useMediaCoordinateSpace(({context,mediaSize})=>heat(context,mediaSize.width,mediaSize.height,performance.now()));}})};
  const actionView={zOrder:()=> 'top',renderer:()=>({draw(target){target.useMediaCoordinateSpace(({context,mediaSize})=>render(context,mediaSize.width,mediaSize.height,performance.now()));}})};
  const primitive={attached({requestUpdate}){requestPaint=requestUpdate;attached=true;
   if(window.IntersectionObserver){observer=new IntersectionObserver(e=>{visible=e.some(a=>a.isIntersecting);});observer.observe($('canvas'));}pump();},
   detached(){if(raf)cancelAnimationFrame(raf);raf=0;requestPaint=null;observer?.disconnect();observer=null;attached=false;},
-  paneViews:()=>[heatView,actionView],updateAllViews(){}};
+  paneViews:()=>[actionView],updateAllViews(){}};
  return{observe,debug:()=>lastPaint};
 })();
 
