@@ -3703,8 +3703,26 @@ def get_coinbase_order_book():
     if buy + sell <= 0:
         raise ValueError("Sin liquidez")
     imbalance = (buy - sell) / (buy + sell)
+    # Display-only: aggregate the ACTUAL Coinbase book into price buckets.
+    # No historical orders or liquidations are invented; the signal is unaffected.
+    midpoint = (float(bids[0][0]) + float(asks[0][0])) / 2
+    step = max(1.0, round(midpoint * .00015))
+    visual_bins = {}
+    for side_rows in (bids, asks):
+        for row in side_rows:
+            try:
+                p, q = float(row[0]), float(row[1])
+                if not (np.isfinite(p) and np.isfinite(q) and p > 0 and q > 0
+                        and abs(p-midpoint) <= midpoint*.012):
+                    continue
+                bucket = round(p / step) * step
+                visual_bins[bucket] = visual_bins.get(bucket, 0.0) + p*q
+            except (IndexError, ValueError, TypeError):
+                continue
+    levels = [[float(p), float(value/p)] for p,value in sorted(visual_bins.items()) if p > 0]
     return {"direction": "UP" if imbalance >= .15 else "DOWN" if imbalance <= -.15 else None,
-            "imbalance": imbalance, "reliable": True, "levels": [[float(r[0]), float(r[1])] for r in bids[:300]+asks[:300] if float(r[0])>0 and float(r[1])>0 and np.isfinite(float(r[0])) and np.isfinite(float(r[1]))]}
+            "imbalance": imbalance, "reliable": True, "levels": levels,
+            "depth_stamp": time.time()}
 
 
 def get_order_flow_advisory(whale):
@@ -3919,7 +3937,7 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
                      "buys": buys, "sells": sells, "direction": direction,
                      "strength": "ALTA" if imbalance >= .6 else "MEDIA" if imbalance >= .3 else "BAJA",
                      "activity": activity, "threshold": threshold},
-            "depth": (order_book or {}).get("levels", []), "mascot_event": mascot_event, "mascot_stamp": stamp, "mascot_live": bool(price is not None and np.isfinite(price)),
+            "depth": (order_book or {}).get("levels", []), "depth_stamp": (order_book or {}).get("depth_stamp"), "mascot_event": mascot_event, "mascot_stamp": stamp, "mascot_live": bool(price is not None and np.isfinite(price)),
             "mom3": sig.get("mom3"), "mom5": sig.get("mom5"), "mom15": sig.get("mom15"),
             "updated": now.strftime("%H:%M:%S UTC"),
             "age": max(0, stamp-rows[-1]["t"]) if rows else None}
@@ -4001,10 +4019,11 @@ _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name
 /* Colores de señales, alertas, barras y números intactos. */
 
 /* TradingView Lightweight Charts: gestures managed by the native library */
-#canvas{height:420px!important;position:relative!important;overflow:hidden!important;touch-action:none!important;-webkit-user-select:none!important;user-select:none!important}
+#canvas{height:510px!important;position:relative!important;overflow:hidden!important;touch-action:none!important;-webkit-user-select:none!important;user-select:none!important}
 #canvas canvas{touch-action:none!important}
 #rsi-pane{position:relative;overflow:hidden}
-@media(max-width:480px){#canvas{height:375px!important}}
+@media(max-width:480px){#canvas{height:440px!important}}
+.depth-caption{font-size:10px;letter-spacing:.5px;color:#99a9c7;padding:7px 15px 8px;display:flex;align-items:center;gap:7px}.depth-caption i{display:inline-block;width:48px;height:4px;border-radius:5px;background:linear-gradient(90deg,#5429a1,#b13de0,#fc487b,#ffd371)}
 
 </style>
 <section class="panel">
@@ -4014,7 +4033,7 @@ _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name
 <details id="momentum"><summary>⚡ SHORT-TERM MOMENTUM <small>EN VIVO · TOCA PARA ABRIR</small></summary><div class="detail"><h3>MOVIMIENTO RECIENTE DE BTC</h3><div class="metrics" id="momrows"></div><p class="note">Cambio porcentual calculado por el motor en 3, 5 y 15 minutos. La temporalidad de la gráfica no cambia estos valores.</p></div></details>
 <div class="tools"><h3>INDICADORES</h3><div class="toggles" id="toggles"></div><div class="legend" id="legend"></div></div>
 <div class="floatcounts"><div>🐋 BUY WHALES <b id="floatbuy"></b></div><div>🐋 SELL WHALES <b id="floatsell"></b></div></div>
-<div class="tooltip" id="tooltip">Arrastra velas y escala de precios · pellizca para zoom · AHORA regresa al presente.</div><div class="canvas" id="canvas"></div><div id="rsi-pane" style="height:110px;display:none;background:#06121a;border-top:1px solid #294c69"></div>
+<div class="tooltip" id="tooltip">Arrastra velas y escala de precios · pellizca para zoom · AHORA regresa al presente.</div><div class="depth-caption"><i></i><span id="depthCaption">Libro Coinbase · esperando datos</span></div><div class="canvas" id="canvas"></div><div id="rsi-pane" style="height:110px;display:none;background:#06121a;border-top:1px solid #294c69"></div>
 <div class="chartnav"><button id="older" aria-label="Velas anteriores">←</button><button id="newer" aria-label="Velas siguientes">→</button><button id="zoomin" aria-label="Acercar">＋</button><button id="zoomout" aria-label="Alejar">−</button><button id="reset">AHORA</button><span id="viewtf"></span></div>
 </section>
 <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
@@ -4041,8 +4060,8 @@ for(const [key,label] of Object.entries({ema9:'EMA9',ema21:'EMA21',vwap:'VWAP',v
 // The original custom SVG/pointer engine has been fully replaced by TradingView Lightweight Charts.
 // The surrounding cards, signals, toolbars, Python payload and market calculations remain unchanged.
 let lwChart=null, candleSeries=null, volumeSeries=null, overlays={}, levelLines=[], rsiChart=null, rsiSeries=null;
-let applyingData=false, syncing=false;
-const candleOptions={upColor:'#29c7b1',downColor:'#f05c61',borderUpColor:'#29c7b1',borderDownColor:'#f05c61',wickUpColor:'#29c7b1',wickDownColor:'#f05c61'};
+let applyingData=false, syncing=false, lastChartTime=null, lastChartTF=null;
+const candleOptions={upColor:'#20e59b',downColor:'#ff465b',borderUpColor:'#20e59b',borderDownColor:'#ff465b',wickUpColor:'#31c998',wickDownColor:'#e65066'};
 function chartRows(data){return (data.rows||[]).filter(r=>Number.isFinite(r.t)&&[r.open,r.high,r.low,r.close].every(Number.isFinite))
  .map(r=>({time:r.t,open:r.open,high:r.high,low:r.low,close:r.close}));}
 function seriesRows(key){return (D.rows||[]).filter(r=>Number.isFinite(r.t)&&Number.isFinite(r[key]))
@@ -4058,10 +4077,10 @@ function initChart(){
  const L=window.LightweightCharts;
  lwChart=L.createChart($('canvas'),{
   width:$('canvas').clientWidth,height:$('canvas').clientHeight,
-  layout:{background:{type:L.ColorType.Solid,color:'#0b141e'},textColor:'#b9c8d9',fontFamily:'Inter,system-ui,sans-serif',fontSize:11},
-  grid:{vertLines:{color:'#19242e'},horzLines:{color:'#19242e'}},
+  layout:{background:{type:L.ColorType.Solid,color:'#080d20'},textColor:'#b9c8d9',fontFamily:'Inter,system-ui,sans-serif',fontSize:11},
+  grid:{vertLines:{color:'#1b2138'},horzLines:{color:'#1b2138'}},
   rightPriceScale:{borderColor:'#34546c',scaleMargins:{top:.12,bottom:.17}},
-  timeScale:{borderColor:'#34546c',rightOffset:2,barSpacing:11,minBarSpacing:3,timeVisible:true,secondsVisible:false,fixLeftEdge:false,fixRightEdge:false},
+  timeScale:{borderColor:'#34546c',rightOffset:6,barSpacing:10,minBarSpacing:3,timeVisible:true,secondsVisible:false,fixLeftEdge:false,fixRightEdge:false},
   crosshair:{mode:L.CrosshairMode.Normal,vertLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'},horzLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'}},
   kineticScroll:{touch:true,mouse:true},
   handleScroll:{mouseWheel:true,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:true},
@@ -4073,8 +4092,8 @@ function initChart(){
  volumeSeries.priceScale().applyOptions({scaleMargins:{top:.82,bottom:0}});
  rsiChart=L.createChart($('rsi-pane'),{
   width:$('rsi-pane').clientWidth,height:110,
-  layout:{background:{type:L.ColorType.Solid,color:'#0b141e'},textColor:'#b9c8d9',fontSize:10},
-  grid:{vertLines:{color:'#19242e'},horzLines:{color:'#19242e'}},
+  layout:{background:{type:L.ColorType.Solid,color:'#080d20'},textColor:'#b9c8d9',fontSize:10},
+  grid:{vertLines:{color:'#1b2138'},horzLines:{color:'#1b2138'}},
   rightPriceScale:{borderColor:'#34546c'},timeScale:{visible:false,borderColor:'#34546c'},
   handleScroll:false,handleScale:false,crosshair:{mode:L.CrosshairMode.Normal}
  });
@@ -4106,6 +4125,9 @@ function redrawData(preserve=true){
  applyingData=true;
  let oldRange=preserve?lwChart.timeScale().getVisibleLogicalRange():null;
  const newC=chartRows(D),newN=newC.length;
+ const previousIndex=lastChartTime===null?-1:newC.findIndex(r=>r.time===lastChartTime);
+ const advance=lastChartTF===D.timeframe&&previousIndex>=0?Math.max(0,newN-1-previousIndex):0;
+ const follow=oldRange&&oldRange.to>=newN-1-advance;
  if(!newN){applyingData=false;return;}
  candleSeries.setData(newC);
  for(const k of ['ema9','ema21','vwap']){overlays[k].setData(seriesRows(k));overlays[k].applyOptions({visible:!!toggles[k]});}
@@ -4114,22 +4136,23 @@ function redrawData(preserve=true){
  rsiSeries.setData(seriesRows('rsi'));
  $('rsi-pane').style.display=toggles.rsi?'block':'none';
  for(const l of levelLines)candleSeries.removePriceLine(l);levelLines=[];
- for(const [value,label,color] of [[D.target,'TARGET','#f1c46b'],[null,'SUPPORT','#00dfb5'],[null,'RESISTANCE','#e64b4b']]){
+ for(const [value,label,color] of [[D.target,'TARGET','#f1c46b']]){
   if(Number.isFinite(value))levelLines.push(candleSeries.createPriceLine({price:value,color,lineWidth:1,lineStyle:LightweightCharts.LineStyle.Dashed,axisLabelVisible:true,title:label}));
  }
  try{
   if(oldRange&&preserve){
    // Preserve the user's camera even when a new candle arrives.
    // Move one logical bar if old range was already anchored to the live edge.
-   lwChart.timeScale().setVisibleLogicalRange(oldRange);
+   lwChart.timeScale().setVisibleLogicalRange({from:oldRange.from+(follow?advance:0),to:oldRange.to+(follow?advance:0)});
   }else if(saved.visible){
-   lwChart.timeScale().setVisibleLogicalRange({from:Math.max(0,newN-saved.visible-saved.offset),to:newN-1-saved.offset});
+   lwChart.timeScale().setVisibleLogicalRange({from:Math.max(0,newN-saved.visible-saved.offset),to:newN-1-saved.offset+(saved.offset===0?5.5:0)});
   }else{
    // Show recent candles at a readable size, with only two future candle spaces.
    const count=Math.min(35,newN);
-   lwChart.timeScale().setVisibleLogicalRange({from:newN-count-0.5,to:newN+1.5});
+   lwChart.timeScale().setVisibleLogicalRange({from:newN-count-0.5,to:newN+5.5});
   }
  }catch(_) {lwChart.timeScale().fitContent()}
+ lastChartTime=newC.at(-1).time;lastChartTF=D.timeframe;
  applyingData=false;
  try{jcGuardian.observe(D)}catch(_){}
 }
@@ -4196,15 +4219,15 @@ function createJC3D(){
   return{p:[w*S(a),.11-.55*t+.055*C(a*5)*t*t,-.15-.14*t+.06*C(a*4)*t],n:norm([.45*S(a),.15,-1])}
  });
  const P={
-  hood:{c:[.46,.38,.64],spec:.95,power:38,emit:0},
-  hoodrim:{c:[.48,.40,.69],spec:.90,power:54,emit:0},
+  hood:{c:[.35,.22,.65],spec:1.2,power:29,emit:0},
+  hoodrim:{c:[.55,.36,.83],spec:1.1,power:44,emit:0},
   inner:{c:[.13,.09,.25],spec:.35,power:20,emit:0},
   glass:{c:[.025,.044,.080],spec:1,power:84,emit:0},
   graphite:{c:[.07,.083,.15],spec:.72,power:38,emit:0},
   violet:{c:[.24,.19,.43],spec:.75,power:38,emit:0},
   silver:{c:[.58,.62,.76],spec:.90,power:70,emit:0},
   gold:{c:[.86,.58,.22],spec:.95,power:55,emit:0},
-  cloth:{c:[.33,.24,.58],spec:.67,power:27,emit:0},
+  cloth:{c:[.26,.15,.52],spec:.83,power:34,emit:0},
   sole:{c:[.065,.05,.12],spec:.3,power:18,emit:0}
  };
  const eyeMat=side=>({c:side==='DOWN'?[1,.16,.26]:side==='TARGET'?[1,.73,.18]:side==='UP'?[.02,1,.58]:[.02,.90,1],spec:.3,power:20,emit:.8});
@@ -4213,7 +4236,7 @@ function createJC3D(){
  let gl=null;try{gl=canvas.getContext('webgl',{alpha:true,antialias:true,premultipliedAlpha:false,preserveDrawingBuffer:true})}catch(_){}
  // Software fallback renders the exact same scene, not a static image.
  let soft=null;if(!gl){softCanvas=canvas;soft=canvas.getContext('2d')}
- const V=look([0,1.38,5.25],[0,1.13,0]),Proj=perspective(.53,1,.1,30),VP=mul(Proj,V);
+ const V=look([0,1.38,5.25],[0,1.03,0]),Proj=perspective(.54,1,.1,30),VP=mul(Proj,V);
  let program=null,attrib=null,uniform=null;
  function shader(type,src){const sh=gl.createShader(type);gl.shaderSource(sh,src);gl.compileShader(sh);if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(sh));return sh}
  if(gl){
@@ -4269,7 +4292,7 @@ function createJC3D(){
  function project(m,point){const a=transform(mul(VP,m),...point);return[(a[0]/a[3]+1)/2,(1-a[1]/a[3])/2]}
  function render({time,yaw=0,gait=0,walk=0,aim=0,charge=0,side='IDLE',lookYaw=0,pitch=0}){
   commands.length=0;const wave=S(gait),opp=C(gait),blinkPhase=time%4600;const blink=blinkPhase<140?(.12+.88*Math.abs(blinkPhase-70)/70):1;
-  const bounce=walk*.050*Math.abs(S(gait));const root=at(I(),tr(0,bounce,0),ry(yaw),rz(-walk*.035*opp));
+  const bounce=walk*.070*Math.abs(S(gait))+.014*S(time*.004);const root=at(I(),tr(0,bounce,0),ry(yaw),rz(-walk*.035*opp));
   const torso=at(root,tr(0,.80,0),rz(.055*S(gait)*walk),rx(-.09*walk+charge*.15));
   // Cloth mantle with metallic neck clasp and chest plate.
   add(coat,torso,[0,-.09,-.04],[.34,.43,.26],P.cloth);ball(torso,[0,.06,.02],[.295,.26,.22],P.violet);
@@ -4298,9 +4321,7 @@ function createJC3D(){
    ball(el,[0,-.105,.01],[.082,.12,.084],P.graphite);ball(el,[0,-.215,.022],[.095,.096,.086],P.violet);
    ball(el,[s*.055,-.20,.085],[.047,.07,.046],P.silver);
   }
-  const sc=at(torso,tr(.39,-.12,.14),rz(-.25+aim*.65+walk*.12*S(gait)));
-  ball(sc,[0,.24,0],[.025,.66,.025],P.gold);
-  for(let j=0;j<16;j++){const a=j/15*1.8;ball(sc,[-.04-.42*Math.sin(a),.82-.30*(1-Math.cos(a)),0],[.065,.035,.025],P.silver,rz(-a));}
+  
   // Independent head: a tapered hood and glossy visor with a soft cloth-like lip.
   const head=at(root,tr(0,1.42,0),ry(lookYaw),rx(pitch+charge*.11),rz(S(time*.0017)*.028*(1-walk)));
   add(hood,head,[0,0,-.025],[1,1,1],P.hood);
@@ -4315,7 +4336,7 @@ function createJC3D(){
   }
   ball(head,[-.305,.298,.376],[.026,.069,.017],P.gold,rz(-.40));
   ball(head,[-.304,.300,.395],[.009,.031,.008],eyeMat('IDLE'),rz(-.40));
-  const eyes=eyeMat(side);
+  const eyes=eyeMat('IDLE');
   for(const s of [-1,1]){
    const x=s*.192;
    ball(head,[x,-.013,.516],[.164,.154*blink,.027],P.inner);
@@ -4325,7 +4346,7 @@ function createJC3D(){
   // Small reflective mouth/sensor below eyes, separate from the visor.
   ball(head,[0,-.184,.507],[.025,.013,.010],P.graphite);
   const gpu=!!(gl&&program&&!gl.isContextLost());if(gpu)drawGL();else drawSoftware();
-  return{canvas:gpu?canvas:softCanvas,eye:project(head,[yaw>=0?.192:-.192,-.013,.554]),feet:project(I(),[0,0,.05]),gpu};
+  return{canvas:gpu?canvas:softCanvas,eye:project(head,[yaw>=0?.192:-.192,-.013,.554]),eyes:[project(head,[-.192,-.013,.554]),project(head,[.192,-.013,.554])],feet:project(root,[0,0,.05]),gpu};
  }
  return{render,ready:true,fast:()=>!!(gl&&program&&!gl.isContextLost())};
 }
@@ -4333,185 +4354,198 @@ function createJC3D(){
 // Native candle-series primitive. The actor is a true 3D articulated model.
 // Only chart presentation changes; no new market calculation or trade rule.
 const jcGuardian=(()=>{
- let actor=null,requestPaint=null,installed=false,raf=0,lastRequest=-1e9,market=null,receipt=0,inView=true,observer=null;
- let flameUntil=0,flameSide=1; let lastTradeId=null,previousTF=null,previousPrice=null,previousTarget=null,pending=null,action=null;
- let route=null,pos=.12,goal=.12,yaw=0,headYaw=0,pitch=0,gait=0,walkBlend=0,prevTime=0,lastModel=null,lastModelTime=-1e9,lastPaint=null;
+ const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
  const reduced=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches||false;
- const colors={UP:'#00f5cf',DOWN:'#ff4e73',TARGET:'#ffd480',IDLE:'#46edff'};
- const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
- function observe(data){
-  const now=performance.now(),price=data.mascot_live&&Number.isFinite(data.price)?data.price:null,target=Number.isFinite(data.target)?data.target:null;
-  const sameRound=previousTF===data.timeframe&&target!==null&&target===previousTarget;
-  if(previousTF!==data.timeframe){route=null;action=null;pending=null;pos=.12;goal=.12;yaw=0;lastModelTime=-1e9}
-  market=data;receipt=now;
-  const rr=data.rows||[], candle=rr[rr.length-1], recent=rr.slice(-21,-1);
-  const typical=recent.reduce((a,r)=>a+Math.abs(r.close-r.open),0)/Math.max(1,recent.length);
-  if(candle&&typical>0&&Math.abs(candle.close-candle.open)>typical*1.8){flameUntil=now+2600;flameSide=candle.close>=candle.open?1:-1;}
-  if(price!==null&&data.depth?.length){for(const [key,sign] of [['support',-1],['resistance',1]]){const candidates=data.depth.filter(([p,q])=>(p-price)*sign>0&&Math.abs(p-price)<Math.max(typical*3,price*.0005)); candidates.sort((a,b)=>b[0]*b[1]-a[0]*a[1]); data[key]=candidates[0]?.[0]??null;}}else{data.support=null;data.resistance=null;}
-
-  const e=data.mascot_event,age=Number.isFinite(e?.t)&&Number.isFinite(data.mascot_stamp)?data.mascot_stamp-e.t:Infinity;
-  if(data.flow?.ok&&e&&age>=0&&age<30&&e.id!==lastTradeId&&['UP','DOWN'].includes(e.side)){
-   lastTradeId=e.id;
-   const b=Number(data.flow.buys||0),s=Number(data.flow.sells||0);
-   if(b+s>0){const side=b===s?e.side:b>s?'UP':'DOWN';if(Number.isFinite(data[side==='UP'?'resistance':'support']))pending={side,level:side==='UP'?'resistance':'support',expires:now+(30-age)*1000,id:e.id}}
+ let market=null,receipt=0,actor=null,model=null,modelAt=0,requestPaint=null,raf=0,lastFrame=0;
+ let attached=false,observer=null,visible=true,previousPrice=null,tf=null,lastTrade=null,previousCandle=null;
+ let position=.13, patrol=.45, nextWalk=0,yaw=0,head=0,pitch=0,walk=0,gait=0;
+ let effect=null,fire=null,profile=[],lastPaint=null;
+ const median=arr=>{const s=arr.filter(Number.isFinite).sort((a,b)=>a-b);return s.length?s[Math.floor(s.length/2)]:0;};
+ function getProfile(d){
+  if(!Array.isArray(d.depth)||!Number.isFinite(d.depth_stamp)||!Number.isFinite(d.mascot_stamp)||d.mascot_stamp-d.depth_stamp>16)return [];
+  return d.depth.filter(r=>Array.isArray(r)&&Number.isFinite(r[0])&&Number.isFinite(r[1])&&r[0]>0&&r[1]>0)
+    .map(([p,q])=>({p,value:p*q})).sort((a,b)=>b.value-a.value);
+ }
+ function nearbyWall(price,side,range){
+  const sign=side>0?1:-1;
+  return profile.find(l=>(l.p-price)*sign>0&&Math.abs(l.p-price)<=range)||null;
+ }
+ function trigger(now,side,price,wall,kind){
+  if(reduced)return;
+  if(effect&&now-effect.start<1100)return;
+  effect={start:now,side,price,wall:wall?.p??null,kind};
+ }
+ function observe(d){
+  const now=performance.now(),rows=d.rows||[],c=rows.at(-1);
+  if(tf!==d.timeframe){tf=d.timeframe;position=.13;patrol=.45;nextWalk=now+1000;previousPrice=null;previousCandle=null;effect=null;fire=null;lastTrade=null;}
+  market=d;receipt=now;profile=getProfile(d);
+  const cap=document.getElementById('depthCaption');if(cap)cap.textContent=profile.length?'Liquidez Coinbase · órdenes actuales':'Liquidez Coinbase · esperando libro';
+  if(c&&d.mascot_live&&Number.isFinite(d.price)){
+   const sample=rows.slice(-26,-1);
+   const typicalRange=median(sample.map(r=>r.high-r.low));
+   const typicalBody=median(sample.map(r=>Math.abs(r.close-r.open)));
+   const typicalVol=median(sample.map(r=>r.volume));
+   const side=c.close>=c.open?1:-1;
+   const body=Math.abs(c.close-c.open),delta=previousPrice===null?0:d.price-previousPrice;
+   const onNewCandle=previousCandle!==c.t;
+   const strongBody=body>=Math.max(typicalBody*1.65,typicalRange*.66,d.price*.000025);
+   const quickMove=Math.abs(delta)>=Math.max(typicalRange*.20,d.price*.000025);
+   const volumeBurst=typicalVol>0&&c.volume>typicalVol*1.4&&body>typicalBody;
+   const range=Math.max(typicalRange*2.5,d.price*.0012);
+   const direction=quickMove?Math.sign(delta):side;
+   const wall=nearbyWall(d.price,direction,range);
+   const e=d.mascot_event,age=d.mascot_stamp-e?.t;
+   const freshTrade=d.flow?.ok&&e&&e.id!==lastTrade&&age>=0&&age<12;
+   if(freshTrade)lastTrade=e.id;
+   // Real price momentum or a new observed large trade; never a fabricated animation event.
+   if(quickMove||strongBody||volumeBurst){
+    fire={t:c.t,side:direction,until:now+1800,intensity:clamp(body/Math.max(typicalRange,1),.5,1.6)};
+    if(quickMove||onNewCandle||(!effect&&previousPrice!==null))trigger(now,direction,d.price,wall,'impulse');
+   }
+   if(freshTrade){
+    const sign=e.side==='UP'?1:-1;
+    trigger(now,sign,d.price,nearbyWall(d.price,sign,range),'trade');
+    if(!fire||now>fire.until)fire={t:c.t,side:sign,until:now+1500,intensity:.65};
+   }
+   previousPrice=d.price;previousCandle=c.t;
   }
-  // A true displayed target crossing takes priority over a whale animation.
-  if(sameRound&&previousPrice!==null&&price!==null&&
-   ((previousPrice<target&&price>=target)||(previousPrice>target&&price<=target))){
-    action={side:'TARGET',level:'target',expires:now+2800,phase:'charge',since:now};goal=pos;
-  }
-  if(!data.flow?.ok){if(pending?.side!=='TARGET')pending=null;if(action&&action.side!=='TARGET')action=null}
-  previousTF=data.timeframe;previousPrice=price;previousTarget=target;
-  if(!installed&&typeof candleSeries?.attachPrimitive==='function'){
-   candleSeries.attachPrimitive(primitive);installed=true;
-  }
+  if(!installed()&&typeof candleSeries?.attachPrimitive==='function')candleSeries.attachPrimitive(primitive);
   if(requestPaint)requestPaint();
  }
- function startPump(){
+ function installed(){return attached}
+ function pump(){
   if(raf)return;
-  const pump=now=>{
-   raf=0;if(!requestPaint)return;raf=requestAnimationFrame(pump);
-   if(!inView||document.hidden||now-receipt>35000||now-lastRequest<(actor?.fast()?16:65))return;
-   lastRequest=now;requestPaint();
-  };raf=requestAnimationFrame(pump)
+  const frame=now=>{
+   raf=0;if(!requestPaint)return;raf=requestAnimationFrame(frame);
+   if(!visible||document.hidden)return;
+   if(now-lastFrame<(reduced?200:(actor?.fast()?30:85)))return;
+   lastFrame=now;requestPaint();
+  };raf=requestAnimationFrame(frame);
  }
- function pathFor(scale,rows,W,size){
-  const coord=t=>{try{return scale.timeToCoordinate(t)}catch(_){return null}};
-  const pad=size*.33+4;
-  if(route&&route.tf===market.timeframe){
-   const a=coord(route.a),b=coord(route.b);
-   if(Number.isFinite(a)&&Number.isFinite(b)&&a>=pad&&b<=W-pad&&b-a>=12)return{a,b,t0:route.a,t1:route.b}
-  }
-  const visible=[];
-  for(const r of rows){const x=coord(r.t);if(Number.isFinite(x)&&x>=pad&&x<=W-pad)visible.push({x,t:r.t})}
-  if(!visible.length)return null;
-  const a=visible[0],b=visible[Math.max(0,Math.floor((visible.length-1)*.81))];
-  route={tf:market.timeframe,a:a.t,b:b.t};return{a:a.x,b:b.x,t0:a.t,t1:b.t}
+ function freshBook(now){return profile.length>0&&now-receipt<16000}
+ function marketCoords(W,H){
+  const d=market,c=d?.rows?.at(-1);
+  if(!c)return null;
+  const ts=lwChart.timeScale(),x=ts.timeToCoordinate(c.t),r=ts.getVisibleLogicalRange();
+  if(!r||!Number.isFinite(x)||x<0||x>W||r.to<d.rows.length-1)return null;
+  return{c,x,ts};
  }
- function chooseGoal(data,scale,path,side){
-  // Walk to the actual candle responsible for the plotted level, bounded by visible real candles.
-  const level=side==='UP'?data.resistance:side==='DOWN'?data.support:data.target;
-  const key=side==='DOWN'?'low':'high';
-  let selected=null,delta=Infinity;
-  if(Number.isFinite(level))for(const r of data.rows){
-   const x=scale.timeToCoordinate(r.t);if(!Number.isFinite(x)||!Number.isFinite(r[key]))continue;
-   const d=Math.abs(r[key]-level);if(d<=delta){delta=d;selected=x}
+ function color(v){return v>.86?'255,210,105':v>.67?'255,128,55':v>.50?'255,73,131':v>.28?'198,62,234':'88,57,170'}
+ function heat(g,W,H,now){
+  if(!freshBook(now)||!marketCoords(W,H))return;
+  const bins=new Map(),h=6;
+  for(const l of profile){const y=candleSeries.priceToCoordinate(l.p);if(!Number.isFinite(y)||y<0||y>=H)continue;
+   const k=Math.round(y/h)*h;const old=bins.get(k)||{value:0,weighted:0};
+   old.value+=l.value;old.weighted+=l.p*l.value;bins.set(k,old);
   }
-  if(!Number.isFinite(selected))selected=path.b;
-  return path.b>path.a?clamp((selected-path.a)/(path.b-path.a),.04,.78):.5;
+  const sorted=[...bins.entries()].sort((a,b)=>b[1].value-a[1].value);if(!sorted.length)return;
+  const max=sorted[0][1].value, main=sorted.slice(0,10);
+  g.save();
+  // Horizontal glow is an order-book snapshot projected across the visible chart, not historical data.
+  for(const [y,b] of sorted){
+   const v=Math.pow(b.value/max,.48),c=color(v),w=Math.max(3,W*.21*v);
+   g.fillStyle='rgba('+c+','+(.12+.65*v)+')';g.fillRect(W-w,y-h/2,w,h-1);
+  }
+  for(const [y,b] of main){
+   const v=Math.pow(b.value/max,.46);if(v<.27)continue;const c=color(v);
+   const grad=g.createLinearGradient(0,0,W,0);
+   grad.addColorStop(0,'rgba('+c+','+(.03+v*.13)+')');
+   grad.addColorStop(.58,'rgba('+c+','+(.07+v*.22)+')');
+   grad.addColorStop(1,'rgba('+c+','+(.13+v*.30)+')');
+   g.fillStyle=grad;g.fillRect(0,y-4-v*5,W,8+v*10);
+   g.shadowColor='rgb('+c+')';g.shadowBlur=8+v*10;g.strokeStyle='rgba('+c+','+(.15+v*.65)+')';g.lineWidth=1+v;g.beginPath();g.moveTo(0,y);g.lineTo(W,y);g.stroke();g.shadowBlur=0;
+   const cells=12;for(let j=0;j<cells;j++){const a=.22+v*.58;g.fillStyle=j>8&&v>.68?'rgba(255,239,190,'+a+')':'rgba('+c+','+a+')';g.fillRect(W-3-(cells-j)*5,y-3.5,4,7);}
+  }
+  for(let j=0;j<Math.min(4,main.length);j++){
+   const [y,b]=main[j];if(main.slice(0,j).some(([p])=>Math.abs(p-y)<16))continue;
+   const label=compact(b.value);g.font='bold 10px Inter,system-ui';const w=g.measureText(label).width+10;
+   g.fillStyle='#101329e8';g.fillRect(W-65-w,y-10,w,16);g.fillStyle='#fff4df';g.fillText(label,W-60-w,y+1);
+  }
+  g.restore();
  }
- function bolt(g,x1,y1,x2,y2,side,phase){
-  const col=colors[side],fade=clamp(Math.min(phase/160,(2300-phase)/360),0,1);
-  function line(branch=0){
-   const n=Math.max(10,Math.floor(Math.hypot(x2-x1,y2-y1)/9));
-   g.beginPath();g.moveTo(x1,y1);
-   for(let i=1;i<n;i++){
-    const t=i/n,off=Math.sin(t*Math.PI)*(Math.sin(i*4.12+phase*.036+branch*2)+.4*Math.sin(i*6.5-phase*.045))*(branch?11:6);
-    g.lineTo(x1+(x2-x1)*t,y1+(y2-y1)*t+off)
-   }g.lineTo(x2,y2)
+ function electric(g,ax,ay,bx,by,t,alpha){
+  const dx=bx-ax,dy=by-ay,length=Math.hypot(dx,dy);if(length<8)return;
+  const nx=-dy/length,ny=dx/length,steps=Math.max(6,Math.ceil(length/12));
+  function stroke(branch,color,width,blur){
+   g.shadowColor='#a887ff';g.shadowBlur=blur;g.strokeStyle=color;g.lineWidth=width;g.beginPath();g.moveTo(ax,ay);
+   for(let i=1;i<steps;i++){const u=i/steps,noise=(Math.sin(i*8.13+t*.045+branch*1.7)+.3*Math.cos(i*3.4-t*.061))*Math.sin(u*Math.PI)*(branch?9:5);
+    g.lineTo(ax+dx*u+nx*noise,ay+dy*u+ny*noise);}
+   g.lineTo(bx,by);g.stroke();
   }
-  g.save();g.globalAlpha=fade;g.lineCap='round';g.lineJoin='round';
-  g.shadowBlur=14;g.shadowColor='#9a51ff';g.strokeStyle='#a673ff';g.lineWidth=5;line();g.stroke();
-  g.shadowBlur=8;g.shadowColor=col;g.strokeStyle=col;g.lineWidth=2.4;line();g.stroke();
-  g.shadowBlur=0;g.strokeStyle='#f7ffff';g.lineWidth=1;line();g.stroke();
-  g.globalAlpha=fade*.5;g.strokeStyle='#cba8ff';g.lineWidth=.9;line(1);g.stroke();
-  g.globalAlpha=fade;g.shadowBlur=10;g.shadowColor=col;g.strokeStyle=col;
-  const wave=(phase%480)/480;g.beginPath();g.arc(x2,y2,3+wave*16,0,Math.PI*2);g.stroke();
-  g.fillStyle='#fff';g.beginPath();g.arc(x2,y2,2.3,0,Math.PI*2);g.fill();
-  for(let i=0;i<8;i++){const a=i*2.399,r=5+wave*20;g.fillStyle=i%2?col:'#fff';g.beginPath();g.arc(x2+Math.cos(a)*r,y2+Math.sin(a)*r,1.2,0,Math.PI*2);g.fill()}
+  g.save();g.globalAlpha=alpha;g.lineCap='round';stroke(0,'#7f4eff',7,15);stroke(1,'#c3a7ff',1,7);stroke(0,'#e1e9ff',1.6,5);
+  g.shadowBlur=13;g.strokeStyle='#c7b0ff';g.lineWidth=1;for(let i=0;i<2;i++){const r=3+((t+i*210)%420)/420*16;g.beginPath();g.arc(bx,by,r,0,Math.PI*2);g.stroke();}
+  g.restore();
+ }
+ function flames(g,x,y,now,side,intensity){
+  if(reduced)return;
+  const glow=g.createRadialGradient(x,y,0,x,y,22);glow.addColorStop(0,'rgba(255,255,220,.9)');glow.addColorStop(.3,side>0?'rgba(75,255,187,.6)':'rgba(255,112,60,.65)');glow.addColorStop(1,'transparent');
+  g.save();g.globalCompositeOperation='lighter';g.fillStyle=glow;g.fillRect(x-23,y-23,46,46);
+  for(let i=0;i<35;i++){
+   const u=(now*.0015+i*.137)%1,life=1-u,spread=(3+u*8),px=x+Math.sin(i*8.1+now*.009)*spread,py=y-u*(20+intensity*19);
+   const r=1+life*(4+intensity*2),grad=g.createRadialGradient(px,py,0,px,py,r);
+   grad.addColorStop(0,'rgba(255,255,225,'+life+')');grad.addColorStop(.45,side>0?'rgba(255,178,55,'+life*.8+')':'rgba(255,100,45,'+life*.83+')');grad.addColorStop(1,'transparent');
+   g.fillStyle=grad;g.fillRect(px-r,py-r,r*2,r*2);
+  }
   g.restore();
  }
  function render(g,W,H,now){
-  const d=market;if(!d||!Array.isArray(d.rows)||!d.rows.length||now-receipt>=35000||W<120||H<100)return;
-  const scale=lwChart.timeScale(),r=scale.getVisibleLogicalRange(),last=d.rows[d.rows.length-1],lastX=scale.timeToCoordinate(last.t);
-  if(!r||r.to<d.rows.length-1||!Number.isFinite(lastX)||lastX<0||lastX>W)return;
-  const size=Math.min(148,Math.max(105,W*.34)),path=pathFor(scale,d.rows,W,size);
-  if(!path)return;
-  let floor=d.support,floorY=Number.isFinite(floor)?candleSeries.priceToCoordinate(floor):null;
-  if(!Number.isFinite(floorY)||floorY<size*.81+5||floorY>H-6){
-   floor=null;floorY=null;
-   const lows=d.rows.filter(r=>r.t>=path.t0&&r.t<=path.t1&&Number.isFinite(r.low)).map(r=>r.low).sort((a,b)=>a-b);
-   for(const low of lows){const y=candleSeries.priceToCoordinate(low);if(Number.isFinite(y)&&y>=size*.81+5&&y<=H-6){floor=low;floorY=y;break}}
+  if(!market||W<100||H<100)return;
+  const c=marketCoords(W,H);if(!c)return;
+  const size=clamp(W*.38,116,200),floor=H-11,lo=size*.30+6,hi=Math.max(lo+1,Math.min(c.x-size*.14,W-size*.4));
+  const dt=clamp((now-(lastPaint?.time??now-33))/1000,.001,.11);
+  const fresh=now-receipt<17000&&market.mascot_live;
+  if(effect&&(!fresh||now-effect.start>2950))effect=null;
+  if(!effect&&now>nextWalk){
+   patrol=patrol>.49?.17:.67;nextWalk=now+4500;
   }
-  if(!Number.isFinite(floorY))floorY=H-9;
-  const dt=prevTime?clamp((now-prevTime)/1000,.001,.1):.04;prevTime=now;
-  if(action&&now>=action.expires){action=null;goal=pos}
-  if(pending&&now>=pending.expires)pending=null;
-  if(!action&&pending){
-   action={...pending,phase:'move',since:now};pending=null;
-   goal=chooseGoal(d,scale,path,action.side);
-   if(reduced)goal=pos;
+  const goal=effect?clamp(.56+(effect.side>0?.10:-.08),.1,.75):patrol;
+  const diff=goal-position;const direction=Math.sign(diff)||1;
+  const step=dt*(effect?65:27)/Math.max(20,hi-lo);
+  const moving=!reduced&&Math.abs(diff)>.015;
+  if(moving)position+=Math.sign(diff)*Math.min(Math.abs(diff),step);
+  const cx=lo+(hi-lo)*position;
+  walk+=(Number(moving)-walk)*Math.min(1,dt*9);gait+=dt*(moving?9.0:3);
+  const phase=effect?now-effect.start:0, shooting=!!(effect&&phase>400&&phase<2300&&!reduced);
+  const aim=shooting?Math.min(1,(phase-400)/160):0;
+  const targetP=effect?.wall??effect?.price;
+  const actualY=Number.isFinite(targetP)?candleSeries.priceToCoordinate(targetP):null;
+  const priceY=candleSeries.priceToCoordinate(c.c.close);
+  const hitY=Number.isFinite(actualY)&&actualY>=0&&actualY<H?actualY:priceY;
+  const look=effect?.side??(moving?direction:1);
+  yaw+=((moving?direction*.69:effect?look*.54:Math.sin(now*.0008)*.46)-yaw)*Math.min(1,dt*8);
+  head+=((effect?look*.12:Math.sin(now*.0013)*.30)-head)*Math.min(1,dt*7);
+  pitch+=((effect&&Number.isFinite(hitY)?clamp((hitY-(floor-size*.63))/160,-.45,.45):.035*Math.sin(now*.002))-pitch)*Math.min(1,dt*6);
+  if(!actor)actor=createJC3D();
+  if(!model||now-modelAt>(actor.fast()?30:85)){
+   model=actor.render({time:now,yaw:reduced?0:yaw,gait,walk:reduced?0:walk,aim,charge:effect&&phase<400?phase/400:0,side:'IDLE',lookYaw:head,pitch});modelAt=now;
   }
-  let moving=false,dir=1,aim=0,charge=0,side='IDLE';
-  if(action){
-   side=action.side;
-   if(action.phase==='move'){
-    const diff=goal-pos,step=42*dt/Math.max(12,path.b-path.a);
-    if(Math.abs(diff)<=step||Math.abs(diff)*(path.b-path.a)<4){
-     pos=goal;action.phase='charge';action.since=now;
-    }else{dir=Math.sign(diff);pos=clamp(pos+dir*step,0,1);moving=true}
-   }else if(action.phase==='charge'){
-    charge=clamp((now-action.since)/440,0,1);
-    if(charge>=1){action.phase='strike';action.since=now}
-   }else if(action.phase==='strike'){
-    aim=1;charge=.35;
-    if(now-action.since>=2300){action.phase='recover';action.since=now}
-   }else if(action.phase==='recover'){
-    if(now-action.since>=560)action=null;
+  g.save();g.beginPath();g.rect(0,0,W,H);g.clip();
+  const aura=g.createRadialGradient(cx,floor,0,cx,floor,size*.75);aura.addColorStop(0,'rgba(225,55,255,.72)');aura.addColorStop(.35,'rgba(136,37,240,.35)');aura.addColorStop(1,'transparent');g.fillStyle=aura;g.fillRect(cx-size,floor-size*.68,size*2,size*.75);
+  if(!reduced){g.save();g.globalCompositeOperation='lighter';for(let i=0;i<35;i++){const t=(i*.131+now*.00032)%1,xx=cx+(Math.sin(i*9.2)*size*.74)+Math.sin(now*.001+i)*9,yy=floor-t*size*.81;g.fillStyle='rgba(202,135,255,'+(1-t)*.34+')';g.beginPath();g.arc(xx,yy,.7+(i%4)*.22,0,Math.PI*2);g.fill();}g.restore();}
+  g.fillStyle='#090a18aa';g.beginPath();g.ellipse(cx,floor+1,size*.2,4,0,0,Math.PI*2);g.fill();
+  if(fresh&&fire&&now<fire.until&&fire.t===c.c.t&&Number.isFinite(priceY))flames(g,c.x,priceY,now,fire.side,fire.intensity);
+  if(model?.canvas){
+   const xx=cx-size*model.feet[0],yy=floor-size*model.feet[1];
+   g.drawImage(model.canvas,xx,yy,size,size);
+   if(shooting&&Number.isFinite(hitY)){
+    // Cast the beam from the projected eye to actual candle or nearby visible order.
+    const ex=xx+model.eye[0]*size,ey=yy+model.eye[1]*size,
+      bx=effect.wall!==null&&actualY===hitY?Math.min(W-12,c.x+32):c.x;
+    const alpha=clamp(Math.min((phase-400)/160,(2300-phase)/300),0,1);
+    electric(g,ex,ey,bx,hitY,phase,alpha);
+    g.shadowBlur=9;g.shadowColor='#7df9ff';g.fillStyle='#d6ffff';g.beginPath();g.arc(ex,ey,1.5,0,Math.PI*2);g.fill();
    }
   }
-  const cx=path.a+(path.b-path.a)*pos,level=action&&Number.isFinite(d[action.level])?d[action.level]:null;
-  const levelY=level!==null?candleSeries.priceToCoordinate(level):null;
-  const facing=moving?dir:(lastX>=cx?1:-1);
-  // Smooth continuous body and head rotations. No pose-switching images.
-  const bodyGoal=moving?facing*1.07:action?facing*.77:Math.sin(now*.00085)*.42;
-  yaw+=(bodyGoal-yaw)*Math.min(1,dt*7);
-  headYaw+=((action?facing*.22:Math.sin(now*.0014)*.48)-headYaw)*Math.min(1,dt*6);
-  const targetPitch=action&&Number.isFinite(levelY)?clamp((levelY-(floorY-size*.53))/180,-.42,.42):Math.sin(now*.0012)*.05;
-  pitch+=(targetPitch-pitch)*Math.min(1,dt*6);
-  walkBlend+=((moving?1:0)-walkBlend)*Math.min(1,dt*9);
-  gait+=dt*(moving?10:5);
-  if(!actor){actor=createJC3D();lastModelTime=-1e9}
-  // Render actual articulated mesh; keep fallback modest on software-only devices.
-  const minFrame=actor.fast()?16:65;
-  if(!lastModel||now-lastModelTime>=minFrame){
-   lastModel=actor.render({time:now,yaw:reduced?0:yaw,gait,walk:reduced?0:walkBlend,aim:reduced?0:aim,charge:reduced?0:charge,side,lookYaw:reduced?0:headYaw,pitch:reduced?0:pitch});
-   lastModelTime=now;
-  }
-  if(!lastModel?.canvas)return;
-  const x=cx-size*lastModel.feet[0],y=floorY-size*lastModel.feet[1],eyeX=x+lastModel.eye[0]*size,eyeY=y+lastModel.eye[1]*size;
-  const shooting=!!(action&&action.phase==='strike'&&!reduced&&Number.isFinite(levelY)&&levelY>=1&&levelY<=H-1);
-  g.save();g.beginPath();g.rect(0,0,W,H);g.clip();
-  g.save();g.globalAlpha=.38;g.fillStyle=colors[side];g.shadowBlur=6;g.shadowColor=colors[side];
-  g.beginPath();g.ellipse(cx,floorY,size*.15,2.4,0,0,Math.PI*2);g.fill();g.restore();
-  // Ray origin comes from the actual projected 3D eye, not a hard-coded image coordinate.
-  if(shooting)bolt(g,eyeX,eyeY,lastX,levelY,side,now-action.since);
-  const aura=g.createRadialGradient(cx,floorY,0,cx,floorY,size*.42);aura.addColorStop(0,'#b14cffaa');aura.addColorStop(1,'#7a20ff00');g.fillStyle=aura;g.fillRect(cx-size*.45,floorY-size*.28,size*.9,size*.56);
-  if(now<flameUntil){const yy=candleSeries.priceToCoordinate(flameSide>0?last.high:last.low);if(Number.isFinite(yy)){g.save();g.globalCompositeOperation='lighter';for(let i=0;i<28;i++){const t=(now*.0017+i*.137)%1,xx=lastX+Math.sin(i*9+now*.008)*8*(1-t),fy=yy-flameSide*t*36;const gr=g.createRadialGradient(xx,fy,0,xx,fy,5*(1-t)+1);gr.addColorStop(0,'rgba(255,245,160,'+(1-t)+')');gr.addColorStop(.35,'rgba(255,100,20,'+(.7*(1-t))+')');gr.addColorStop(1,'rgba(255,30,0,0)');g.fillStyle=gr;g.fillRect(xx-7,fy-7,14,14);}g.restore();}}
-  g.drawImage(lastModel.canvas,x,y,size,size);
-  if(shooting){g.save();g.shadowBlur=9;g.shadowColor=colors[side];g.fillStyle='#edffff';g.beginPath();g.arc(eyeX,eyeY,1.7,0,Math.PI*2);g.fill();g.restore()}
   g.restore();
-  lastPaint={x:cx,y:floorY,side,phase:action?.phase||'idle',walking:moving,goal,pos,model:!!lastModel};
+  lastPaint={time:now,x:cx,y:floor,moving,shooting,fire:!!(fresh&&fire&&now<fire.until&&fire.t===c.c.t),model:!!model,liquidity:profile.length};
  }
- const heatView={zOrder:()=> 'bottom',renderer:()=>({draw(target){target.useMediaCoordinateSpace(({context:g,mediaSize:m})=>{
-  const d=market;if(!d?.depth?.length||performance.now()-receipt>35000)return;
-  const W=m.width,H=m.height, bins=new Map(), step=7;
-  for(const [p,q] of d.depth){const y=candleSeries.priceToCoordinate(p);if(!Number.isFinite(y)||y<0||y>H)continue;const k=Math.floor(y/step)*step;bins.set(k,(bins.get(k)||0)+p*q)}
-  const max=Math.max(1,...bins.values());g.save();
-  for(const [y,v] of bins){const a=Math.sqrt(v/max),x=W*.68;const grad=g.createLinearGradient(x,0,W,0);const c=a>.78?'255,194,72':a>.48?'244,77,105':'153,52,173';grad.addColorStop(0,'rgba('+c+',0.04)');grad.addColorStop(.35,'rgba('+c+','+(.18+a*.43)+')');grad.addColorStop(1,'rgba('+c+','+(.24+a*.53)+')');g.fillStyle=grad;g.fillRect(x,y,W-x,step-1)}
-  g.restore();
- })}})};
- const view={zOrder:()=> 'top',renderer:()=>({draw(target){target.useMediaCoordinateSpace(({context,mediaSize})=>{try{render(context,mediaSize.width,mediaSize.height,performance.now())}catch(_){}})}})};
- const primitive={
-  attached({requestUpdate}){
-   requestPaint=requestUpdate;
-   if(window.IntersectionObserver){observer=new IntersectionObserver(entries=>{inView=entries.some(e=>e.isIntersecting);if(inView&&requestPaint)requestPaint()});observer.observe($('canvas'))}
-   startPump();
-  },
-  detached(){if(raf)cancelAnimationFrame(raf);raf=0;requestPaint=null;observer?.disconnect();observer=null;installed=false},
-  paneViews:()=>[heatView,view],updateAllViews(){}
- };
- return{observe};
+ const heatView={zOrder:()=> 'bottom',renderer:()=>({draw(target){target.useMediaCoordinateSpace(({context,mediaSize})=>heat(context,mediaSize.width,mediaSize.height,performance.now()));}})};
+ const actionView={zOrder:()=> 'top',renderer:()=>({draw(target){target.useMediaCoordinateSpace(({context,mediaSize})=>render(context,mediaSize.width,mediaSize.height,performance.now()));}})};
+ const primitive={attached({requestUpdate}){requestPaint=requestUpdate;attached=true;
+  if(window.IntersectionObserver){observer=new IntersectionObserver(e=>{visible=e.some(a=>a.isIntersecting);});observer.observe($('canvas'));}pump();},
+  detached(){if(raf)cancelAnimationFrame(raf);raf=0;requestPaint=null;observer?.disconnect();observer=null;attached=false;},
+  paneViews:()=>[heatView,actionView],updateAllViews(){}};
+ return{observe,debug:()=>lastPaint};
 })();
 
 function draw(){redrawData(true)}
