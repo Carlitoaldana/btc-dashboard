@@ -4185,8 +4185,9 @@ function createJC3D(){
  // A cloth-like tapered cowl, with a sculpted soft peak, cheek folds and a deep hood opening.
  const hoodFront=a=>{
   const top=Math.max(0,S(a)),bottom=Math.max(0,-S(a));
-  return[.555*C(a)*(1+.055*bottom),.465*S(a)+.105*Math.pow(top,7)-.065*bottom*bottom,
-         .327+.055*top-.088*bottom];
+  const x=Math.sign(C(a))*Math.pow(Math.abs(C(a)),.83),y=Math.sign(S(a))*Math.pow(Math.abs(S(a)),.83);
+  return[.568*x*(1+.11*bottom),.452*y+.083*Math.pow(top,5)-.018*bottom,
+         .348+.047*top-.044*bottom];
  };
  function normalFrom(fn,u,v){
   const e=.0003,a=fn(u+e,v),b=fn(u-e,v),c=fn(u,Math.min(1,v+e)),d=fn(u,Math.max(0,v-e));
@@ -4195,9 +4196,9 @@ function createJC3D(){
  const hoodShape=(u,v)=>{
   const a=u*PI*2,front=hoodFront(a),theta=.86+(PI-.86)*v,q=S(theta)/S(.86);
   const top=Math.max(0,S(a)),bottom=Math.max(0,-S(a)),t=S(PI*v);
-  const pleat=1+.035*S(a*5+v*6)*t+.025*C(a*9-v*5)*t*bottom;
+  const pleat=1+.036*S(a*5+v*6)*t+.032*C(a*9-v*5)*t*bottom;
   return[front[0]*q*pleat,
-         front[1]*q+.095*t*top**3-.036*t*bottom,
+         front[1]*q+.117*t*top**3-.036*t*bottom,
          .57*C(theta)+(front[2]-.57*C(.86))*(1-v)-.075*t];
  };
  const hood=mesh(52,28,(u,v)=>{const p=hoodShape(u,v),n=normalFrom(hoodShape,u,v);return{p,n:dot(p,n)<0?n.map(x=>-x):n}});
@@ -4213,20 +4214,43 @@ function createJC3D(){
   const fold=1+.095*C(a*6)*Math.pow(1-t,2);
   return{p:[rad*fold*C(a),t-.5,rad*fold*S(a)],n:norm([C(a),.30,S(a)])}
  });
- const cape=mesh(28,14,(u,v)=>{
-  const a=(u-.5)*PI*1.2,t=v,w=.23+.20*t;
-  return{p:[w*S(a),.11-.55*t+.055*C(a*5)*t*t,-.15-.14*t+.06*C(a*4)*t],n:norm([.45*S(a),.15,-1])}
+ const robeFlap=mesh(18,16,(u,v)=>{
+  const a=(u-.5)*PI*.7,w=.10+.105*v;return{p:[w*S(a)+.105*v,.07-.41*v,.105-.027*v+.035*C(a*5)*v],n:norm([.25*S(a),.18,1])};
  });
+ const cape=mesh(36,18,(u,v)=>{
+  const a=(u-.5)*PI*1.34,t=v,w=.30+.26*t,fold=.055*C(a*7+1.1*t)*t;
+  return{p:[(w+fold)*S(a),.17-.67*t+.075*C(a*5)*t*t,-.21-.14*t+.09*C(a*4)*t+fold],n:norm([.66*S(a),.24,-1])}
+ });
+ // Sculpted, double-sided curved metal scythe. Its geometry is attached to the hand.
+ const bez=(a,b,c,d,t)=>a*(1-t)**3+3*b*t*(1-t)**2+3*c*t*t*(1-t)+d*t**3;
+ function bladePoint(u,v,face){
+  const x=bez(-.035,.18,.44,.59,u);
+  const upper=bez(.255,.18,.22,.46,u),lower=bez(.095,-.015,.045,.46,u);
+  return[x,lower+(upper-lower)*v,face*(.014+.030*S(PI*v)*S(PI*u))];
+ }
+ const bladeFront=mesh(36,8,(u,v)=>({p:bladePoint(u,v,1),n:norm([-.11*S(u*PI),-.42*C(v*PI),1])}));
+ const bladeBack=mesh(36,8,(u,v)=>({p:bladePoint(u,v,-1),n:norm([-.11*S(u*PI),-.42*C(v*PI),-1])}));
+ const bladeEdge=mesh(36,5,(u,v)=>{
+  const p=bladePoint(u,.80+.20*v,1);p[2]+=.004;return{p,n:norm([-.18,.65,1])}
+ });
+ const bladeSpine=mesh(36,5,(u,v)=>{
+  const p=bladePoint(u,.16*v,1);p[2]+=.006;return{p,n:norm([.02,-.58,1])}
+ });
+ const shaftMesh=mesh(18,4,(u,v)=>{const a=u*2*PI;return{p:[C(a),v-.5,S(a)],n:[C(a),0,S(a)]}});
  const P={
-  hood:{c:[.35,.22,.65],spec:1.2,power:29,emit:0},
-  hoodrim:{c:[.55,.36,.83],spec:1.1,power:44,emit:0},
+  hood:{c:[.34,.24,.57],spec:1.42,power:44,emit:0},
+  hoodrim:{c:[.48,.33,.74],spec:1.18,power:58,emit:0},
   inner:{c:[.13,.09,.25],spec:.35,power:20,emit:0},
-  glass:{c:[.025,.044,.080],spec:1,power:84,emit:0},
+  glass:{c:[.012,.021,.042],spec:1.18,power:92,emit:0},
   graphite:{c:[.07,.083,.15],spec:.72,power:38,emit:0},
   violet:{c:[.24,.19,.43],spec:.75,power:38,emit:0},
   silver:{c:[.58,.62,.76],spec:.90,power:70,emit:0},
   gold:{c:[.86,.58,.22],spec:.95,power:55,emit:0},
-  cloth:{c:[.26,.15,.52],spec:.83,power:34,emit:0},
+  cloth:{c:[.19,.105,.36],spec:.61,power:24,emit:0},
+  shaft:{c:[.28,.105,.052],spec:.58,power:22,emit:0},
+  blade:{c:[.97,.40,.035],spec:1.26,power:38,emit:.04},
+  edge:{c:[1,.79,.27],spec:1.4,power:65,emit:.12},
+  pupil:{c:[.015,.055,.085],spec:.40,power:40,emit:0},
   sole:{c:[.065,.05,.12],spec:.3,power:18,emit:0}
  };
  const eyeMat=side=>({c:side==='DOWN'?[1,.16,.26]:side==='TARGET'?[1,.73,.18]:side==='UP'?[.02,.93,1]:[.02,.90,1],spec:.3,power:20,emit:.8});
@@ -4292,60 +4316,81 @@ function createJC3D(){
  function render({time,yaw=0,gait=0,walk=0,aim=0,charge=0,side='IDLE',lookYaw=0,pitch=0}){
   commands.length=0;const wave=S(gait),opp=C(gait),blinkPhase=time%4600;const blink=blinkPhase<140?(.12+.88*Math.abs(blinkPhase-70)/70):1;
   const bounce=walk*.070*Math.abs(S(gait))+.014*S(time*.004);const root=at(I(),tr(0,bounce,0),ry(yaw),rz(-walk*.035*opp));
-  const torso=at(root,tr(0,.80,0),rz(.055*S(gait)*walk),rx(-.09*walk+charge*.15));
+  const torso=at(root,tr(0,.78,0),rz(.055*S(gait)*walk),rx(-.09*walk+charge*.15),sc(1.10,1,1.05));
   // Cloth mantle with metallic neck clasp and chest plate.
-  add(coat,torso,[0,-.09,-.04],[.34,.43,.26],P.cloth);ball(torso,[0,.06,.02],[.295,.26,.22],P.violet);
+  add(coat,torso,[0,-.105,-.04],[.36,.47,.28],P.cloth);ball(torso,[0,.045,.02],[.293,.235,.23],P.violet);
+  ball(torso,[0,.03,.216],[.222,.195,.069],P.silver,rx(.08));
+  ball(torso,[0,-.10,.232],[.16,.073,.06],P.hoodrim);
   add(cape,torso,[0,.04,-.02],[1,1,1],P.cloth,rx(.10+walk*.09*S(gait)));
   ball(torso,[0,-.13,.12],[.23,.15,.13],P.violet);
-  ball(torso,[.075,.12,.24],[.083,.071,.035],P.gold,rz(-.3));ball(torso,[.075,.12,.272],[.035,.032,.012],eyeMat(side));
+  ball(torso,[.075,.16,.26],[.055,.043,.025],P.gold,rz(-.3));ball(torso,[.075,.16,.282],[.024,.023,.010],eyeMat(side));
   ball(torso,[0,-.02,-.17],[.31,.29,.12],P.cloth,rx(.15));
+  for(const side of [-1,1]){const flap=at(torso,tr(side*.205,-.14,.05),sc(side,1,1),rz(.02+.09*walk*S(gait+side)));add(robeFlap,flap,[0,0,0],[1,1,1],P.cloth);}
   // Hips and two separately articulated legs.
   for(const s of [-1,1]){
-   const k=s*wave*walk;const leg=at(root,tr(s*.145,.49,0),rx(.68*k),rz(s*.04));
+   const k=s*wave*walk;const leg=at(root,tr(s*.171,.49,0),rx(.68*k),rz(s*.075));
    ball(leg,[0,-.105,0],[.104,.16,.10],P.graphite);
    const knee=at(leg,tr(0,-.21,0),rx(Math.max(0,-k)*.71));
    ball(knee,[0,0,0],[.105,.10,.105],P.silver);
    ball(knee,[0,-.12,0],[.105,.14,.10],P.violet);
    const foot=at(knee,tr(0,-.225,0),rx(-.32*k));
-   ball(foot,[0,.012,.055],[.13,.085,.19],P.graphite);
-   ball(foot,[0,-.035,.061],[.137,.033,.19],P.sole);
-   ball(foot,[0,.035,.126],[.103,.055,.099],P.hoodrim);
+   ball(foot,[0,.012,.063],[.157,.104,.213],P.graphite);
+   ball(foot,[0,-.036,.068],[.166,.041,.218],P.sole);
+   ball(foot,[0,.045,.136],[.117,.071,.123],P.hoodrim);
+   ball(foot,[0,.011,.211],[.12,.038,.047],P.silver);
   }
   // Jointed arms: arm swing, observed-level pointing, distinct hands.
   for(const s of [-1,1]){
-   const a=at(torso,tr(s*.29,.15,.01),rz(s*(.13+.16*aim)),rx(-s*wave*.72*walk-(s===1?aim*.95:charge*.25)));
+   const swing=s===-1?-.20*walk*wave:-s*wave*.72*walk;
+   const a=at(torso,tr(s*.31,.15,.035),rz(s*(.14+.12*aim)),rx(swing-(s===1?aim*.85:charge*.20)));
    ball(a,[0,0,0],[.114,.125,.12],P.hoodrim);ball(a,[0,-.12,0],[.091,.15,.091],P.violet);
    const el=at(a,tr(0,-.22,0),rx(-.15-aim*(s===1?.57:.12)-charge*.32));
    ball(el,[0,0,0],[.086,.086,.086],P.silver);
    ball(el,[0,-.105,.01],[.082,.12,.084],P.graphite);ball(el,[0,-.215,.022],[.095,.096,.086],P.violet);
    ball(el,[s*.055,-.20,.085],[.047,.07,.046],P.silver);
+   if(s===-1){
+    // Shaft passes through the grip. The blade sweeps forward during a market reaction.
+    // Interpolated carry/guard pose stays attached throughout every step.
+    const swingAngle=.10-.43*aim-.20*charge+.06*S(gait)*walk;
+    const tool=at(el,tr(0,-.216,.079),rx(.22+aim*.34),rz(swingAngle),ry(.12+.16*aim));
+    add(shaftMesh,tool,[0,-.115,0],[.030,.79,.030],P.shaft);
+    ball(tool,[0,-.506,0],[.041,.059,.041],P.gold);
+    add(shaftMesh,tool,[0,.249,0],[.046,.102,.046],P.gold);
+    for(const gy of [-.16,-.10,-.04,.10,.16])add(shaftMesh,tool,[0,gy,0],[.035,.025,.035],P.graphite);
+    const metal=at(tool,tr(0,.01,.062),ry(aim*1.0),sc(-1,1,1));
+    add(bladeBack,metal,[0,0,0],[1,1,1],P.blade);
+    add(bladeFront,metal,[0,0,0],[1,1,1],P.blade);
+    add(bladeEdge,metal,[0,0,0],[1,1,1],P.edge);
+    add(bladeSpine,metal,[0,0,0],[1,1,1],P.edge);
+   }
   }
   
   // Independent head: a tapered hood and glossy visor with a soft cloth-like lip.
-  const head=at(root,tr(0,1.42,0),ry(lookYaw),rx(pitch+charge*.11),rz(S(time*.0017)*.028*(1-walk)));
+  const head=at(root,tr(0,1.405,0),ry(lookYaw),rx(pitch+charge*.11),rz(S(time*.0017)*.028*(1-walk)),sc(1.065,.985,1));
   add(hood,head,[0,0,-.025],[1,1,1],P.hood);
   add(rim,head,[0,0,-.022],[1,1,1],P.hoodrim);
   // Deep black face cavity; do not add a circular metallic helmet ring.
-  ball(head,[0,-.012,.245],[.528,.445,.175],P.inner);
-  ball(head,[0,-.015,.321],[.493,.409,.221],P.glass);
+  ball(head,[0,-.016,.255],[.537,.419,.173],P.inner);
+  ball(head,[0,-.018,.327],[.502,.374,.214],P.glass);
   // Draping cheek panels, asymmetric seam clasp and a discreet turquoise hood mark.
   for(const s of [-1,1]){
-   ball(head,[s*.438,-.355,.12],[.133,.187,.13],P.cloth,rz(-s*.24));
-   ball(head,[s*.458,-.326,.25],[.031,.100,.034],P.hoodrim,rz(-s*.24));
+   ball(head,[s*.46,-.285,.155],[.102,.159,.12],P.cloth,rz(-s*.36));
+   ball(head,[s*.482,-.27,.262],[.029,.088,.035],P.hoodrim,rz(-s*.32));
   }
   ball(head,[-.305,.298,.376],[.026,.069,.017],P.gold,rz(-.40));
   ball(head,[-.304,.300,.395],[.009,.031,.008],eyeMat('IDLE'),rz(-.40));
   const eyes=eyeMat(side);
   for(const s of [-1,1]){
-   const x=s*.192;
-   ball(head,[x,-.013,.516],[.164,.154*blink,.027],P.inner);
-   ball(head,[x,-.013,.537],[.144,.126*blink,.018],eyes);
-   ball(head,[x-.04,.027*blink,.554],[.033,.030*blink,.008],glowWhite);
+   const x=s*.205;
+   ball(head,[x,-.013,.511],[.147,.141*blink,.035],P.inner);
+   ball(head,[x,-.013,.535],[.119,.116*blink,.028],eyes);
+   ball(head,[x,-.013,.559],[.047,.048*blink,.010],P.pupil);
+   ball(head,[x-.038,.025*blink,.57],[.019,.019*blink,.008],glowWhite);
   }
   // Small reflective mouth/sensor below eyes, separate from the visor.
   ball(head,[0,-.184,.507],[.025,.013,.010],P.graphite);
   const gpu=!!(gl&&program&&!gl.isContextLost());if(gpu)drawGL();else drawSoftware();
-  return{canvas:gpu?canvas:softCanvas,eye:project(head,[yaw+lookYaw>=0?.192:-.192,-.013,.554]),eyes:[project(head,[-.192,-.013,.554]),project(head,[.192,-.013,.554])],feet:project(root,[0,0,.05]),gpu};
+  return{canvas:gpu?canvas:softCanvas,eye:project(head,[yaw+lookYaw>=0?.205:-.205,-.013,.568]),eyes:[project(head,[-.205,-.013,.568]),project(head,[.205,-.013,.568])],feet:project(root,[0,0,.05]),gpu};
  }
  return{render,ready:true,fast:()=>!!(gl&&program&&!gl.isContextLost())};
 }
@@ -4484,7 +4529,7 @@ const jcGuardian=(()=>{
  function render(g,W,H,now){
   if(!market||W<100||H<100)return;
   const c=marketCoords(W,H);if(!c)return;
-  const size=clamp(W*.38,116,200),floor=H-11,lo=size*.30+6,hi=Math.max(lo+1,Math.min(c.x-size*.14,W-size*.4));
+  const size=clamp(W*.38,116,200),floor=H-11,lo=size*.41+5,hi=Math.max(lo+1,Math.min(c.x-size*.14,W-size*.4));
   const dt=clamp((now-(lastPaint?.time??now-33))/1000,.001,.11);
   const fresh=now-receipt<17000&&market.mascot_live;
   if(effect&&(!fresh||now-effect.start>2700||effect.t!==c.c.t))effect=null;
