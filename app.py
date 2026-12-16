@@ -3704,7 +3704,7 @@ def get_coinbase_order_book():
         raise ValueError("Sin liquidez")
     imbalance = (buy - sell) / (buy + sell)
     return {"direction": "UP" if imbalance >= .15 else "DOWN" if imbalance <= -.15 else None,
-            "imbalance": imbalance, "reliable": True}
+            "imbalance": imbalance, "reliable": True, "levels": [[float(r[0]), float(r[1])] for r in bids[:300]+asks[:300] if float(r[0])>0 and float(r[1])>0 and np.isfinite(float(r[0])) and np.isfinite(float(r[1]))]}
 
 
 def get_order_flow_advisory(whale):
@@ -3846,7 +3846,7 @@ def _neon_chart_history(timeframe):
     return frame.sort_values("time").drop_duplicates("time")
 
 
-def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
+def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None, order_book=None):
     intervals = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1D": 1440}
     minutes = intervals[timeframe]
     frame = df.copy().sort_values("time").drop_duplicates("time")
@@ -3919,13 +3919,13 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
                      "buys": buys, "sells": sells, "direction": direction,
                      "strength": "ALTA" if imbalance >= .6 else "MEDIA" if imbalance >= .3 else "BAJA",
                      "activity": activity, "threshold": threshold},
-            "mascot_event": mascot_event, "mascot_stamp": stamp, "mascot_live": bool(price is not None and np.isfinite(price)),
+            "depth": (order_book or {}).get("levels", []), "mascot_event": mascot_event, "mascot_stamp": stamp, "mascot_live": bool(price is not None and np.isfinite(price)),
             "mom3": sig.get("mom3"), "mom5": sig.get("mom5"), "mom15": sig.get("mom15"),
             "updated": now.strftime("%H:%M:%S UTC"),
             "age": max(0, stamp-rows[-1]["t"]) if rows else None}
 
-def render_neon_chart(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
-    payload = _neon_payload(df, live_price, target, active, timeframe, sig, whale, market, round_df)
+def render_neon_chart(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None, order_book=None):
+    payload = _neon_payload(df, live_price, target, active, timeframe, sig, whale, market, round_df, order_book)
     return _NEON_HTML.replace("__PAYLOAD__", json.dumps(payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c"))
 
 _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -4042,7 +4042,7 @@ for(const [key,label] of Object.entries({ema9:'EMA9',ema21:'EMA21',vwap:'VWAP',v
 // The surrounding cards, signals, toolbars, Python payload and market calculations remain unchanged.
 let lwChart=null, candleSeries=null, volumeSeries=null, overlays={}, levelLines=[], rsiChart=null, rsiSeries=null;
 let applyingData=false, syncing=false;
-const candleOptions={upColor:'#00dfb5',downColor:'#e64b4b',borderUpColor:'#00dfb5',borderDownColor:'#e64b4b',wickUpColor:'#00dfb5',wickDownColor:'#e64b4b'};
+const candleOptions={upColor:'#29c7b1',downColor:'#f05c61',borderUpColor:'#29c7b1',borderDownColor:'#f05c61',wickUpColor:'#29c7b1',wickDownColor:'#f05c61'};
 function chartRows(data){return (data.rows||[]).filter(r=>Number.isFinite(r.t)&&[r.open,r.high,r.low,r.close].every(Number.isFinite))
  .map(r=>({time:r.t,open:r.open,high:r.high,low:r.low,close:r.close}));}
 function seriesRows(key){return (D.rows||[]).filter(r=>Number.isFinite(r.t)&&Number.isFinite(r[key]))
@@ -4140,8 +4140,8 @@ function createJC3D(){
  const canvas=document.createElement('canvas');canvas.width=canvas.height=256;const g=canvas.getContext('2d');
  return {fast:()=>true,render({time,yaw=0,gait=0,walk=0,aim=0,charge=0}){
  if(!sprite.complete||!sprite.naturalWidth)return null;
- g.clearRect(0,0,256,256);g.save();g.translate(128,239-Math.abs(Math.sin(gait))*5*walk-Math.sin(time*.003)*1.5);g.rotate(Math.sin(gait)*.045*walk);g.scale(yaw<-.18?-1:1,1);g.drawImage(sprite,-78,-210,156,210);g.restore();
- return {canvas,feet:[.5,.934],eye:[yaw<-.18?.43:.57,.39]};
+ g.clearRect(0,0,256,256);g.save();g.translate(128,239-Math.abs(Math.sin(gait))*5*walk-Math.sin(time*.003)*1.5);g.rotate(Math.sin(gait)*.045*walk);g.scale(1-Math.abs(Math.sin(yaw))*.22,1);g.drawImage(sprite,-78,-210,156,210);g.restore();
+ return {canvas,feet:[.5,.934],eye:[.57,.39]};
  }};
 }
 
@@ -4181,7 +4181,7 @@ const jcGuardian=(()=>{
   if(raf)return;
   const pump=now=>{
    raf=0;if(!requestPaint)return;raf=requestAnimationFrame(pump);
-   if(!inView||document.hidden||now-receipt>35000||now-lastRequest<(actor?.fast()?42:125))return;
+   if(!inView||document.hidden||now-receipt>35000||now-lastRequest<(actor?.fast()?33:125))return;
    lastRequest=now;requestPaint();
   };raf=requestAnimationFrame(pump)
  }
@@ -4283,7 +4283,7 @@ const jcGuardian=(()=>{
   gait+=dt*(moving?10:5);
   if(!actor){actor=createJC3D();lastModelTime=-1e9}
   // Render actual articulated mesh; keep fallback modest on software-only devices.
-  const minFrame=actor.fast()?40:130;
+  const minFrame=actor.fast()?33:130;
   if(!lastModel||now-lastModelTime>=minFrame){
    lastModel=actor.render({time:now,yaw:reduced?0:yaw,gait,walk:reduced?0:walkBlend,aim:reduced?0:aim,charge:reduced?0:charge,side,lookYaw:reduced?0:headYaw,pitch:reduced?0:pitch});
    lastModelTime=now;
@@ -4301,6 +4301,14 @@ const jcGuardian=(()=>{
   g.restore();
   lastPaint={x:cx,y:floorY,side,phase:action?.phase||'idle',walking:moving,goal,pos,model:!!lastModel};
  }
+ const heatView={zOrder:()=> 'bottom',renderer:()=>({draw(target){target.useMediaCoordinateSpace(({context:g,mediaSize:m})=>{
+  const d=market;if(!d?.depth?.length||performance.now()-receipt>35000)return;
+  const W=m.width,H=m.height, bins=new Map(), step=7;
+  for(const [p,q] of d.depth){const y=candleSeries.priceToCoordinate(p);if(!Number.isFinite(y)||y<0||y>H)continue;const k=Math.floor(y/step)*step;bins.set(k,(bins.get(k)||0)+p*q)}
+  const max=Math.max(1,...bins.values());g.save();
+  for(const [y,v] of bins){const a=Math.sqrt(v/max),x=W*.68;const grad=g.createLinearGradient(x,0,W,0);const c=a>.78?'255,194,72':a>.48?'244,77,105':'153,52,173';grad.addColorStop(0,'rgba('+c+',0.04)');grad.addColorStop(.35,'rgba('+c+','+(.18+a*.43)+')');grad.addColorStop(1,'rgba('+c+','+(.24+a*.53)+')');g.fillStyle=grad;g.fillRect(x,y,W-x,step-1)}
+  g.restore();
+ })}})};
  const view={zOrder:()=> 'top',renderer:()=>({draw(target){target.useMediaCoordinateSpace(({context,mediaSize})=>{try{render(context,mediaSize.width,mediaSize.height,performance.now())}catch(_){}})}})};
  const primitive={
   attached({requestUpdate}){
@@ -4309,7 +4317,7 @@ const jcGuardian=(()=>{
    startPump();
   },
   detached(){if(raf)cancelAnimationFrame(raf);raf=0;requestPaint=null;observer?.disconnect();observer=null;installed=false},
-  paneViews:()=>[view],updateAllViews(){}
+  paneViews:()=>[heatView,view],updateAllViews(){}
  };
  return{observe};
 })();
@@ -4909,13 +4917,13 @@ def live_dashboard():
             chart_df = btc_df if chart_timeframe in ("1m", "3m", "5m") else _neon_chart_history(chart_timeframe)
             chart_html = render_neon_chart(
                 chart_df, coinbase_live_price if coinbase_live_ok else None,
-                target, active, chart_timeframe, sig, whale, market, btc_df,
+                target, active, chart_timeframe, sig, whale, market, btc_df, order_book,
             )
             # Keep the chart in its permanent host outside this 2-second fragment.
             # Send only new JSON payload; never recreate the iframe on each refresh.
             chart_payload = _neon_payload(
                 chart_df, coinbase_live_price if coinbase_live_ok else None,
-                target, active, chart_timeframe, sig, whale, market, btc_df,
+                target, active, chart_timeframe, sig, whale, market, btc_df, order_book,
             )
             st.session_state["_alpha_chart_html_initial"] = chart_html
             payload_script = json.dumps(chart_payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
