@@ -2054,12 +2054,6 @@ def _indicator_frame(df):
     rsi = rsi.mask((al == 0) & (ag > 0), 100.0)
     rsi = rsi.mask((ag == 0) & (al > 0), 0.0)
     x["rsi"] = rsi.fillna(50.0)
-    fast_gain = gain.ewm(alpha=1/7, adjust=False, min_periods=7).mean()
-    fast_loss = loss.ewm(alpha=1/7, adjust=False, min_periods=7).mean()
-    fast = 100 - 100 / (1 + fast_gain / fast_loss.replace(0, np.nan))
-    fast = fast.mask((fast_loss == 0) & (fast_gain > 0), 100.0)
-    fast = fast.mask((fast_gain == 0) & (fast_loss > 0), 0.0)
-    x["rsi7"] = fast.mask((fast_gain == 0) & (fast_loss == 0), 50.0)
     e12=close.ewm(span=12,adjust=False).mean(); e26=close.ewm(span=26,adjust=False).mean()
     x["macd"]=e12-e26; x["macd_signal"]=x["macd"].ewm(span=9,adjust=False).mean(); x["macd_hist"]=x["macd"]-x["macd_signal"]
     prev=close.shift(1); tr=pd.concat([(high-low),(high-prev).abs(),(low-prev).abs()],axis=1).max(axis=1)
@@ -4882,8 +4876,6 @@ def live_dashboard():
         pre_label = "NEUTRAL"
 
     pre_badge = "COINCIDE CON LA SEÑAL" if active in ("UP", "DOWN") and pre_direction == active else "DIFIERE DE LA SEÑAL" if active in ("UP", "DOWN") and pre_direction in ("UP", "DOWN") else "OBSERVANDO"
-    if "reference_checks_met" in sig:
-        pre_badge += f" · {sig['reference_checks_met']}/6 INDICADORES"
 
     pre_html = f'''<section class="presignal" style="--precolor:{pre_color};--prebg:{pre_bg};--preglow:{pre_glow}">
       <div class="prehead"><span class="pretitle">PRESEÑAL</span><span class="prebadge">{pre_badge}</span></div>
@@ -5457,29 +5449,11 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
                                        observed_at=datetime.now(timezone.utc),price_source=price_source,
                                        kalshi_points=points,sample_ts=sample_ts)
     sig["price_source"] = price_source
-    # Technical confirmation inspired by the reference, not its proprietary model.
-    frame = _indicator_frame(df)
-    sig["rsi7"] = float(frame["rsi7"].iloc[-1])
-    buy = float((whale or {}).get("buy30") or 0)
-    sell = float((whale or {}).get("sell30") or 0)
-    sig["buyer_seller_pressure"] = 100 * (buy-sell)/(buy+sell) if buy+sell > 0 else None
     pre = build_presignal(sig, seconds_left)
-    direction = pre["direction"]
-    sign = 1 if direction == "UP" else -1
-    checks = {
-        "RSI 14 1m": sign*(sig["rsi"]-50)>0,
-        "RSI 14 5m": sign*(sig["rsi5"]-50)>0,
-        "RSI 7 rápido": sign*(sig["rsi7"]-50)>0,
-        "MACD 1m": sign*sig["macd1"]>0,
-        "Volumen relativo": sig["vol_ratio"]>=1.0,
-        "Presión compradores/vendedores": sig["buyer_seller_pressure"] is not None and sign*sig["buyer_seller_pressure"]>0,
-    }
-    sig["reference_checks"] = {k:bool(v) for k,v in checks.items()}
-    sig["reference_checks_met"] = sum(checks.values())
     sig["presignal"] = pre
     side = pre["direction"]
     up = pre["percent"] if side == "UP" else 100-pre["percent"] if side == "DOWN" else 50
-    sig.update(candidate=side if side in ("UP", "DOWN") and sig["reference_checks_met"] >= 4 and pre["percent"] >= 60 else None,
+    sig.update(candidate=side if side in ("UP", "DOWN") else None,
                up_probability=up, down_probability=100-up,
                final_score=(up-50)/7.0, quality="PRESEÑAL", entry_route_internal="PRESEÑAL")
     try:
