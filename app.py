@@ -2946,31 +2946,42 @@ def _round_opening_crosscheck(state, candidate, signal, now):
 
 
 def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
-    # La señal oficial refleja directamente la preseñal vigente.
-    state.update(pending_direction=None, pending_count=0, pending_since=None,
-                 pending_last_at=None, pending_price_source=None, opening_conflict=None)
-    _reset_withdrawal(state)
-    close_time = (market or {}).get("close_time")
+    close_time=(market or {}).get("close_time")
     if close_time:
-        end = pd.to_datetime(close_time, utc=True, errors="coerce")
-        if pd.isna(end):
-            candidate = None
-        else:
-            left = (end - pd.Timestamp(now)).total_seconds()
-            seconds_left = left if seconds_left is None else min(left, seconds_left)
-    if seconds_left is None or seconds_left <= 0 or not signal or signal.get("data_valid") is False:
-        candidate = None
-    elif candidate in ("UP", "DOWN"):
-        candidate = (signal.get("presignal") or build_presignal(signal, seconds_left))["direction"]
-    if candidate not in ("UP", "DOWN"):
-        state.update(active_direction=None, active_since=None)
+        end=pd.to_datetime(close_time,utc=True,errors="coerce")
+        if pd.isna(end): return
+        left=(end-pd.Timestamp(now)).total_seconds()
+        seconds_left=left if seconds_left is None else min(left,seconds_left)
+    if seconds_left is None or seconds_left<=0:
+        state["active_direction"]=None
         return
-    if state.get("active_direction") != candidate:
-        state.update(active_direction=candidate, active_since=now)
-    if state.get("first_direction") not in ("UP", "DOWN"):
-        state.update(first_direction=candidate, first_signal_time=now,
-                     first_signal_seconds=seconds_left,
-                     first_signal_price=get_yes_ask(market) if candidate=="UP" else get_no_ask(market))
+    if state.get("first_direction") in ("UP","DOWN"):
+        state["active_direction"]=state["first_direction"]
+        return
+    if not signal or signal.get("data_valid") is False:
+        candidate=None
+    else:
+        candidate=(signal.get("independent_brain") or {}).get("direction")
+    if candidate not in ("UP","DOWN"):
+        state.update(active_direction=None,pending_direction=None,pending_count=0,pending_since=None,pending_last_at=None)
+        return
+    stamp=(signal.get("round_projection_internal") or {}).get("observed_at_ts")
+    if stamp is None: return
+    if state.get("pending_direction")!=candidate:
+        state.update(pending_direction=candidate,pending_count=1,pending_since=stamp,pending_last_at=stamp)
+        return
+    last=state.get("pending_last_at")
+    if not isinstance(last,(int,float)) or stamp-last>20:
+        state.update(pending_count=1,pending_since=stamp,pending_last_at=stamp)
+        return
+    if stamp-last<2: return
+    state["pending_last_at"]=stamp
+    state["pending_count"]=state.get("pending_count",0)+1
+    if state["pending_count"]<3 or stamp-state["pending_since"]<6: return
+    state.update(active_direction=candidate,active_since=now,first_direction=candidate,
+                 first_signal_time=now,first_signal_seconds=seconds_left,
+                 first_signal_price=get_yes_ask(market) if candidate=="UP" else get_no_ask(market),
+                 pending_direction=None,pending_count=0,pending_since=None,pending_last_at=None)
 
 
 def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left):
@@ -5435,6 +5446,60 @@ def _apply_ai_signal_gate(sig):
     return sig
 
 
+def independent_round_brain(sig, seconds_left):
+    # Experimental empirical path model; never consumes the pre-signal.
+    p = sig.get("round_projection_internal") or {}
+    result = {"direction":None,"up":50,"reason":"Esperando datos de la ronda"}
+    if not p.get("valid") or p.get("source") != "KALSHI LIVE": return result
+    a = np.asarray(p.get("sampled_points", []), dtype=float)
+    if a.ndim != 2 or a.shape[1]!=2 or len(a)<9 or not np.isfinite(a).all(): return result
+    t,v=a.T
+    left=float(seconds_left or 0)
+    if left<=0 or t[-1]-t[0]<40 or t[-1]-t[-2]>15: return result
+    # Uniform grid only over recent contiguous observations, no previous round.
+    gaps=np.where(np.diff(t)>15)[0]
+    if len(gaps): t,v=t[gaps[-1]+1:],v[gaps[-1]+1:]
+    if t[-1]-t[0]<40: return result
+    grid=np.arange(t[-1]-min(180,t[-1]-t[0]),t[-1]+.001,5)
+    if len(grid)<9: return result
+    y=np.interp(grid,t,v); d=np.diff(y)
+    scale=max(float(np.sqrt(np.mean(d*d))),.5)
+    target=float(v[-1])-float(p.get("current_distance",0))
+    # Target pressure: fraction of time above vs below, with distance weighting.
+    pressure=float(np.mean(np.tanh((y-target)/(3*scale))))
+    # Absorption and recovery: subsequent response to adverse moves.
+    pos=d[:-1]>scale*.5; neg=d[:-1]<-scale*.5
+    rebound=float(np.mean(np.maximum(d[1:][neg],0))) if neg.any() else 0.
+    rejection=float(np.mean(np.maximum(-d[1:][pos],0))) if pos.any() else 0.
+    recovery=float(np.tanh((rebound-rejection)/scale))
+    # Directional wear: recent displacement versus previous displacement.
+    fast=float(np.mean(d[-3:])); slow=float(np.mean(d[-8:-3]))
+    wear=float(np.tanh((fast-slow)/scale))
+    # Failed breaks of the target: cross and return within two observations.
+    z=y-target; trap=0.
+    for i in range(1,len(z)-2):
+        if z[i-1]<=0<z[i] and z[i+2]<=0: trap-=1
+        elif z[i-1]>=0>z[i] and z[i+2]>=0: trap+=1
+    trap=float(np.tanh(trap/2))
+    efficiency=float(abs(y[-1]-y[0])/max(np.abs(d).sum(),1e-9))
+    drift=scale*(.18*pressure+.22*recovery+.15*wear+.15*trap)+.3*fast*efficiency
+    # Bootstrap contiguous residual blocks; bounded drift decays with horizon.
+    rng=np.random.default_rng(int(t[-1])%4294967296)
+    n=max(1,int(np.ceil(left/5))); residual=d-np.mean(d)
+    blocks=np.lib.stride_tricks.sliding_window_view(residual,3)
+    paths=blocks[rng.integers(0,len(blocks),size=(768,(n+2)//3))].reshape(768,-1)[:,:n]
+    terminal=float(v[-1])-target+paths.sum(axis=1)+drift*np.exp(-np.arange(n)/12).sum()
+    up=float(np.mean(terminal>=0)); confidence=max(up,1-up)
+    result.update(up=int(round(up*100)),pressure=pressure,recovery=recovery,wear=wear,trap=trap,efficiency=efficiency,reason="Margen experimental insuficiente")
+    if confidence>=.70:
+        side="UP" if up>.5 else "DOWN"
+        sign=1 if side=="UP" else -1
+        if sign*wear<-.65 and sign*fast<0 and abs(v[-1]-target)<scale*3:
+            result["reason"]="Movimiento agotado cerca del target"
+        else: result.update(direction=side,reason="Trayectorias y comportamiento de ronda compatibles")
+    return result
+
+
 def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None,
                  round_close_time=None,round_ticker=None):
     _TRACE_CONTEXT.build_id = None
@@ -5451,11 +5516,11 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
     sig["price_source"] = price_source
     pre = build_presignal(sig, seconds_left)
     sig["presignal"] = pre
-    side = pre["direction"]
-    up = pre["percent"] if side == "UP" else 100-pre["percent"] if side == "DOWN" else 50
-    sig.update(candidate=side if side in ("UP", "DOWN") else None,
-               up_probability=up, down_probability=100-up,
-               final_score=(up-50)/7.0, quality="PRESEÑAL", entry_route_internal="PRESEÑAL")
+    brain = independent_round_brain(sig, seconds_left)
+    sig["independent_brain"] = brain
+    side, up = brain["direction"], brain["up"]
+    sig.update(candidate=side, up_probability=up, down_probability=100-up,
+               final_score=(up-50)/7.0, quality="CEREBRO INDEPENDIENTE", entry_route_internal="CEREBRO INDEPENDIENTE")
     try:
         candles = [[row.time.isoformat(), float(row.open), float(row.high), float(row.low), float(row.close), float(row.volume)] for row in df.itertuples()]
         payload = {"candles":candles, "candle_metadata":dict(df.attrs), "target":target, "seconds_left":seconds_left, "live_price":live_price, "round_close_time":round_close_time, "signal":sig,
@@ -5469,9 +5534,9 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
 
 def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=None):
     before = dict(state)
-    if state.get("signal_engine_revision") != "presignal_round_noise_v16":
+    if state.get("signal_engine_revision") != "independent_path_brain_v1":
         # Migrate state without deleting the already confirmed direction.
-        state["signal_engine_revision"] = "presignal_round_noise_v16"
+        state["signal_engine_revision"] = "independent_path_brain_v1"
         state.update(pending_direction=None, pending_count=0,
                      pending_since=None, pending_last_at=None,
                      pending_price_source=None)
