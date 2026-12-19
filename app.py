@@ -1180,6 +1180,9 @@ def _write_state_to_connection(conn, state):
             if key == 'first_signal_time' and isinstance(value, str) and value:
                 value = datetime.fromisoformat(value)
             state[key] = value
+    if state.get("first_direction") in ("UP", "DOWN"):
+        state["active_direction"] = state["first_direction"]
+        state["active_since"] = state.get("first_signal_time")
     preserve_exit_plan(state, saved)
     keep = {key:value for key,value in state.items() if key != '_restored_from_disk'}
     for key in ('detected_at','first_signal_time','active_since'):
@@ -2958,6 +2961,12 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         else:
             left = (end - pd.Timestamp(now)).total_seconds()
             seconds_left = left if seconds_left is None else min(left, seconds_left)
+    # La primera dirección queda fijada por ticker, incluso ante ruido o pérdida de datos.
+    locked = state.get("first_direction")
+    if locked in ("UP", "DOWN"):
+        state["active_direction"] = locked
+        state["active_since"] = state.get("first_signal_time")
+        return
     if seconds_left is None or seconds_left <= 0 or not signal or signal.get("data_valid") is False:
         candidate = None
     elif candidate in ("UP", "DOWN"):
@@ -4864,6 +4873,9 @@ def live_dashboard():
     pre = sig.get("presignal") or build_presignal(sig, seconds_left)
     pre_direction = pre["direction"]
     pre_percent = pre["percent"]
+    if state and state.get("ticker") == ticker and state.get("first_direction") in ("UP", "DOWN"):
+        pre_direction = state["first_direction"]
+        pre_percent = int(sig.get("up_probability" if pre_direction == "UP" else "down_probability", 50))
 
     if pre_direction == "UP":
         pre_color, pre_bg, pre_glow = "#00dfb5", "rgba(18,91,57,.26)", "rgba(0,223,181,.20)"
