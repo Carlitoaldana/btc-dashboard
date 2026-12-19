@@ -4163,11 +4163,6 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
     now = pd.Timestamp.now(tz="UTC")
     bucket = now.floor(f"{minutes}min")
     price = float(live_price) if live_price is not None else None
-    if price is not None and len(frame) and frame.iloc[-1]["time"] == bucket:
-        idx = frame.index[-1]
-        frame.loc[idx, "close"] = price
-        frame.loc[idx, "high"] = max(float(frame.loc[idx, "high"]), price)
-        frame.loc[idx, "low"] = min(float(frame.loc[idx, "low"]), price)
     close = frame["close"].astype(float)
     frame["ema9"] = close.ewm(span=9, adjust=False).mean()
     frame["ema21"] = close.ewm(span=21, adjust=False).mean()
@@ -4183,6 +4178,8 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
     vol = frame["volume"].astype(float)
     frame["vwap"] = (typical*vol).groupby(day).cumsum()/vol.groupby(day).cumsum().replace(0, np.nan)
     frame = frame.tail(180).reset_index(drop=True)
+    if len(frame) < 2 or not (frame["high"] > frame["low"]).any():
+        raise ValueError("Historial de velas vacío o sin rango real")
     rows = []
     for _, row in frame.iterrows():
         item = {k: (float(row[k]) if pd.notna(row[k]) and np.isfinite(float(row[k])) else None)
@@ -4347,7 +4344,7 @@ for(const [key,label] of Object.entries({ema9:'EMA9',ema21:'EMA21',vwap:'VWAP',v
 // The surrounding cards, signals, toolbars, Python payload and market calculations remain unchanged.
 let lwChart=null, candleSeries=null, volumeSeries=null, overlays={}, levelLines=[], rsiChart=null, rsiSeries=null;
 let applyingData=false, syncing=false, lastChartTime=null, lastChartTF=null;
-const candleOptions={upColor:'#20e59b',downColor:'#ff465b',borderUpColor:'#20e59b',borderDownColor:'#ff465b',wickUpColor:'#31c998',wickDownColor:'#e65066'};
+const candleOptions={upColor:'#20e59b',downColor:'#ff465b',borderUpColor:'#20e59b',borderDownColor:'#ff465b',wickUpColor:'#31c998',wickDownColor:'#e65066',wickVisible:true,borderVisible:true};
 function chartRows(data){return (data.rows||[]).filter(r=>Number.isFinite(r.t)&&[r.open,r.high,r.low,r.close].every(Number.isFinite))
  .map(r=>({time:r.t,open:r.open,high:r.high,low:r.low,close:r.close}));}
 function seriesRows(key){return (D.rows||[]).filter(r=>Number.isFinite(r.t)&&Number.isFinite(r[key]))
@@ -4426,11 +4423,11 @@ function redrawData(preserve=true){
   if(Number.isFinite(value))levelLines.push(candleSeries.createPriceLine({price:value,color,lineWidth:1,lineStyle:LightweightCharts.LineStyle.Dashed,axisLabelVisible:true,title:label}));
  }
  try{
-  if(oldRange&&preserve){
+  if(oldRange&&preserve&&lastChartTF===D.timeframe&&oldRange.from<newN-1&&oldRange.to>0){
    // Preserve the user's camera even when a new candle arrives.
    // Move one logical bar if old range was already anchored to the live edge.
    lwChart.timeScale().setVisibleLogicalRange({from:oldRange.from+(follow?advance:0),to:oldRange.to+(follow?advance:0)});
-  }else if(saved.visible){
+  }else if(saved.visible&&saved.offset<newN-1){
    lwChart.timeScale().setVisibleLogicalRange({from:Math.max(0,newN-saved.visible-saved.offset),to:newN-1-saved.offset+(saved.offset===0?5.5:0)});
   }else{
    // Show recent candles at a readable size, with only two future candle spaces.
@@ -4959,7 +4956,8 @@ def live_dashboard():
     kalshi_live_error = ""
 
     try:
-        btc_df = add_indicators(get_btc_data())
+        chart_raw_df = get_btc_data().copy(deep=True)
+        btc_df = add_indicators(chart_raw_df.copy(deep=True))
         btc_ok = True
     except Exception as error:
         btc_ok = False
@@ -5469,7 +5467,7 @@ def live_dashboard():
             selection_mode="single", width="stretch",
         )
         try:
-            chart_df = btc_df if chart_timeframe in ("1m", "3m", "5m") else _neon_chart_history(chart_timeframe)
+            chart_df = chart_raw_df.copy(deep=True) if chart_timeframe in ("1m", "3m", "5m") else _neon_chart_history(chart_timeframe)
             chart_html = render_neon_chart(
                 chart_df, coinbase_live_price if coinbase_live_ok else None,
                 target, active, chart_timeframe, sig, whale, market, btc_df, order_book,
