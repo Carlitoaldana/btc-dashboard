@@ -32,10 +32,8 @@ st.set_page_config(
 NEW_ROUND_WAIT = 8
 NEW_ENTRY_LOCK = 75
 
-# Dos lecturas coherentes, separadas por al menos 2 s (mínimo 2 s).
-SIGNAL_CONFIRM_READINGS = 2
 SIGNAL_CONFIRM_INTERVAL = 2.0
-# Caducidad operativa: una pausa >10s reinicia las lecturas pendientes.
+# Edad máxima de la lectura en vivo para la primera señal.
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
@@ -59,7 +57,6 @@ DOWN_THRESHOLD = -4.0
 
 FLIP_UP_THRESHOLD = 4.75
 FLIP_DOWN_THRESHOLD = -4.75
-FLIP_CONFIRMATIONS = 2
 
 # =========================================================
 # DISEÑO MOBILE — BASADO EN LA REFERENCIA APROBADA
@@ -1763,6 +1760,121 @@ def get_btc_data():
     return _fetch_current_btc_candles()
 
 
+CHART_INTERVAL_30S = 30
+CHART_30S_HISTORY_BARS = 180
+CHART_30S_INITIAL_SECONDS = 180
+CHART_30S_MAX_PAGES = 6
+
+
+def _record_chart_trade(candles, seconds, timestamp, trade_id, price, size):
+    bucket = int(timestamp) // seconds * seconds
+    order = (timestamp, int(trade_id))
+    bar = candles.setdefault(bucket, {
+        "open": price, "high": price, "low": price, "close": price,
+        "volume": 0.0, "first": order, "last": order,
+    })
+    if order < bar["first"]:
+        bar["open"], bar["first"] = price, order
+    if order > bar["last"]:
+        bar["close"], bar["last"] = price, order
+    bar["high"] = max(bar["high"], price)
+    bar["low"] = min(bar["low"], price)
+    bar["volume"] += size
+
+
+def _observed_chart_frame(candles, seconds, now):
+    cutoff = int(now.timestamp()) // seconds * seconds - (CHART_30S_HISTORY_BARS - 1) * seconds
+    frame = pd.DataFrame(
+        [(pd.to_datetime(bucket, unit="s", utc=True), bar["open"], bar["high"],
+          bar["low"], bar["close"], bar["volume"])
+         for bucket, bar in sorted(candles.items()) if bucket >= cutoff],
+        columns=["time", "open", "high", "low", "close", "volume"],
+    )
+    frame["time"] = pd.to_datetime(frame["time"], utc=True)
+    return frame.astype(dict.fromkeys(("open", "high", "low", "close", "volume"), float))
+
+
+def _fetch_chart_trade_pages(session, last_trade_id, cutoff):
+    """Fetch overlapping trade pages until the existing tape or time window."""
+    trades = {}
+    cursor = None
+    for _ in range(CHART_30S_MAX_PAGES):
+        params = {"limit": 1000}
+        if cursor is not None:
+            params["after"] = cursor
+        response = session.get(
+            "https://api.exchange.coinbase.com/products/BTC-USD/trades",
+            params=params, timeout=4,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list):
+            raise ValueError("Respuesta de operaciones de Coinbase inválida.")
+        for row in rows:
+            trade_id = int(row["trade_id"])
+            if last_trade_id is not None and trade_id <= last_trade_id:
+                return trades, False, True
+            stamp = datetime.fromisoformat(row["time"].replace("Z", "+00:00")).timestamp()
+            if stamp < cutoff:
+                return trades, True, False
+            price, volume = float(row["price"]), float(row["size"])
+            if price > 0 and volume > 0 and np.isfinite(price) and np.isfinite(volume):
+                trades[trade_id] = (stamp, price, volume)
+        next_cursor = response.headers.get("CB-AFTER")
+        if not rows or not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+    return trades, False, False
+
+
+def _refresh_chart_30s(session, candles, last_trade_id, now):
+    bucket = int(now) // CHART_INTERVAL_30S * CHART_INTERVAL_30S
+    history_start = bucket - (CHART_30S_HISTORY_BARS - 1) * CHART_INTERVAL_30S
+    cutoff = history_start if last_trade_id is not None else bucket - CHART_30S_INITIAL_SECONDS
+    trades, reached_cutoff, overlaps = _fetch_chart_trade_pages(session, last_trade_id, cutoff)
+    if not trades:
+        return candles, last_trade_id
+    if not overlaps:
+        candles = {}
+        if not reached_cutoff:
+            # The oldest fetched bucket may be partial when the page limit is hit.
+            oldest = min(stamp for stamp, _, _ in trades.values())
+            cutoff = (int(oldest) // CHART_INTERVAL_30S + 1) * CHART_INTERVAL_30S
+            if not any(stamp >= cutoff for stamp, _, _ in trades.values()):
+                return {}, None
+    else:
+        candles = {stamp: bar.copy() for stamp, bar in candles.items() if stamp >= history_start}
+    for trade_id, (stamp, price, volume) in trades.items():
+        if stamp >= cutoff:
+            _record_chart_trade(candles, CHART_INTERVAL_30S, stamp, trade_id, price, volume)
+    return candles, max(trades)
+
+
+def _run_chart_30s_feed(snapshot, lock):
+    candles, last_trade_id = {}, None
+    with requests.Session() as session:
+        session.headers["User-Agent"] = "MacalyAlphaBot/4.6.1-chart"
+        while True:
+            try:
+                candles, last_trade_id = _refresh_chart_30s(session, candles, last_trade_id, time.time())
+                with lock:
+                    snapshot["candles"] = candles
+            except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                time.sleep(5)
+                continue
+            time.sleep(2)
+
+
+@st.cache_resource(validate=lambda feed: feed[2].is_alive())
+def _chart_30s_feed():
+    snapshot = {"candles": {}}
+    lock = threading.Lock()
+    worker = threading.Thread(target=_run_chart_30s_feed, args=(snapshot, lock),
+                              name="btc-chart-30s", daemon=True)
+    worker.start()
+    return snapshot, lock, worker
+
+
 def get_coinbase_whale_flow(flow_state=None):
     """Lee presión agresiva de Coinbase en ventanas 10s/30s/60s y conserva alertas breves."""
     response = requests.get(
@@ -1777,7 +1889,8 @@ def get_coinbase_whale_flow(flow_state=None):
         raise ValueError("Coinbase no devolvió operaciones recientes.")
 
     now = pd.Timestamp.now(tz="UTC").timestamp()
-    flow_state = st.session_state if flow_state is None else flow_state
+    if flow_state is None:
+        flow_state = st.session_state
     tape = flow_state.setdefault("whale_flow_tape", [])
     seen = flow_state.setdefault("whale_seen_ids", {})
 
@@ -1829,8 +1942,10 @@ def get_coinbase_whale_flow(flow_state=None):
 
     alert = flow_state.get("whale_flow_alert")
     if qualifies:
+        same_event = alert and alert.get("direction") == d10 and now - alert["time"] <= 12
+        event_start = alert.get("event_start", now) if same_event else now
         alert = {
-            "direction": d10, "time": now,
+            "direction": d10, "time": now, "event_start": event_start,
             "buy": b30, "sell": s30, "total": t30,
             "imbalance": i30, "buy10": b10, "sell10": s10,
         }
@@ -1969,9 +2084,6 @@ def extract_kalshi_btc_price(data):
         try:
             price = _valid_live_observation(value, pd.to_datetime(stamp, unit="s", utc=True), "KALSHI LIVE")
             _PRICE_OBSERVATIONS.kalshi_points = [(t, p) for t, _, p in timed_points if stamp - 90 <= t <= stamp]
-            # Preserve the full timestamped response for the OFFICIAL model.
-            # The separate closing-reader tape above remains unchanged.
-            _PRICE_OBSERVATIONS.kalshi_full_points = [(t, p) for t, _, p in timed_points if stamp - 900 <= t <= stamp]
             return price
         except (ValueError, TypeError, OverflowError):
             return None
@@ -1979,46 +2091,7 @@ def extract_kalshi_btc_price(data):
     return None
 
 
-def _merge_official_kalshi_points(reader, market, points, observation_ts):
-    """Share genuine Kalshi observations across foreground and background.
-
-    Bound the tape to this exact ticker and market interval. Never bridge
-    a source switch, another round, or an older response with a future point.
-    The public 15min response can repopulate the tape after restarting.
-    """
-    ticker = str((market or {}).get("ticker") or "")
-    end = pd.to_datetime((market or {}).get("close_time"),utc=True,errors="coerce")
-    if not ticker.startswith("KXBTC15M-") or pd.isna(end) or observation_ts is None:
-        return []
-    end_ts = float(end.timestamp())
-    start_ts = end_ts - 900.0
-    latest = _plan_number(observation_ts)
-    if latest is None or not start_ts<=latest<end_ts:
-        return []
-    with reader.lock:
-        store = getattr(reader,"official_kalshi_tapes",{})
-        # Keep only the active and immediately adjacent historical tapes.
-        store = {k:v for k,v in store.items()
-                 if isinstance(v,dict) and v.get("end",0)>=end_ts-900}
-        record = store.get(ticker)
-        if not isinstance(record,dict) or record.get("end")!=end_ts:
-            record={"end":end_ts,"points":{}}
-        tape = record["points"]
-        for pair in points or []:
-            if not isinstance(pair,(list,tuple)) or len(pair)!=2:
-                continue
-            t,v = (_plan_number(z) for z in pair)
-            if t is not None and v is not None and start_ts<=t<=latest and t<end_ts and 10000<v<1000000:
-                tape[t]=v
-        store[ticker]=record
-        reader.official_kalshi_tapes=store
-        # No sample newer than this observation may influence this decision.
-        return [(float(t),float(v)) for t,v in sorted(tape.items()) if start_ts<=t<=latest]
-
-
 def get_kalshi_live_btc(market):
-    # Clear the previous snapshot even if this request fails.
-    _PRICE_OBSERVATIONS.official_round_snapshot = None
     event_ticker = get_event_ticker_from_market(market)
     if not event_ticker:
         raise ValueError("La ronda no entregó event_ticker.")
@@ -2029,11 +2102,6 @@ def get_kalshi_live_btc(market):
     price = extract_kalshi_btc_price(data)
     if price is None:
         raise ValueError("Kalshi live respondió sin precio BTC válido.")
-    stamp = getattr(_PRICE_OBSERVATIONS,"values",{}).get("KALSHI LIVE")
-    points = _merge_official_kalshi_points(_kalshi_public_reads(),market,
-                         getattr(_PRICE_OBSERVATIONS,"kalshi_full_points",[]),stamp)
-    _PRICE_OBSERVATIONS.official_round_snapshot = {
-        "ticker":str(market.get("ticker") or ""),"observed_ts":stamp,"points":points}
     return float(price)
 
 
@@ -2191,7 +2259,7 @@ def estimated_probabilities(
 # MOTOR ORIGINAL v4.6.1
 # =========================================================
 
-def _internal_impulse_context(one, price, atr, mom3, mom5, mom15, rvol):
+def _internal_impulse_context(one, price, atr, mom3, mom15, rvol):
     """Directional persistence / exhaustion in comparable ATR units.
 
     Informational internally; never imposes a permanent UP/DOWN lock.
@@ -2212,228 +2280,28 @@ def _internal_impulse_context(one, price, atr, mom3, mom5, mom15, rvol):
     recent = float(np.sum(changes[-2:])) / atr
     previous = float(np.sum(changes[-5:-2])) / atr
     m3 = float(np.clip(price * mom3 / 100.0 / atr, -3, 3))
-    m5 = float(np.clip(price * mom5 / 100.0 / atr, -3, 3))
     m15 = float(np.clip(price * mom15 / 100.0 / atr, -3, 3))
     volume = float(np.clip(rvol, 0, 3)) if np.isfinite(rvol) else 1.0
     # No invented dollar target: these are dimensionless internal strengths.
-    trend = .48 * m3 + .32 * m5 + .20 * m15
+    trend = .80 * m3 + .20 * m15
     strength = float(np.clip(trend * (.75 + .25 * efficiency) *
                              (.90 + .10 * min(volume, 1.5)), -3, 3))
-    exhaust_up = (previous > .35 and recent < -.10) or (m5 > .35 and m3 < -.12)
-    exhaust_down = (previous < -.35 and recent > .10) or (m5 < -.35 and m3 > .12)
+    exhaust_up = (previous > .35 and recent < -.10) or (m3 > .35 and recent < -.12)
+    exhaust_down = (previous < -.35 and recent > .10) or (m3 < -.35 and recent > .12)
     return {"up": max(0., strength), "down": max(0., -strength),
             "exhaust_up": bool(exhaust_up), "exhaust_down": bool(exhaust_down),
             "reliable": True, "efficiency": round(float(efficiency), 3),
             "recent_atr": round(recent, 3)}
 
 
-def _official_current_direction(df, atr, whale=None):
-    """Recognize a current turn before slow EMAs/MACD realign.
-
-    This is a direction route, not a mandatory first-entry gate. Use genuine
-    recent candles and, when available from the same venue, recent trades.
-    Do not mix Kalshi's index price into Coinbase/Kraken OHLC.
-    """
-    result = {"direction": None, "basis": None, "strength_atr": 0.0}
-    if df is None or len(df) < 3 or not np.isfinite(atr) or atr <= 0:
-        return result
-    last = df.iloc[-1]
-    a, b, c = (float(v) for v in df["close"].iloc[-3:])
-    op = float(last["open"])
-    if not all(np.isfinite(v) for v in (a, b, c, op)):
-        return result
-    body = (c-op)/atr
-    latest = (c-b)/atr
-    previous = (b-a)/atr
-
-    # The trade path contains real executions from Coinbase in the last 10s.
-    # Never mix it with Kraken candles or use the closing reader's micro tape.
-    trades = []
-    if df.attrs.get("candle_source") == "COINBASE" and isinstance(whale, dict):
-        for value in (whale.get("trade_price_path") or []):
-            n = _plan_number(value)
-            if n is not None and n > 0:
-                trades.append(n)
-    trade_move = 0.0
-    trade_direction = None
-    if len(trades) >= 4:
-        half = len(trades)//2
-        trade_move = (float(np.median(trades[half:])) -
-                      float(np.median(trades[:half])))/atr
-        # A sustained move across the sampled executions, not one price spike.
-        end_move = (trades[-1]-trades[0])/atr
-        if trade_move >= .15 and end_move > 0:
-            trade_direction = "UP"
-        elif trade_move <= -.15 and end_move < 0:
-            trade_direction = "DOWN"
-
-    # A fresh move confirmed by the real order flow can precede a candle
-    # refresh. It takes priority over the older candle pattern.
-    if trade_direction and whale.get("flow_direction") == trade_direction:
-        return {"direction":trade_direction, "basis":"OPERACIONES + FLUJO ACTUAL",
-                "strength_atr":float(abs(trade_move))}
-
-    for side, sign in (("UP",1), ("DOWN",-1)):
-        current = sign*body >= .12 and sign*latest >= .18
-        continuation = sign*previous > 0 and sign*(previous+latest) >= .35
-        strong_turn = sign*body >= .55 and sign*latest >= .45
-        live_confirms = trade_direction == side
-        # A contrary live trade trend is fresher than the current candle.
-        if (current and (continuation or strong_turn or live_confirms)
-                and trade_direction in (None, side)):
-            return {"direction":side,
-                    "basis":"VELA + OPERACIONES ACTUALES" if live_confirms else "VELAS RECIENTES",
-                    "strength_atr":float(max(abs(latest), abs(trade_move)))}
-    return result
-
-
-def _round_settlement_projection(df, price, target, atr, seconds_left,
-                                 round_close_time=None, observed_at=None, whale=None,
-                                 price_source=None, kalshi_points=None, sample_ts=None):
-    """Project settlement exclusively from real Kalshi BTC observations.
-
-    The target, current price, historical path, realized volatility and
-    directional drift all refer to the same index in this exact round.
-    Coinbase candles/ATR/flow remain inputs for independent panels only.
-    No support-percent threshold is used to choose a direction.
-    """
-    result = {"direction":None,"valid":False,"source":"KALSHI LIVE",
-              "margin":None,"score":0.0,"round_rate":0.0,"recent_rate":0.0,
-              "projected_drift":0.0,"sample_count":0,"round_span_seconds":0.0}
-    seconds = _plan_number(seconds_left)
-    px = _plan_number(price)
-    strike = _plan_number(target)
-    stamp = _plan_number(sample_ts)
-    if (price_source!="KALSHI LIVE" or seconds is None or seconds<=0
-            or px is None or strike is None or stamp is None):
-        return result
-    now = pd.Timestamp(observed_at or datetime.now(timezone.utc))
-    now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
-    end = pd.to_datetime(round_close_time,utc=True,errors="coerce")
-    if pd.isna(end):
-        return result
-    end_ts = float(end.timestamp())
-    start_ts = end_ts-900.0
-    if (not start_ts<=stamp<end_ts or now.timestamp()>=end_ts
-            or not -5<=now.timestamp()-stamp<=LIVE_PRICE_MAX_AGE):
-        return result
-    horizon = min(seconds,(end-now).total_seconds())/60.0
-    if horizon<=0:
-        return result
-
-    # Keep original timestamps, reject out-of-round and future data, dedupe.
-    actual={}
-    for pair in kalshi_points or []:
-        if not isinstance(pair,(list,tuple)) or len(pair)!=2:
-            continue
-        t,v=(_plan_number(z) for z in pair)
-        if t is not None and v is not None and start_ts<=t<=stamp and 10000<v<1000000:
-            actual[t]=v
-    actual[stamp]=px
-    ordered=sorted(actual.items())
-    if len(ordered)<2:
-        return result
-
-    # One real observation per five-second bucket prevents bursty polling
-    # from overweighting one move. Preserve the actual first and last.
-    buckets={}
-    for t,v in ordered:
-        buckets[int((t-start_ts)//5)]=(t,v)
-    sampled=sorted(dict([ordered[0],*buckets.values(),ordered[-1]]).items())
-    ts=np.asarray([t for t,_ in sampled],dtype=float)
-    values=np.asarray([v for _,v in sampled],dtype=float)
-    span=float(ts[-1]-ts[0])
-    if span<=0:
-        return result
-    x=(ts-ts[0])/60.0
-
-    def slope(mask):
-        t=x[mask]; v=values[mask]
-        if len(t)<2:
-            return 0.0
-        centered=t-t.mean()
-        denominator=float(np.dot(centered,centered))
-        if denominator<=0:
-            return 0.0
-        return float(np.dot(centered,v-v.mean())/denominator)
-
-    round_rate=slope(np.ones(len(x),dtype=bool))
-    recent_mask=ts>=ts[-1]-45.0
-    recent_rate=slope(recent_mask) if recent_mask.sum()>=2 else round_rate
-    fast_mask=ts>=ts[-1]-15.0
-    fast_rate=slope(fast_mask) if fast_mask.sum()>=2 else recent_rate
-    # Robust multi-window evidence. A single burst must not dominate the
-    # settlement forecast; disagreement shrinks the estimated drift.
-    windows = [fast_rate, recent_rate, round_rate]
-    local_rate = float(np.median(windows))
-    agreement = abs(sum(windows))/max(sum(abs(v) for v in windows), 1e-9)
-    coverage = min(1.0, span/60.0)
-    travel = float(np.abs(np.diff(values)).sum())
-    efficiency = abs(float(values[-1]-values[0]))/max(travel, 1e-9)
-    # When the latest movement opposes the earlier trend, use the latest
-    # direction but shrink its extrapolation instead of chasing the reversal.
-    if fast_rate*local_rate < 0:
-        local_rate = fast_rate
-        agreement *= .5
-    rate = local_rate*coverage*agreement*efficiency
-
-    # 1-minute realized movement scale from the same Kalshi observations.
-    # A nonzero numerical floor is needed for a flat market, not an entry gate.
-    dx=np.diff(values)
-    elapsed_minutes=max(span/60.0,1/60.0)
-    realized=float(np.sqrt(np.dot(dx,dx)/elapsed_minutes))
-    range_scale=float((values.max()-values.min())/np.sqrt(elapsed_minutes))
-    # The current index price supplies a small volatility floor so a nearly
-    # flat early minute does not imply certainty for the next 14 minutes.
-    scale=max(realized,range_scale,px*.0005,1.0)
-    # Momentum is transient: do not project it farther than the observed
-    # history, one minute, or the time actually remaining. This replaces
-    # the earlier sqrt(horizon) multiplier that inflated the first-minute
-    # trend up to almost four minutes.
-    effective_horizon=min(horizon,span/60.0,1.0)
-    # Shrink trend continuation when the remaining horizon is much longer
-    # than the observed path. Bound drift by observed realized movement.
-    reliability = span/60.0 / max(span/60.0 + horizon, 1e-9)
-    drift=float(np.clip(rate*effective_horizon*reliability,-scale,scale))
-    # Actual short-horizon movement scale for the active-signal reversal
-    # decision, independent of the displayed support percentage.
-    # It contracts as settlement approaches and does not gate first entries.
-    recent_noise_mask=ts>=ts[-1]-60.0
-    noise_t=ts[recent_noise_mask]
-    noise_p=values[recent_noise_mask]
-    if len(noise_t)>=2 and noise_t[-1]>noise_t[0]:
-        noise_dx=np.diff(noise_p)
-        noise_span=(noise_t[-1]-noise_t[0])/60.0
-        recent_movement=float(np.sqrt(np.dot(noise_dx,noise_dx)/noise_span))
-    else:
-        recent_movement=realized
-    reversal_noise_band=float(recent_movement*np.sqrt(min(horizon,.5)))
-    distance=float(px-strike)
-    margin=float(distance+drift)
-    uncertainty=max(scale*np.sqrt(max(horizon,1/60)),1.0)
-    score=float(margin/uncertainty)
-    side="UP" if margin>0 else "DOWN" if margin<0 else None
-    result.update(direction=side,valid=True,margin=margin,score=score,
-                  round_rate=float(round_rate),recent_rate=float(recent_rate),
-                  fast_rate=float(fast_rate),local_rate=float(local_rate),
-                  reversal_noise_band=reversal_noise_band,
-                  projected_drift=drift,trend_agreement=float(agreement),path_efficiency=float(efficiency),forecast_reliability=float(reliability),sample_count=int(len(sampled)),
-                  raw_sample_count=int(len(ordered)),round_span_seconds=span,
-                  current_distance=distance,observed_at_ts=float(stamp),
-                  first_observation_ts=float(ts[0]),observed_seconds=float(stamp-start_ts),
-                  realized_scale=float(scale),effective_horizon=float(effective_horizon),
-                  sampled_points=[[float(t),float(v)] for t,v in sampled])
-    return result
-
-
 def _entry_route_checks(sig, seconds_left):
     """Evaluate both sides from the same evidence; shared by engine and UI."""
-    required = ("rsi", "rsi3", "rsi5", "adx", "vwap_atr", "macd1", "macd3",
-                "vol_ratio", "mom3", "mom5", "target_atr", "price_ema9_atr")
+    required = ("rsi", "rsi3", "adx3", "vwap_atr", "macd1", "macd3",
+                "vol_ratio", "mom3", "target_atr")
     if sig.get("data_valid") is False or any(_plan_number(sig.get(k)) is None for k in required):
         return {"valid":False, "sides":{}, "noise_ok":False}
-    r1,r3,r5,adx,vw,m1,m3,vol,mom,mom5,cushion,live_ema = (float(sig[k]) for k in required)
-    d3,d5 = sig.get("trend3"), sig.get("trend5")
+    r1,r3,adx,vw,m1,m3,vol,mom,cushion = (float(sig[k]) for k in required)
+    d3 = sig.get("trend3")
     impulse = sig.get("impulse_internal") or {}
     noise_ok = not (abs(vw)<.18 and (sig.get("distance") is None or abs(cushion)<.22) and adx<20)
     sides = {}
@@ -2443,18 +2311,17 @@ def _entry_route_checks(sig, seconds_left):
         strength = float(impulse.get("up" if up else "down", 0))
         reliable = bool(impulse.get("reliable"))
         current = [
-            ("EMA de 1 minuto y precio actual a favor", sig.get("ema") == ("BULL" if up else "BEAR") and live_ema*sign>0),
             ("RSI y momentum actuales a favor", (r1>=53 if up else r1<=47) and mom*sign>=.025),
             ("MACD de 1 minuto y VWAP a favor", m1*sign>0 and vw*sign>=.03),
             ("Impulso actual sin agotamiento detectado", not exhausted),
         ]
-        early_five = d5 != other or (reliable and strength>=.75 and mom*sign>.04 and vol>=.9)
+        early_three = d3 != other or (reliable and strength>=.75 and mom*sign>.04 and vol>=.9)
         rsi_vwap = (r1>=52 and vw>=.05) if up else (r1<=48 and vw<=-.05)
         routes = [
             ("IMPULSO ACTUAL", current),
             ("TENDENCIA ALINEADA", [
-                ("Tendencias de 3 y 5 minutos a favor", d3==side and d5==side),
-                ("Fuerza de tendencia o RSI suficientes", adx>=20 or ((r3>=52 and r5>=50) if up else (r3<=48 and r5<=50))),
+                ("Tendencia de 3 minutos a favor", d3 == side),
+                ("Fuerza de tendencia o RSI suficientes", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
                 ("VWAP y momentum actual respaldan la tendencia", (vw>-.15 if up else vw<.15) and mom*sign>=.012),
                 ("Sin agotamiento detectado", not exhausted),
             ]),
@@ -2462,12 +2329,12 @@ def _entry_route_checks(sig, seconds_left):
                 ("MACD de 3 minutos a favor", m3*sign>0),
                 ("RSI de 1 minuto y VWAP a favor", rsi_vwap),
                 ("Momentum de 3 minutos a favor", mom*sign>.015),
-                ("Contexto de 5 minutos respaldado o superado por fuerza actual", early_five),
+                ("Tendencia de 3 minutos compatible o superada por fuerza actual", early_three),
                 ("Sin agotamiento detectado", not exhausted),
             ]),
             ("TEMPRANA ACELERADA", [
                 ("MACD y momentum a favor", m3*sign>0 and mom*sign>.015),
-                ("Contexto de 5 minutos no contrario", d5!=other),
+                ("Tendencia de 3 minutos compatible", d3 != other),
                 ("Impulso fuerte con volumen y ADX", reliable and strength>=.65 and adx>=20 and vol>=.8),
                 ("Sin agotamiento detectado", not exhausted),
             ]),
@@ -2483,9 +2350,9 @@ def _entry_route_checks(sig, seconds_left):
         flow_ok = flow.get("direction")==side and flow.get("valid",False)
         routes.append(("FLUJO + IMPULSO", [
             ("Flujo agresor significativo a favor", flow_ok),
-            ("RSI, MACD y precio actuales a favor", (r1>=50 if up else r1<=50) and m1*sign>0 and live_ema*sign>0),
+            ("RSI y MACD actuales a favor", (r1>=50 if up else r1<=50) and m1*sign>0),
             ("Momentum y VWAP a favor", mom*sign>=.012 and vw*sign>=-.04),
-            ("Contexto contrario corroborado por momentum", d5!=other or (mom5*sign>=.025 and abs(mom)>=.025)),
+            ("Tendencia de 3 minutos compatible o momentum reforzado", d3 != other or mom * sign >= .025),
             ("Impulso fiable sin agotamiento", reliable and not exhausted),
         ]))
         target_ok = True
@@ -2495,200 +2362,77 @@ def _entry_route_checks(sig, seconds_left):
             tolerance = 1.8-1.4*weight
             if -sign*cushion>tolerance:
                 target_ok = (reliable and strength>=.75 and mom*sign>.04 and not exhausted
-                             and (all(ok for _,ok in current) or d3==side or d5==side))
+                             and (all(ok for _,ok in current) or d3 == side))
+        # El UT cubre un solo indicador, incluso dentro de un requisito combinado.
+        technical_indicators = {
+            "Tendencia de 3 minutos a favor": [("structure", "tendencia 3m", d3 == side)],
+            "Fuerza de tendencia o RSI suficientes": [
+                ("adx_or_rsi", "ADX o RSI 3m", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
+            ],
+            "MACD de 3 minutos a favor": [("macd", "MACD 3m", m3 * sign > 0)],
+            "Momentum de 3 minutos a favor": [("momentum", "momentum 3m", mom * sign > .015)],
+            "RSI y momentum actuales a favor": [
+                ("oscillator", "RSI 1m", r1 >= 53 if up else r1 <= 47),
+                ("momentum", "momentum 3m", mom * sign >= .025),
+            ],
+            "MACD de 1 minuto y VWAP a favor": [
+                ("macd", "MACD 1m", m1 * sign > 0),
+                ("vwap", "VWAP", vw * sign >= .03),
+            ],
+            "VWAP y momentum actual respaldan la tendencia": [
+                ("vwap", "VWAP", vw > -.15 if up else vw < .15),
+                ("momentum", "momentum 3m", mom * sign >= .012),
+            ],
+            "RSI de 1 minuto y VWAP a favor": [
+                ("oscillator", "RSI 1m", r1 >= 52 if up else r1 <= 48),
+                ("vwap", "VWAP", vw * sign >= .05),
+            ],
+        }
         sides[side] = []
         for name,checks in routes:
+            missing = [label for label, ok in checks if not ok]
+            ut_replaced = None
+            if sig.get("ut_direction") == side and len(missing) == 1:
+                unmet = [(key, indicator) for key, indicator, ok
+                         in technical_indicators.get(missing[0], ()) if not ok]
+                if len(unmet) == 1:
+                    ut_replaced, indicator = unmet[0]
+                    checks = [(f"UT cubre {indicator}", True) if label == missing[0]
+                              else (label, ok) for label, ok in checks]
+                    name += " + UT"
             checks = checks+[("Fuera de la zona de ruido",noise_ok),
-                            ("Distancia al target y tiempo respaldan la dirección",target_ok)]
-            sides[side].append({"name":name,"checks":checks,"met":sum(bool(ok) for _,ok in checks),
+                            ("Distancia al target y tiempo respaldan la dirección",target_ok),
+                            ("UT vigente a favor", sig.get("ut_direction") == side)]
+            sides[side].append({"name":name,"checks":checks,"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
                                 "total":len(checks),"complete":all(bool(ok) for _,ok in checks)})
     return {"valid":True,"sides":sides,"noise_ok":noise_ok}
 
 
-
-
-def _structure_context(df, price, atr, rvol):
-    """Same previous-20-candle levels used by the chart; no look-ahead.
-
-    Distinguish confirmed breaks from rejection, rather than treating every
-    touch of a level as a reversal. ATR scales the comparison to volatility.
-    """
-    candles = df.tail(22)
-    if len(candles) < 21:
-        return {"available": False, "support": None, "resistance": None,
-                "up_blocked": False, "down_blocked": False, "event": "INSUFFICIENT_DATA"}
-    prior = candles.iloc[-21:-1]
-    last = candles.iloc[-1]
-    support = float(prior["low"].min())
-    resistance = float(prior["high"].max())
-    op, hi, lo, close = (float(last[k]) for k in ("open", "high", "low", "close"))
-    span = max(hi-lo, 1e-9)
-    body = abs(close-op)
-    upper_wick = hi-max(op, close)
-    lower_wick = min(op, close)-lo
-    # Rejection requires a level test and a meaningful counter-direction candle.
-    rejection_up = (hi >= resistance and close < resistance and close < op
-                    and upper_wick >= body * 0.7 and upper_wick/span >= .25)
-    rejection_down = (lo <= support and close > support and close > op
-                      and lower_wick >= body * 0.7 and lower_wick/span >= .25)
-    # Confirmed continuation requires closing beyond the level with a body
-    # in the breakout direction and volume or a meaningful ATR-sized body.
-    break_up = (close > resistance and close > op and
-                (rvol >= 1.15 or body >= atr*.45))
-    break_down = (close < support and close < op and
-                  (rvol >= 1.15 or body >= atr*.45))
-    # Near a boundary without breakout confirmation, do not chase into it
-    # when the last candle is already turning against the proposed entry.
-    near_resistance = 0 <= resistance-price <= atr*.45
-    near_support = 0 <= price-support <= atr*.45
-    up_blocked = bool(rejection_up or (near_resistance and close < op and not break_up))
-    down_blocked = bool(rejection_down or (near_support and close > op and not break_down))
-    event = ("RESISTANCE_REJECTION" if rejection_up else
-             "SUPPORT_REJECTION" if rejection_down else
-             "BREAKOUT_UP" if break_up else "BREAKOUT_DOWN" if break_down else
-             "NEAR_RESISTANCE" if near_resistance else
-             "NEAR_SUPPORT" if near_support else "NONE")
-    return {"available": True, "support": support, "resistance": resistance,
-            "up_blocked": up_blocked, "down_blocked": down_blocked,
-            "break_up": bool(break_up), "break_down": bool(break_down),
-            "event": event}
-
-
-
-def _level_decision_context(df, price, atr, seconds_left, target, mom3, rsi, rvol, whale):
-    """Unified price-structure decision for the OFFICIAL signal only.
-
-    Look for repeatedly tested zones, current rejection/continuation, and the
-    remaining time relative to target distance. No fixed BTC dollar limits.
-    """
-    ctx = {"event":"NONE", "veto":None, "reversal":None,
-           "support":None, "resistance":None, "breakout":None}
-    if len(df) < 26 or not np.isfinite(atr) or atr <= 0:
-        return ctx
-    past = df.iloc[-65:-3]
-    recent = df.iloc[-3:]
-    if len(past) < 20:
-        return ctx
-    support = float(past["low"].min())
-    resistance = float(past["high"].max())
-    tol = float(atr) * .40
-    upper_tests = int((past["high"] >= resistance-tol).sum())
-    lower_tests = int((past["low"] <= support+tol).sum())
-    latest = recent.iloc[-1]
-    previous = recent.iloc[-2]
-    close = float(latest["close"])
-    prev_close = float(previous["close"])
-    op = float(latest["open"])
-    hi = float(latest["high"])
-    lo = float(latest["low"])
-    volume_ok = bool(rvol >= 1.05)
-    whale = whale if isinstance(whale,dict) else {}
-    buy = float(whale.get("buy30") or 0)
-    sell = float(whale.get("sell30") or 0)
-    bearish_pressure = mom3 < 0 and (rsi < 52 or sell > buy)
-    bullish_pressure = mom3 > 0 and (rsi > 48 or buy > sell)
-    # Breakout confirmation uses direction, continuation and volume/impulse.
-    breakout_up = (close > resistance+tol and prev_close > resistance
-                   and close >= prev_close and (volume_ok or mom3 > .04))
-    breakout_down = (close < support-tol and prev_close < support
-                     and close <= prev_close and (volume_ok or mom3 < -.04))
-    ctx.update(support=support,resistance=resistance,
-               resistance_tests=upper_tests,support_tests=lower_tests)
-    if breakout_up:
-        ctx.update(event="BREAKOUT_UP",breakout="UP")
-        return ctx
-    if breakout_down:
-        ctx.update(event="BREAKOUT_DOWN",breakout="DOWN")
-        return ctx
-    # A rejection may begin with a wick, but requires a counter-move.
-    rejected_resistance = (upper_tests >= 2
-        and float(recent["high"].max()) >= resistance-tol
-        and close < resistance and close < prev_close and bearish_pressure)
-    rejected_support = (lower_tests >= 2
-        and float(recent["low"].min()) <= support+tol
-        and close > support and close > prev_close and bullish_pressure)
-    if rejected_resistance:
-        ctx.update(event="RESISTANCE_REJECTION",veto="UP",reversal="DOWN")
-    elif rejected_support:
-        ctx.update(event="SUPPORT_REJECTION",veto="DOWN",reversal="UP")
-    else:
-        # At an established boundary, don't chase an old trend into a new
-        # counter-direction candle; no automatic opposite signal.
-        if upper_tests >= 2 and resistance-tol <= price <= resistance+tol and close < op:
-            ctx.update(event="RESISTANCE_WARNING",veto="UP")
-        elif lower_tests >= 2 and support-tol <= price <= support+tol and close > op:
-            ctx.update(event="SUPPORT_WARNING",veto="DOWN")
-    # Close to settlement, countertrend calls need plausible target crossing.
-    # Use observed recent volatility, not a fixed dollar or seconds cutoff.
-    if ctx["reversal"] and seconds_left is not None and target is not None:
-        seconds = max(0.,float(seconds_left))
-        recent_speed = float(recent["close"].diff().abs().dropna().mean()) / 60.
-        travel = max(recent_speed, float(atr)/60.*.35) * seconds
-        distance = float(price)-float(target)
-        required = max(0.,distance) if ctx["reversal"]=="DOWN" else max(0.,-distance)
-        if seconds <= 0 or required > travel:
-            ctx["reversal"] = None
-            ctx["event"] += "_TARGET_UNREACHABLE"
-    return ctx
-
-
-def _opening_level_gate(df, price, atr, rvol, target=None):
-    """Opening protection based on the SAME previous 20 candles as the chart.
-
-    Block chasing a boundary, not a confirmed counter-direction rejection.
-    A verified break can authorize continuation. This is an opening-entry
-    gate, not a prohibition throughout the entire round.
-    """
-    result = {"blocked": ["UP", "DOWN"], "reason": "LEVEL_DATA_INSUFFICIENT",
-              "support": None, "resistance": None,
-              "break_up": False, "break_down": False}
-    if (df is None or len(df) < 21 or price is None or target is None
-            or not np.isfinite(float(price)) or not np.isfinite(float(target))
-            or not np.isfinite(float(atr)) or float(atr) <= 0):
-        return result
-    ctx = _structure_context(df, float(price), float(atr), rvol)
-    if not ctx.get("available"):
-        return result
-    support, resistance = ctx["support"], ctx["resistance"]
-    width = float(atr) * .65
-    near_support = abs(float(target)-support) <= width
-    near_resistance = abs(float(target)-resistance) <= width
-    blocked = []
-    if near_resistance and not ctx["break_up"]:
-        blocked.append("UP")
-    if near_support and not ctx["break_down"]:
-        blocked.append("DOWN")
-    # When the target is clear, a live approach to the boundary also requires
-    # rejection/breakout evidence before chasing through the level.
-    if abs(float(price)-resistance) <= width and not ctx["break_up"]:
-        blocked.append("UP")
-    if abs(float(price)-support) <= width and not ctx["break_down"]:
-        blocked.append("DOWN")
-    result.update(blocked=list(dict.fromkeys(blocked)),
-                  reason="OPENING_LEVEL_CAUTION" if blocked else "NONE",
-                  support=support, resistance=resistance,
-                  break_up=ctx["break_up"], break_down=ctx["break_down"])
-    return result
-
-
-def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None):
+def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None,
+                                 ut_direction=None):
     one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
     l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
     candle_price=float(l1["close"]); price=float(live_price) if live_price is not None else candle_price
     def direction(row):
-        bull=(row["ema9"]>row["ema21"] and row["macd_hist"]>=0 and row["plus_di"]>=row["minus_di"])
-        bear=(row["ema9"]<row["ema21"] and row["macd_hist"]<=0 and row["minus_di"]>=row["plus_di"])
-        return "UP" if bull else "DOWN" if bear else "NEUTRAL"
-    d3,d5=direction(l3),direction(l5); aligned=d3 if d3==d5 and d3!="NEUTRAL" else "NEUTRAL"
+        bull=(row["macd_hist"]>=0 and row["plus_di"]>=row["minus_di"])
+        bear=(row["macd_hist"]<=0 and row["minus_di"]>=row["plus_di"])
+        if bull == bear:
+            return "NEUTRAL"
+        return "UP" if bull else "DOWN"
+    d3 = direction(l3)
+    d5 = direction(l5)
+    if ((d5 == "UP" and l5["ema9"] <= l5["ema21"])
+            or (d5 == "DOWN" and l5["ema9"] >= l5["ema21"])):
+        d5 = "NEUTRAL"
     atr=float(l1["atr"]) if pd.notna(l1["atr"]) and l1["atr"]>0 else max(price*.0005,1)
     distance=(price-target) if target is not None else None; distance_pct=(distance/target*100) if target else None
     target_atr=(distance/atr) if distance is not None else 0.0
     vwap=float(l1["vwap"]) if pd.notna(l1["vwap"]) else price; vwap_atr=(price-vwap)/atr
+    adx3 = float(l3["adx"]) if pd.notna(l3["adx"]) else 0.0
     adx5=float(l5["adx"]) if pd.notna(l5["adx"]) else 0.0; rsi1=float(l1["rsi"]); rsi3=float(l3["rsi"]); rsi5=float(l5["rsi"])
     rvol=float(l1["vol_ratio"]) if pd.notna(l1["vol_ratio"]) else 1.0
     mom3=float(l1["mom3"]) if pd.notna(l1["mom3"]) else 0.0; mom5=float(l1["mom5"]) if pd.notna(l1["mom5"]) else 0.0; mom15=float(l1["mom15"]) if pd.notna(l1["mom15"]) else 0.0
-    trend_strong=adx5>=20; near_noise=abs(vwap_atr)<0.18 and (distance is None or abs(target_atr)<0.22)
-    impulse = _internal_impulse_context(one, price, atr, mom3, mom5, mom15, rvol)
+    impulse = _internal_impulse_context(one, price, atr, mom3, mom15, rvol)
     # Evaluate all routes for both directions before choosing any candidate.
     flow_side = (whale or {}).get("flow_direction") if isinstance(whale,dict) else None
     flow_context = {"direction":flow_side, "valid":False}
@@ -2696,35 +2440,38 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         flow_context["valid"] = (flow_side in ("UP","DOWN") and
             float(whale.get("buy30") or 0)+float(whale.get("sell30") or 0)>=500_000 and
             float(whale.get("flow_strength") or 0)>=.20)
-    route_input = {"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"adx":adx5,"vwap_atr":vwap_atr,
+    route_input = {"ut_direction":ut_direction,"rsi":rsi1,"rsi3":rsi3,"adx3":adx3,"vwap_atr":vwap_atr,
         "macd1":float(l1["macd_hist"]),"macd3":float(l3["macd_hist"]),"vol_ratio":rvol,
-        "mom3":mom3,"mom5":mom5,"target_atr":target_atr,"distance":distance,
-        "price_ema9_atr":(price-float(l1["ema9"]))/atr,
-        "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
-        "trend3":d3,"trend5":d5,"impulse_internal":impulse,"flow_context_internal":flow_context}
+        "mom3":mom3,"target_atr":target_atr,"distance":distance,
+        "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
     route_view = _entry_route_checks(route_input, seconds_left)
     eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
                 for side in ("UP","DOWN")}
     choices = [side for side in ("UP","DOWN") if eligible[side]]
     candidate = choices[0] if len(choices)==1 else None
-    quality = eligible[candidate][0]["name"] if candidate else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
+    selected = min(eligible[candidate], key=lambda route: bool(route.get("ut_replaced"))) if candidate else None
+    quality = selected["name"] if selected else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
     flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
                     "reason":"FLUJO CORROBORADO" if quality=="FLUJO + IMPULSO" else "CONTEXTO"}
     # Compatibility score: descriptive evidence for existing UI/closing reader; no longer gates entries at +/-4.
-    evidence=(1 if d3=="UP" else -1 if d3=="DOWN" else 0)+(1.5 if d5=="UP" else -1.5 if d5=="DOWN" else 0)+(0.75 if l3["macd_hist"]>0 else -0.75)+(0.75 if l5["plus_di"]>l5["minus_di"] else -0.75)+float(np.clip(target_atr,-2,2))
+    trend_evidence = 2.5 if d3 == "UP" else -2.5 if d3 == "DOWN" else 0
+    macd_evidence = .75 * np.sign(l3["macd_hist"])
+    di_spread = _plan_number(l3["plus_di"] - l3["minus_di"])
+    di_evidence = .75 * np.sign(di_spread or 0.0)
+    evidence = trend_evidence + macd_evidence + di_evidence + float(np.clip(target_atr, -2, 2))
     # Closing support adapts continuously; it is NOT a calibrated win probability.
     if seconds_left is not None and 0 < seconds_left <= 180 and distance is not None:
         weight = .35 + .35 * (180 - seconds_left) / 180
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
-    momentum="ALCISTA" if aligned=="UP" else "BAJISTA" if aligned=="DOWN" else "NEUTRAL"
-    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
+    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
 
 def build_presignal(sig, seconds_left):
     """PRESEÑAL INDEPENDIENTE Y REACTIVA.
 
-    No cambia la señal oficial. Usa la lectura ACTUAL y, a medida que se acerca
+    Usa la lectura ACTUAL y, a medida que se acerca
     el cierre, reduce el peso de señales lentas (3M/5M) y aumenta el peso de la
     posición actual frente al target. Así puede girar UP/DOWN sin quedarse
     pegada a una tendencia vieja.
@@ -2819,7 +2566,6 @@ def build_presignal(sig, seconds_left):
 
     return {"direction":direction, "percent":percent, "bull":bull, "bear":bear}
 
-
 def entry_quality(price, seconds_left):
     if price is None:
         return "PRECIO NO DISPONIBLE", "#94a3b8"
@@ -2835,27 +2581,13 @@ def entry_quality(price, seconds_left):
 # =========================================================
 
 def _retention_assessment(state, signal):
-    """Separate affirmative, opposite and unknown evidence for an active side."""
+    """Use the same evidence families as entry/reversal decisions."""
     side = state.get("active_direction")
-    if side not in ("UP", "DOWN") or not signal or signal.get("data_valid") is False:
+    if side not in ("UP", "DOWN"):
         return 0, 0
-    sign = 1 if side == "UP" else -1
-    support = contrary = 0
-    ema = signal.get("ema")
-    if ema in ("BULL", "BEAR"):
-        if ema == ("BULL" if sign == 1 else "BEAR"):
-            support += 1
-        else:
-            contrary += 1
-    for name in ("mom5", "distance"):
-        value = _plan_number(signal.get(name))
-        if value is None:
-            continue
-        if value * sign > 0:
-            support += 1
-        elif value * sign < 0:
-            contrary += 1
-    return support, contrary
+    families = _direction_evidence(signal)
+    return (sum(v == side for v in families.values()),
+            sum(v != side for v in families.values()))
 
 
 def _retention_supported(state, signal, seconds_left):
@@ -2872,46 +2604,18 @@ def _reset_withdrawal(state):
 
 
 def _review_active_retention(state, signal, seconds_left, now):
-    """Withdraw only after two opposite conditions persist in spaced readings.
+    """Report weakening without silently withdrawing a confirmed direction.
 
-    Neutral/missing evidence never counts as an opposite vote. This helper is
-    only for candidate=None; entry and reversal confirmation are unchanged.
+    Direction changes are handled by the same confirmation path as entries.
     """
     side = state.get("active_direction")
     if side not in ("UP", "DOWN"):
         _reset_withdrawal(state)
         return
     support, contrary = _retention_assessment(state, signal)
-    warning = side + " PERDIENDO FUERZA • REEVALUANDO RESPALDO" if support < 3 else None
-    if contrary < 2:
-        _reset_withdrawal(state)
-        state["retention_warning"] = warning
-        return
-    source = (signal or {}).get("price_source")
-    stamp = now.timestamp()
-    last = state.get("withdraw_last_at")
-    same = (state.get("withdraw_direction") == side and state.get("withdraw_source") == source
-            and last is not None and 0 <= stamp-last <= SIGNAL_CONFIRM_MAX_GAP)
-    if not same:
-        state.update(withdraw_direction=side, withdraw_source=source, withdraw_count=1,
-                     withdraw_since=stamp, withdraw_last_at=stamp)
-    elif stamp-last >= SIGNAL_CONFIRM_INTERVAL:
-        state["withdraw_count"] += 1
-        state["withdraw_last_at"] = stamp
-    state["retention_warning"] = warning
-    if (state["withdraw_count"] >= SIGNAL_CONFIRM_READINGS and
-            stamp-state["withdraw_since"] >= SIGNAL_CONFIRM_INTERVAL*(SIGNAL_CONFIRM_READINGS-1)):
-        state["active_direction"] = None
-        state["active_since"] = None
-        _reset_withdrawal(state)
-
-
-def _update_projection_notice(state, signal, seconds_left):
-    # El motor anterior ya no determina la señal ni sus avisos.
-    state["retention_warning"] = None
-    state["projection_notice"] = None
-    state["notice_projection_side"] = None
-    state["notice_projection_peak"] = None
+    _reset_withdrawal(state)
+    if contrary > support and contrary >= 2:
+        state["retention_warning"] = side + " PERDIENDO FUERZA • REEVALUANDO RESPALDO"
 
 
 def _direction_evidence(signal):
@@ -2919,110 +2623,63 @@ def _direction_evidence(signal):
     if not isinstance(signal, dict) or signal.get("data_valid") is False:
         return {}
     families = {}
-    ema = signal.get("ema")
-    if ema in ("BULL", "BEAR"):
-        families["trend"] = "UP" if ema == "BULL" else "DOWN"
-    # Short and medium trend belong to one family; disagreement abstains.
-    trends = [signal.get(k) for k in ("trend3", "trend5")]
-    trends = [v for v in trends if v in ("UP", "DOWN")]
-    if trends and len(set(trends)) == 1:
-        families["structure"] = trends[0]
+    trend = signal.get("trend3")
+    if trend in ("UP", "DOWN"):
+        families["structure"] = trend
     rsi = _plan_number(signal.get("rsi"))
     if rsi is not None and abs(rsi - 50) >= 3:
         families["oscillator"] = "UP" if rsi > 50 else "DOWN"
-    momentum = [_plan_number(signal.get(k)) for k in ("mom3", "mom5")]
-    momentum = [v for v in momentum if v is not None and v != 0]
-    if momentum and all(v > 0 for v in momentum):
-        families["momentum"] = "UP"
-    elif momentum and all(v < 0 for v in momentum):
-        families["momentum"] = "DOWN"
+    momentum = _plan_number(signal.get("mom3"))
+    if momentum is not None and momentum != 0:
+        families["momentum"] = "UP" if momentum > 0 else "DOWN"
     return families
 
 
-def _direction_consistent(candidate, signal, active=None):
-    """Single policy for entry and reversal, using nonduplicated families.
-
-    Reversal requires stronger consensus than first entry; a transient
-    oscillation cannot override a previously confirmed signal.
-    """
-    if candidate not in ("UP", "DOWN"):
+def _direction_consistent(candidate, signal):
+    """Confirm a qualified route only when the current UT direction agrees."""
+    if candidate not in ("UP", "DOWN") or not signal or signal.get("data_valid") is False:
         return False
-    if not isinstance(signal, dict) or signal.get("data_valid") is False:
-        return False
-    projection = signal.get("round_projection_internal")
-    if isinstance(projection,dict):
-        return (projection.get("valid") is True
-                and projection.get("direction")==candidate
-                and signal.get("entry_route_internal")=="PROYECCIÓN DE RONDA")
-    families = _direction_evidence(signal)
-    if len(families) < 3:
-        return False
-    agree = sum(v == candidate for v in families.values())
-    oppose = len(families) - agree
-    if active in ("UP", "DOWN") and active != candidate:
-        return agree >= 3 and oppose == 0
-    return agree >= 3 and agree > oppose
+    return candidate == signal.get("ut_direction")
 
 
-def _round_opening_crosscheck(state, candidate, signal, now):
-    """Require fresh directional evidence before the first entry of this ticker.
-
-    Old candles remain context, never sufficient evidence for an opening entry.
-    Each live feed has a separate short tape. Later reversals are unrestricted.
-    """
-    if state.get("first_direction") in ("UP", "DOWN"):
-        state["opening_conflict"] = None
-        return candidate
-    def wait(reason):
-        state["opening_conflict"] = reason
-        return None
-    if state.get("opening_gate_revision") != "fresh_first_entry_v1":
-        state.update(opening_gate_revision="fresh_first_entry_v1", opening_live_tapes={})
-    if not signal or signal.get("data_valid") is False:
-        return wait("Esperando datos actuales para la primera señal")
-    price = _plan_number(signal.get("price"))
-    atr = _plan_number(signal.get("atr"))
-    source = signal.get("price_source")
-    if (price is None or price <= 0 or atr is None or atr <= 0
-            or source not in ("COINBASE", "KALSHI LIVE")):
-        return wait("Esperando precio en vivo para la primera señal")
-    stamp = now.timestamp()
-    tapes = state.setdefault("opening_live_tapes", {})
-    tape = tapes.get(source, [])
-    if tape and (stamp < tape[-1][0] or stamp-tape[-1][0] > LIVE_PRICE_MAX_AGE):
-        tape = []
-    tape = [x for x in tape if 0 <= stamp-x[0] <= 30]
-    if not tape or stamp-tape[-1][0] >= SIGNAL_CONFIRM_INTERVAL:
-        tape.append([stamp, price])
-    tapes[source] = tape
-    if candidate not in ("UP", "DOWN"):
-        return wait("Analizando fuerza actual antes de la primera señal")
-    if len(tape) < 3 or tape[-1][0]-tape[0][0] < 6:
-        return wait("Observando movimiento actual antes de la primera señal")
-    prices = [float(x[1]) for x in tape]
-    sign = 1 if candidate == "UP" else -1
-    split = len(prices)//2
-    net = sign*(prices[-1]-prices[0])
-    recent = sign*(prices[-1]-prices[split])
-    travel = sum(abs(y-x) for x,y in zip(prices,prices[1:]))
-    efficiency = net/max(travel, 1e-8)
-    minimum = max(2.0, .10*atr)
-    latest = sign*(prices[-1]-prices[-2])
-    if (net < minimum or recent < .5*minimum or efficiency < .60
-            or latest < -.25*minimum):
-        return wait("Sin fuerza actual suficiente para " + candidate)
+def _round_opening_crosscheck(state, candidate, signal, market, now):
+    """Validate the live price used for this round’s first signal."""
     state["opening_conflict"] = None
+    if state.get("first_direction") in ("UP", "DOWN"):
+        return candidate
+
+    signal = signal or {}
+    market = market or {}
+    price = _plan_number(signal.get("price"))
+    distance = _plan_number(signal.get("distance"))
+    observed = _plan_number(signal.get("price_observed_at"))
+    source = signal.get("price_source")
+    end = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
+    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
+    if not market.get("open_time") and not pd.isna(end):
+        opened = end - pd.Timedelta(minutes=15)
+
+    if (signal.get("data_valid") is False or source not in ("COINBASE", "KALSHI LIVE")
+            or price is None or price <= 0 or distance is None or observed is None or pd.isna(opened) or pd.isna(end)
+            or not opened.timestamp() <= observed < end.timestamp()
+            or not 0 <= now.timestamp() - observed <= SIGNAL_CONFIRM_MAX_GAP):
+        state["opening_conflict"] = "Esperando lecturas en vivo de esta ronda"
+        return None
+
+    if candidate not in ("UP", "DOWN"):
+        state["opening_conflict"] = "Esperando una dirección clara"
+        return None
     return candidate
 
 
 def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
-    """Confirmación compartida por la pantalla y el registrador de fondo.
-
-    La primera señal queda inmutable. Un cambio UP/DOWN posterior también
-    necesita confirmación. Una lectura neutral cancela la candidatura pendiente;
-    la activa se conserva solo si mantiene EMA, mom5 y distancia favorables.
+    """One confirmation path for foreground and background. Neutral readings
+    cancel pending candidates, never erase a confirmed active direction.
     """
-    candidate = _round_opening_crosscheck(state, candidate, signal, now)
+    if candidate in ("UP", "DOWN") and not _direction_consistent(candidate, signal):
+        candidate = None
+    candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
+
     # Recalcular el cierre aquí: las consultas de red pueden agotar el contador.
     closed = seconds_left is not None and seconds_left <= 0
     close_time = (market or {}).get("close_time")
@@ -3041,6 +2698,15 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
             state[key] = None
         state["pending_count"] = 0
         return
+    # La primera señal requiere una lectura actual de la ronda y un reloj válido.
+    if state.get("first_direction") is None and seconds_left is None:
+        state["pending_direction"] = None
+        state["pending_count"] = 0
+        state["pending_since"] = None
+        state["pending_last_at"] = None
+        state["pending_price_source"] = None
+        state["opening_conflict"] = "Esperando el reloj de la ronda"
+        return
     if signal is not None and signal.get("data_valid") is False:
         _reset_withdrawal(state)
         # Una interrupción no demuestra neutralidad ni permite confirmar.
@@ -3052,15 +2718,6 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
             state["active_direction"] = None
             state["active_since"] = None
         return
-    source = signal.get("price_source") if signal else None
-    if source in ("KALSHI LIVE", "COINBASE", "COINBASE CANDLE"):
-        if state.get("pending_count", 0) and state.get("pending_price_source") != source:
-            # Tres lecturas deben pertenecer a una misma referencia de precio.
-            state["pending_direction"] = None
-            state["pending_count"] = 0
-            state["pending_since"] = None
-            state["pending_last_at"] = None
-        state["pending_price_source"] = source
     if candidate not in ("UP", "DOWN"):
         state["pending_direction"] = None
         state["pending_count"] = 0
@@ -3069,7 +2726,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         _review_active_retention(state, signal, seconds_left, now)
         return
 
-    _reset_withdrawal(state)
+    _review_active_retention(state, signal, seconds_left, now)
     if candidate == state.get("active_direction"):
         state["pending_direction"] = None
         state["pending_count"] = 0
@@ -3077,52 +2734,18 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["pending_last_at"] = None
         return
 
-    last = state.get("pending_last_at")
-    if isinstance(last, str):
-        try:
-            last = datetime.fromisoformat(last)
-        except ValueError:
-            last = None
-    since = state.get("pending_since")
-    if isinstance(since, str):
-        try:
-            since = datetime.fromisoformat(since)
-        except ValueError:
-            since = None
-
-    if (last is not None and ((now - last).total_seconds() > SIGNAL_CONFIRM_MAX_GAP
-                              or (now - last).total_seconds() < 0)):
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
-        last = since = None
-    if state.get("pending_direction") != candidate:
-        state["pending_direction"] = candidate
-        state["pending_count"] = 1
-        state["pending_since"] = now.isoformat()
-        state["pending_last_at"] = now.isoformat()
-        return
-
-    if last is None or (now - last).total_seconds() >= SIGNAL_CONFIRM_INTERVAL:
-        state["pending_count"] = int(state.get("pending_count", 0)) + 1
-        state["pending_last_at"] = now.isoformat()
-
-    elapsed = (now - since).total_seconds() if since else 0
-    if (state["pending_count"] >= SIGNAL_CONFIRM_READINGS
-            and elapsed >= SIGNAL_CONFIRM_INTERVAL * (SIGNAL_CONFIRM_READINGS - 1)):
-        state["active_direction"] = candidate
-        state["active_since"] = now
-        if state.get("first_direction") is None:
-            state["first_direction"] = candidate
-            state["first_signal_time"] = now
-            state["first_signal_seconds"] = seconds_left
-            state["first_signal_price"] = (get_yes_ask(market) if candidate == "UP"
-                                           else get_no_ask(market))
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
+    state["active_direction"] = candidate
+    state["active_since"] = now
+    if state.get("first_direction") is None:
+        state["first_direction"] = candidate
+        state["first_signal_time"] = now
+        state["first_signal_seconds"] = seconds_left
+        state["first_signal_price"] = (get_yes_ask(market) if candidate == "UP"
+                                       else get_no_ask(market))
+    state["pending_direction"] = None
+    state["pending_count"] = 0
+    state["pending_since"] = None
+    state["pending_last_at"] = None
 
 
 def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left):
@@ -3184,7 +2807,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
     state["last_score"] = score
     score_change = score - previous_score
 
-    # El cerebro propone; tres lecturas espaciadas confirman la señal.
+    # La señal oficial usa la dirección vigente del indicador.
     candidate = sig.get("candidate")
     if restored_from_disk and candidate not in ("UP", "DOWN"):
         # No se mantiene una señal antigua ante una lectura neutral actual.
@@ -3258,7 +2881,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "continuous_history_presignal_v14"
+BACKGROUND_DATA_REVISION = "continuous_history_ia_shadow_v7_active_market_discovery_recent_support_v1_candle_sources_v2_early_signal_v3_round_movement_ut_vote"
 _BACKGROUND_PRICE_SOURCE = threading.local()
 
 def _background_get_btc_data():
@@ -3392,10 +3015,15 @@ def _background_history_loop(stop_event=None):
                 background_whale = get_coinbase_whale_flow(flow_state)
             except Exception:
                 background_whale = None
-            sig = build_signal(btc_df, target, seconds_left, live_price,
-                               getattr(_BACKGROUND_PRICE_SOURCE, "value", None),
-                               whale=background_whale,round_close_time=market.get("close_time"),
-                               round_ticker=ticker)
+            price_source = getattr(_BACKGROUND_PRICE_SOURCE, "value", None)
+            ut_price = live_price if price_source == "COINBASE" else None
+            if price_source == "KALSHI LIVE":
+                try:
+                    ut_price = get_btc_live_price()
+                except (requests.RequestException, ValueError):
+                    pass
+            sig = build_signal(btc_df, target, seconds_left, live_price, price_source,
+                               whale=background_whale, market=market, ut_live_price=ut_price)
             if stop_event and stop_event.is_set():
                 break
             active_state = _background_update_state(active_state, sig, market, seconds_left)
@@ -3564,206 +3192,115 @@ def micro_reading():
     }
 
 
+def _show_weakness_warning(ticker, active, seconds_left, distance, speed10, weakening, previous):
+    if not weakening or active not in ("UP", "DOWN") or seconds_left is None or seconds_left <= 0:
+        return False, None
+
+    if seconds_left <= 60:
+        if distance is None:
+            return False, None
+        margin = distance if active == "UP" else -distance
+        speed_toward_target = None if speed10 is None else (-speed10 if active == "UP" else speed10)
+        crossed = margin < 0
+        can_reach = speed_toward_target is not None and speed_toward_target > 0 and speed_toward_target * seconds_left >= margin
+        return crossed or can_reach, None
+
+    count = 1
+    if previous and previous[:2] == (ticker, active):
+        previous_seconds, previous_count = previous[2:]
+        if 0 <= previous_seconds - seconds_left <= 10:
+            count = previous_count + (seconds_left < previous_seconds)
+    return count >= 2, (ticker, active, seconds_left, count)
+
+
 def closing_reader(sig, round_signal, seconds_left, micro):
-    """
-    Lector independiente de cierre.
-    - La señal principal v4.6.1 NO se modifica.
-    - En los últimos segundos, tiempo + distancia al target dominan sobre
-      una pequeña contradicción de momentum/microlectura.
-    - Nunca llama "confirmado" a un resultado antes del cierre.
-    """
-    state = round_signal.get("round_state")
-    active_direction = state.get("active_direction") if state else None
+    """Pronóstico independiente UP/DOWN con apoyo derivado de la MISMA decisión.
 
-    if seconds_left is not None and seconds_left <= 0:
-        distance = sig.get("distance")
-        if distance is None or abs(distance) < 1:
-            headline, color = "RONDA FINALIZADA", "#94a3b8"
-        elif distance > 0:
-            headline, color = "RONDA FINALIZADA • UP", "#00dfb5"
-        else:
-            headline, color = "RONDA FINALIZADA • DOWN", "#e64b4b"
+    El cálculo no lee ni cambia el estado de confirmación/retirada del motor.
+    Distancia, tiempo y muestras observadas generan una única puntuación con
+    signo: positivo UP, negativo DOWN. El porcentaje expresa intensidad del
+    apoyo de este modelo heurístico, NO probabilidad calibrada de acierto.
+    """
+    from math import isfinite, sqrt, tanh
+
+    def finite(value):
+        try:
+            result = float(value)
+            return result if isfinite(result) else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    seconds = finite(seconds_left)
+    distance = finite(sig.get("distance"))
+    price = finite(sig.get("price"))
+    if seconds is None or distance is None or price is None or price <= 0:
         return {
-            "percent":100, "headline":headline,
-            "note":"La ronda terminó. Ya no se muestra una predicción de cierre.",
-            "micro":"RONDA CERRADA","color":color,
-            "border":"rgba(148,163,184,.45)",
-            "bg":"linear-gradient(135deg,rgba(30,41,59,.45),rgba(9,23,34,.72))",
+            "percent": 0, "direction": None, "headline": "SIN DATOS",
+            "note": "Faltan precio, target o tiempo de ronda.",
+            "micro": "SIN DATOS", "color": "#94a3b8",
+            "border": "rgba(148,163,184,.45)",
+            "bg": "linear-gradient(135deg,rgba(30,41,59,.45),rgba(9,23,34,.72))",
         }
 
-    if active_direction not in ("UP", "DOWN"):
-        first_direction = state.get("first_direction") if state else None
-        withdrawn = first_direction in ("UP", "DOWN")
+    if seconds <= 0:
         return {
-            "percent": 50,
-            "headline": "SIN SEÑAL ACTIVA" if withdrawn else "ESPERANDO SEÑAL",
-            "note": (f"La señal activa fue retirada. Primera señal de la ronda: {first_direction}. "
-                     "Esperando nueva confirmación." if withdrawn else
-                     "El motor todavía no confirmó una dirección."),
-            "micro": "MICROLECTURA PREPARÁNDOSE",
-            "color": "#38bdf8",
-            "border": "rgba(56,189,248,.45)",
-            "bg": "linear-gradient(135deg,rgba(11,64,91,.30),rgba(9,23,34,.72))",
+            "percent": 0, "direction": None, "headline": "RONDA TERMINADA",
+            "note": "El resultado oficial debe verificarse en Kalshi.",
+            "micro": "RONDA CERRADA", "color": "#94a3b8",
+            "border": "rgba(148,163,184,.45)",
+            "bg": "linear-gradient(135deg,rgba(30,41,59,.45),rgba(9,23,34,.72))",
         }
 
-    distance = sig.get("distance")
-    close_direction = active_direction
-    terminal_override = False
-    terminal_too_close = False
+    # Volatilidad observada en velas de un minuto: no supone que el precio
+    # puede mantener durante minutos la velocidad de sus últimos 5 segundos.
+    atr = finite(sig.get("atr"))
+    if atr is None or atr <= 0:
+        atr = max(price * 0.0005, 1.0)
+    horizon = max(seconds / 60.0, 1.0 / 60.0)
+    price_range = max(atr * sqrt(horizon), 1.0)
 
-    # En cierre extremo, la posición REAL respecto al target manda.
-    # Umbrales deliberadamente conservadores para no llamar un flip por $2-$10.
-    if seconds_left is not None and distance is not None:
-        abs_d = abs(distance)
-        market_side = "UP" if distance > 0 else "DOWN"
+    # La distancia se evalúa contra el movimiento plausible en el tiempo que
+    # resta. Un pequeño retroceso no invalida automáticamente una ventaja amplia.
+    score = 1.65 * (distance / price_range)
+    observed = 0
+    for window, weight in ((5, 0.32), (10, 0.43), (30, 0.25)):
+        movement = finite(micro.get(f"change_{window}s"))
+        if movement is not None:
+            observed += 1
+            # Reescala al tamaño normal de un movimiento en esa ventana.
+            micro_range = max(atr * sqrt(window / 60.0), 1.0)
+            score += weight * tanh(movement / micro_range)
 
-        if seconds_left <= 15:
-            strong_distance = abs_d >= 30
-            too_close = not strong_distance
-        elif seconds_left <= 30:
-            strong_distance = abs_d >= 45
-            too_close = not strong_distance
-        elif seconds_left <= 60:
-            strong_distance = abs_d >= 70
-            too_close = abs_d < 25
-        else:
-            strong_distance = False
-            too_close = False
+    # Slope solo se usa si hay lecturas suficientes; no se interpreta 0.0
+    # (valor por defecto cuando faltan datos) como velocidad real.
+    if observed >= 2:
+        slope = finite(micro.get("slope"))
+        if slope is not None:
+            micro_range = max(atr / sqrt(60.0), 0.15)
+            score += 0.22 * tanh(slope / micro_range)
 
-        if strong_distance:
-            close_direction = market_side
-            terminal_override = True
-        elif too_close and seconds_left <= 30:
-            terminal_too_close = True
+    # Si BTC coincide exactamente con el target, el movimiento observado
+    # decide. Las velas recientes se usan como desempate, nunca la señal activa.
+    if abs(score) < 1e-9:
+        momentum = finite(sig.get("mom3")) or 0.0
+        score = 0.12 * tanh(momentum / 0.10)
+        if abs(score) < 1e-9:
+            score = 0.001 if sig.get("ema") == "BULL" else -0.001
 
-    direction = close_direction
-    base = sig["up_probability"] if direction == "UP" else sig["down_probability"]
-    confidence = float(base)
+    direction = "UP" if score > 0 else "DOWN"
+    # Dirección y apoyo están alineados: jamás DOWN con apoyo menor a 50 %.
+    percent = int(round(50 + 50 * tanh(abs(score) / 1.75)))
 
-    if distance is not None:
-        aligned = distance > 0 if direction == "UP" else distance < 0
-        confidence += 6 if aligned else -9
-
-    aligned_momentum = sig["mom3"] > 0 if direction == "UP" else sig["mom3"] < 0
-    confidence += 3 if aligned_momentum else -5
-
-    if round_signal.get("reversal") and not terminal_override:
-        confidence -= 12
-
-    micro_text = "MICROLECTURA REUNIENDO DATOS"
-    strong_contradiction = False
-
-    if micro.get("ready"):
-        wanted = 1 if direction == "UP" else -1
-        c10 = micro["change_10s"] * wanted
-        c30 = micro["change_30s"] * wanted
-        slope = micro["slope"] * wanted
-        ratio = micro["up_ratio"] if direction == "UP" else 1 - micro["up_ratio"]
-
-        micro_score = 0
-        micro_score += 6 if c10 > 8 else (3 if c10 > 2 else (-7 if c10 < -8 else (-4 if c10 < -2 else 0)))
-        micro_score += 7 if c30 > 15 else (4 if c30 > 5 else (-9 if c30 < -15 else (-5 if c30 < -5 else 0)))
-        micro_score += 4 if slope > 0.45 else (-5 if slope < -0.45 else 0)
-        micro_score += 4 if ratio >= 0.62 else (-5 if ratio <= 0.38 else 0)
-
-        # La microlectura pesa menos cuando quedan segundos y la distancia es amplia.
-        weight = 1.0
-        if seconds_left is not None:
-            if seconds_left <= 30:
-                weight = 0.45 if terminal_override else 1.20
-            elif seconds_left <= 60:
-                weight = 0.70 if terminal_override else 1.35
-            elif seconds_left <= 120:
-                weight = 1.35
-            elif seconds_left <= 180:
-                weight = 1.20
-
-        confidence += float(np.clip(micro_score * weight, -28, 20))
-        strong_contradiction = (c10 < -5 and c30 < -10)
-
-        # Solo limitar por contradicción si tiempo/distancia NO hacen el cierre dominante.
-        if strong_contradiction and not terminal_override:
-            confidence = min(confidence, 69)
-
-        micro_text = (
-            f"MICRO {micro['pressure']} • "
-            f"10s {micro['change_10s']:+.1f} • "
-            f"30s {micro['change_30s']:+.1f}"
-        )
-
-    if seconds_left is not None and seconds_left <= 180:
-        confidence += 2
-
-    # Refuerzo específico de tiempo + distancia.
-    if terminal_override and distance is not None:
-        abs_d = abs(distance)
-        if seconds_left <= 15:
-            confidence = max(confidence, 90 if abs_d >= 75 else 82)
-        elif seconds_left <= 30:
-            confidence = max(confidence, 86 if abs_d >= 100 else 78)
-        elif seconds_left <= 60:
-            confidence = max(confidence, 80 if abs_d >= 120 else 74)
-
-    confidence = int(round(np.clip(confidence, 5, 95)))
-
-    if terminal_too_close:
-        # En los últimos segundos NO lo llama simplemente "disputado":
-        # muestra qué lado del target está ganando AHORA y la distancia exacta.
-        # La confianza se mantiene moderada porque una diferencia pequeña aún puede cruzarse.
-        if distance == 0:
-            confidence = 50
-            headline = "PRECIO EN EL TARGET"
-            note = f"Quedan {seconds_left}s y el precio está en el target, sin margen a favor de una dirección."
-        else:
-            market_side = "UP" if distance > 0 else "DOWN"
-            confidence = int(np.clip(confidence, 52, 64))
-            headline = f"POSICIÓN ACTUAL {market_side}"
-            note = (
-                f"Quedan {seconds_left}s y BTC está ${abs(distance):,.0f} "
-                f"{'arriba' if distance > 0 else 'abajo'} del target. "
-                "El margen es pequeño; no se muestra un apoyo direccional."
-            )
-    elif terminal_override:
-        headline = f"CIERRE MUY FAVORECIDO PARA {direction}"
-        note = (
-            f"Quedan {seconds_left}s y BTC está ${abs(distance):,.0f} "
-            f"{'arriba' if distance > 0 else 'abajo'} del target."
-        )
-    elif round_signal.get("reversal"):
-        headline = "SEÑAL PERDIENDO FUERZA"
-        note = round_signal.get("reversal_text") or "Posible cambio de dirección."
-    elif strong_contradiction:
-        headline = f"{direction} PERDIENDO FUERZA"
-        note = "La presión live de 10s y 30s va contra la señal activa."
-    elif confidence >= 75:
-        headline = ("APOYO FUERTE AL CIERRE UP" if direction == "UP"
-                    else "APOYO FUERTE AL CIERRE DOWN")
-        note = "Índice de apoyo basado en momentum, volatilidad, presión y distancia. No es una probabilidad de acierto."
-    elif confidence >= 60:
-        headline = f"VENTAJA MODERADA PARA {direction}"
-        note = "La dirección sigue activa, pero la presión inmediata aún puede cambiar."
-    else:
-        headline = f"CIERRE {direction} SIN VENTAJA CLARA"
-        note = "La microlectura no confirma con fuerza la dirección."
-
-    if direction == "UP":
-        color = "#00dfb5"
-        border = "rgba(0,223,181,.48)"
-        bg = "linear-gradient(135deg,rgba(4,86,43,.46),rgba(7,36,25,.78))"
-    else:
-        color = "#e64b4b"
-        border = "rgba(230,75,75,.48)"
-        bg = "linear-gradient(135deg,rgba(102,20,31,.48),rgba(43,10,17,.80))"
-
+    color = "#00dfb5" if direction == "UP" else "#e64b4b"
+    border = "rgba(0,223,181,.48)" if direction == "UP" else "rgba(230,75,75,.48)"
+    bg = ("linear-gradient(135deg,rgba(4,86,43,.46),rgba(7,36,25,.78))"
+          if direction == "UP" else
+          "linear-gradient(135deg,rgba(102,20,31,.48),rgba(43,10,17,.80))")
     return {
-        "percent": 0 if terminal_too_close else confidence,
-        "direction": None if terminal_too_close else direction,
-        "headline": headline,
-        "note": note,
-        "micro": micro_text,
-        "color": color,
-        "border": border,
-        "bg": bg,
+        "percent": percent, "direction": direction,
+        "headline": direction, "note": "",
+        "micro": "LECTURAS DISPONIBLES" if observed else "SIN MICROLECTURA",
+        "color": color, "border": border, "bg": bg,
     }
 
 
@@ -3990,26 +3527,8 @@ def get_coinbase_order_book():
     if buy + sell <= 0:
         raise ValueError("Sin liquidez")
     imbalance = (buy - sell) / (buy + sell)
-    # Display-only: aggregate the ACTUAL Coinbase book into price buckets.
-    # No historical orders or liquidations are invented; the signal is unaffected.
-    midpoint = (float(bids[0][0]) + float(asks[0][0])) / 2
-    step = max(1.0, round(midpoint * .00015))
-    visual_bins = {}
-    for side_rows in (bids, asks):
-        for row in side_rows:
-            try:
-                p, q = float(row[0]), float(row[1])
-                if not (np.isfinite(p) and np.isfinite(q) and p > 0 and q > 0
-                        and abs(p-midpoint) <= midpoint*.012):
-                    continue
-                bucket = round(p / step) * step
-                visual_bins[bucket] = visual_bins.get(bucket, 0.0) + p*q
-            except (IndexError, ValueError, TypeError):
-                continue
-    levels = [[float(p), float(value/p)] for p,value in sorted(visual_bins.items()) if p > 0]
     return {"direction": "UP" if imbalance >= .15 else "DOWN" if imbalance <= -.15 else None,
-            "imbalance": imbalance, "reliable": True, "levels": levels,
-            "depth_stamp": time.time()}
+            "imbalance": imbalance, "reliable": True}
 
 
 def get_order_flow_advisory(whale):
@@ -4136,7 +3655,7 @@ import html as _nh
 
 @st.cache_data(ttl=10, show_spinner=False)
 def _neon_chart_history(timeframe):
-    granularity = {"15m": 900, "1h": 3600, "4h": 3600, "1D": 86400}[timeframe]
+    granularity = {"15m": 900, "1h": 3600, "4h": 3600}[timeframe]
     response = requests.get(
         "https://api.exchange.coinbase.com/products/BTC-USD/candles",
         params={"granularity": granularity}, timeout=8,
@@ -4151,34 +3670,136 @@ def _neon_chart_history(timeframe):
     return frame.sort_values("time").drop_duplicates("time")
 
 
-@st.cache_data(ttl=10, show_spinner=False)
-def _chart_btc_history():
-    # Independent chart feed: reject a frozen recent window, not genuine dojis.
-    errors = []
-    for source in ("COINBASE", "KRAKEN"):
-        try:
-            frame = _fetch_btc_candle_source(source, datetime.now(timezone.utc))
-            recent = frame.tail(30)
-            if float(recent["high"].max()) <= float(recent["low"].min()):
-                raise ValueError("Últimas 30 velas sin movimiento")
-            return frame
-        except Exception as exc:
-            errors.append(source + ": " + str(exc))
-    raise ValueError(" | ".join(errors))
+def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
+    """UT Bot Alerts by QuantNomad, using regular candles and Wilder's ATR."""
+    ranges = []
+    markers = []
+    previous_close = None
+    atr = None
+    stop = None
+    for candle in candles.itertuples(index=False):
+        close = float(candle.close)
+        high = float(candle.high)
+        low = float(candle.low)
+        true_range = high - low
+        if previous_close is not None:
+            true_range = max(true_range, abs(high - previous_close), abs(low - previous_close))
+        prior_close, previous_close = previous_close, close
+
+        if atr is None:
+            ranges.append(true_range)
+            if len(ranges) < atr_period:
+                continue
+            atr = sum(ranges) / atr_period
+        else:
+            atr += (true_range - atr) / atr_period
+        gap = sensitivity * atr
+        prior_stop = stop
+        reference = 0.0 if prior_stop is None else prior_stop
+        if close > reference and prior_close is not None and prior_close > reference:
+            stop = max(reference, close - gap)
+        elif close < reference and prior_close is not None and prior_close < reference:
+            stop = min(reference, close + gap)
+        else:
+            stop = close - gap if close > reference else close + gap
+
+        if prior_stop is None:
+            continue
+        if prior_close <= prior_stop and close > stop:
+            markers.append({"time": int(candle.time.timestamp()), "direction": "UP"})
+        elif prior_close >= prior_stop and close < stop:
+            markers.append({"time": int(candle.time.timestamp()), "direction": "DOWN"})
+    return markers
 
 
-def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None, order_book=None):
-    intervals = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1D": 1440}
-    minutes = intervals[timeframe]
-    frame = df.copy().sort_values("time").drop_duplicates("time")
-    frame["time"] = pd.to_datetime(frame["time"], utc=True)
-    if timeframe in ("3m", "5m", "4h"):
-        frame = frame.set_index("time").resample(f"{minutes}min").agg(
-            {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
-        ).dropna().reset_index()
+def _round_ut_direction(df, live_price, market):
+    market = market or {}
+    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
+    closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
+    if not market.get("open_time") and not pd.isna(closed):
+        opened = closed - pd.Timedelta(minutes=15)
     now = pd.Timestamp.now(tz="UTC")
-    bucket = now.floor(f"{minutes}min")
+    if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
+        return None
+    bucket = now.floor("min")
+    frame = (df.loc[df["time"] <= bucket, ["time", "close", "high", "low"]]
+             .sort_values("time").drop_duplicates("time").reset_index(drop=True))
+    if frame.empty:
+        return None
+    idx = frame.index[-1]
+    if live_price is not None and frame.at[idx, "time"] == bucket:
+        frame.at[idx, "close"] = live_price
+        frame.at[idx, "high"] = max(frame.at[idx, "high"], live_price)
+        frame.at[idx, "low"] = min(frame.at[idx, "low"], live_price)
+    # The latest UT direction carries across market rounds until the UT flips.
+    markers = _chart_ut_markers(frame)
+    return markers[-1]["direction"] if markers else None
+
+
+def _chart_last_trade_age(frame, now):
+    traded = frame.loc[pd.to_numeric(frame["volume"], errors="coerce").gt(0), "time"]
+    if traded.empty:
+        return None
+    latest = pd.to_datetime(traded, utc=True, errors="coerce").max()
+    return max(0.0, (now - latest).total_seconds()) if pd.notna(latest) else None
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _neon_kraken_backup():
+    try:
+        return _fetch_btc_candle_source("KRAKEN", datetime.now(timezone.utc))
+    except Exception:
+        return None
+
+
+def _neon_minute_history(primary):
+    now = pd.Timestamp.now(tz="UTC")
+    age = _chart_last_trade_age(primary, now)
+    if (age is not None and age <= 120) or primary.attrs.get("candle_source") == "KRAKEN":
+        return primary
+    backup = _neon_kraken_backup()
+    if backup is not None:
+        backup_age = _chart_last_trade_age(backup, now)
+        if backup_age is not None and backup_age <= 120:
+            return backup
+    return primary
+
+
+def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
+    intervals = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240}
+    now = pd.Timestamp.now(tz="UTC")
     price = float(live_price) if live_price is not None else None
+    chart_trade_age = None
+    if timeframe == "30s":
+        snapshot, lock, _ = _chart_30s_feed()
+        with lock:
+            trades = snapshot["candles"]
+        frame = _observed_chart_frame(trades, CHART_INTERVAL_30S, now)
+        if trades:
+            chart_trade_age = max(0, now.timestamp() - trades[max(trades)]["last"][0])
+    else:
+        minutes = intervals[timeframe]
+        frame = df.copy().sort_values("time").drop_duplicates("time")
+        frame["time"] = pd.to_datetime(frame["time"], utc=True)
+        # Skip empty price buckets before calculating the chart-only indicators.
+        # A flat candle with trades is valid and stays in the series.
+        prices = frame[["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
+        volume = pd.to_numeric(frame["volume"], errors="coerce")
+        empty_bucket = volume.eq(0) & prices.eq(prices["close"], axis=0).all(axis=1)
+        frame = frame.loc[~empty_bucket].copy()
+        if timeframe in ("1m", "3m", "5m"):
+            chart_trade_age = _chart_last_trade_age(frame, now)
+        if timeframe in ("3m", "5m", "4h"):
+            frame = frame.set_index("time").resample(f"{minutes}min").agg(
+                {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+            ).dropna().reset_index()
+        if (price is not None and df.attrs.get("candle_source", "COINBASE") == "COINBASE"
+                and len(frame) and frame.iloc[-1]["time"] == now.floor(f"{minutes}min")):
+            idx = frame.index[-1]
+            frame.loc[idx, "close"] = price
+            frame.loc[idx, "high"] = max(float(frame.loc[idx, "high"]), price)
+            frame.loc[idx, "low"] = min(float(frame.loc[idx, "low"]), price)
+    reversal_markers = _chart_ut_markers(frame)
     close = frame["close"].astype(float)
     frame["ema9"] = close.ewm(span=9, adjust=False).mean()
     frame["ema21"] = close.ewm(span=21, adjust=False).mean()
@@ -4194,8 +3815,6 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
     vol = frame["volume"].astype(float)
     frame["vwap"] = (typical*vol).groupby(day).cumsum()/vol.groupby(day).cumsum().replace(0, np.nan)
     frame = frame.tail(180).reset_index(drop=True)
-    if len(frame) < 2 or not (frame["high"] > frame["low"]).any():
-        raise ValueError("Historial de velas vacío o sin rango real")
     rows = []
     for _, row in frame.iterrows():
         item = {k: (float(row[k]) if pd.notna(row[k]) and np.isfinite(float(row[k])) else None)
@@ -4208,13 +3827,6 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
     buy = sum(float(r["notional"]) for r in recent if r["side"] == "COMPRA")
     sell = sum(float(r["notional"]) for r in recent if r["side"] == "VENTA")
     threshold = 10000
-    mascot_events = [r for r in recent if r["notional"] >= threshold]
-    mascot_last = max(mascot_events, key=lambda r: (float(r["t"]), str(r.get("id",""))), default=None)
-    mascot_event = None if mascot_last is None else {
-        "id": str(mascot_last.get("id") or mascot_last["t"]),
-        "side": "UP" if mascot_last["side"] == "COMPRA" else "DOWN",
-        "t": float(mascot_last["t"]),
-    }
     buys = sum(r["side"] == "COMPRA" and r["notional"] >= threshold for r in recent)
     sells = sum(r["side"] == "VENTA" and r["notional"] >= threshold for r in recent)
     last10 = sum(r["notional"] for r in recent if stamp-r["t"] <= 10)
@@ -4227,7 +3839,10 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
     recent_levels = rows[-21:-1]
     support = min((r["low"] for r in recent_levels), default=None)
     resistance = max((r["high"] for r in recent_levels), default=None)
-    return {"rows": rows, "candle_source": df.attrs.get("candle_source", "COINBASE"), "timeframe": timeframe, "price": price or latest,
+    if rows:
+        reversal_markers = [mark for mark in reversal_markers if mark["time"] >= rows[0]["t"]]
+    return {"rows": rows, "reversal_markers": reversal_markers,
+            "candle_source": "COINBASE" if timeframe == "30s" else df.attrs.get("candle_source", "COINBASE"), "timeframe": timeframe, "price": price or latest,
             "target": float(target) if target is not None else None,
             "signal": active if active in ("UP", "DOWN") else "ESPERANDO",
             "up": float(sig.get("up_probability", 50)),
@@ -4237,13 +3852,13 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
                      "buys": buys, "sells": sells, "direction": direction,
                      "strength": "ALTA" if imbalance >= .6 else "MEDIA" if imbalance >= .3 else "BAJA",
                      "activity": activity, "threshold": threshold},
-            "depth": (order_book or {}).get("levels", []), "depth_stamp": (order_book or {}).get("depth_stamp"), "mascot_event": mascot_event, "mascot_stamp": stamp, "mascot_live": bool(price is not None and np.isfinite(price)),
             "mom3": sig.get("mom3"), "mom5": sig.get("mom5"), "mom15": sig.get("mom15"),
             "updated": now.strftime("%H:%M:%S UTC"),
-            "age": max(0, stamp-rows[-1]["t"]) if rows else None}
+            "age": (chart_trade_age if timeframe in ("30s", "1m", "3m", "5m")
+                    else max(0, stamp-rows[-1]["t"]) if rows else None)}
 
-def render_neon_chart(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None, order_book=None):
-    payload = _neon_payload(df, live_price, target, active, timeframe, sig, whale, market, round_df, order_book)
+def render_neon_chart(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
+    payload = _neon_payload(df, live_price, target, active, timeframe, sig, whale, market, round_df)
     return _NEON_HTML.replace("__PAYLOAD__", json.dumps(payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c"))
 
 _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -4319,11 +3934,10 @@ _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name
 /* Colores de señales, alertas, barras y números intactos. */
 
 /* TradingView Lightweight Charts: gestures managed by the native library */
-#canvas{height:510px!important;position:relative!important;overflow:hidden!important;touch-action:none!important;-webkit-user-select:none!important;user-select:none!important}
+#canvas{height:420px!important;position:relative!important;overflow:hidden!important;touch-action:none!important;-webkit-user-select:none!important;user-select:none!important}
 #canvas canvas{touch-action:none!important}
 #rsi-pane{position:relative;overflow:hidden}
-@media(max-width:480px){#canvas{height:440px!important}}
-
+@media(max-width:480px){#canvas{height:375px!important}}
 </style>
 <section class="panel">
 <!-- Panel BTC/USD y tarjetas visuales retirados. Se conservan los nodos que usa el JavaScript para actualizar datos. -->
@@ -4338,12 +3952,21 @@ _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name
 <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
 <script>
 let D=__PAYLOAD__; const $=id=>document.getElementById(id), fmt=(v,n=2)=>v==null?'—':Number(v).toLocaleString('en-US',{minimumFractionDigits:n,maximumFractionDigits:n}), usd=v=>v==null?'—':'$'+fmt(v), compact=v=>v==null?'—':v>=1e6?'$'+(v/1e6).toFixed(2)+'M':v>=1000?'$'+(v/1000).toFixed(0)+'K':'$'+fmt(v,0);
-let saved={};try{saved=JSON.parse(localStorage.getItem('btc-neon-panel-v2')||'{}')}catch(e){}
+let saved={};try{saved=JSON.parse(localStorage.getItem('btc-neon-panel-v1')||'{}')}catch(e){}
 let toggles=Object.assign({ema9:true,ema21:true,vwap:true,volume:true,rsi:true,},saved.toggles),visible=saved.visible||32,offset=saved.offset||0,pricePan=Number.isFinite(saved.pricePan)?saved.pricePan:0;
-function persist(){try{localStorage.setItem('btc-neon-panel-v2',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
+function persist(){try{localStorage.setItem('btc-neon-panel-v1',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
 for(const name of ['whale','momentum']){$(name).open=!!saved[name];$(name).addEventListener('toggle',persist)}
+let lastChartUpdate=performance.now();
+function refreshChartAge(){
+ const maxAge={'30s':35,'1m':120,'3m':120,'5m':120}[D.timeframe];
+ const elapsed=(performance.now()-lastChartUpdate)/1000;
+ const chartState=!D.rows.length?'CARGANDO VELAS':
+   maxAge&&(D.age==null||D.age+elapsed>maxAge)?'VELAS ATRASADAS':'VELAS REALES';
+ $('viewtf').textContent=D.timeframe+' · '+chartState+(D.candle_source==='KRAKEN'?' · KRAKEN':'');
+}
 function refreshLabels(){
-$('subtitle').textContent=D.timeframe.toUpperCase()+' · '+(D.candle_source||'COINBASE')+' · BTC SIGNAL';$('price').textContent=usd(D.price);$('live').textContent=D.price==null?'● SIN COTIZACIÓN':'● PRECIO RECIBIDO';$('model').textContent=fmt(D.signal==='UP'?D.up:D.signal==='DOWN'?D.down:Math.max(D.up,D.down),1)+'%';$('status').textContent=D.rows.length?'DATOS RECIBIDOS':'SIN VELAS';$('updated').textContent='Actualizado '+D.updated;$('viewtf').textContent=D.timeframe+' · VELAS REALES';
+refreshChartAge();
+$('subtitle').textContent=D.timeframe.toUpperCase()+' · '+(D.candle_source||'COINBASE')+' · BTC SIGNAL';$('price').textContent=usd(D.price);$('live').textContent=D.price==null?'● SIN COTIZACIÓN':'● PRECIO RECIBIDO';$('model').textContent=fmt(D.signal==='UP'?D.up:D.signal==='DOWN'?D.down:Math.max(D.up,D.down),1)+'%';$('status').textContent=D.rows.length?'DATOS RECIBIDOS':'SIN VELAS';$('updated').textContent='Actualizado '+D.updated;
 const F=D.flow,total=F.buy+F.sell,known=F.ok;
 $('watch').textContent=!known?'SIN DATOS DE FLUJO':total===0?'ESPERANDO OPERACIONES':F.direction==='NEUTRAL'?'FLUJO EQUILIBRADO':'WATCH '+F.direction;
 for(const [id,value] of [['buy',F.buy],['sell',F.sell],['buytotal',F.buy],['selltotal',F.sell]])$(id).textContent=known?compact(value):'—';
@@ -4354,13 +3977,53 @@ $('momrows').replaceChildren();
 for(const key of ['mom3','mom5','mom15']){const v=D[key],box=document.createElement('div');box.className='metric';box.innerHTML='<small>'+key.slice(3)+' MINUTOS</small><b class="'+(v>=0?'green':'red')+'">'+(v==null?'—':(v>0?'+':'')+fmt(v,2)+'%')+'</b>';$('momrows').append(box)}
 }
 refreshLabels();
-const colors={ema9:'#b94acb',ema21:'#49bfd1',vwap:'#6261ff',volume:'#00d7b0',rsi:'#a84bc4'};
+const colors={ema9:'#f000ff',ema21:'#00eaff',vwap:'#6261ff',volume:'#00d7b0',rsi:'#f000ff'};
 for(const [key,label] of Object.entries({ema9:'EMA9',ema21:'EMA21',vwap:'VWAP',volume:'VOLUME',rsi:'RSI'})){const b=document.createElement('button');b.style.setProperty('--c',colors[key]);b.dataset.key=key;b.onclick=()=>{toggles[key]=!toggles[key];persist();draw()};$('toggles').append(b);b.dataset.label=label}
 // The original custom SVG/pointer engine has been fully replaced by TradingView Lightweight Charts.
 // The surrounding cards, signals, toolbars, Python payload and market calculations remain unchanged.
 let lwChart=null, candleSeries=null, volumeSeries=null, overlays={}, levelLines=[], rsiChart=null, rsiSeries=null;
-let applyingData=false, syncing=false, lastChartTime=null, lastChartTF=null;
-const candleOptions={upColor:'#20e59b',downColor:'#ff465b',borderUpColor:'#20e59b',borderDownColor:'#ff465b',wickUpColor:'#31c998',wickDownColor:'#e65066',wickVisible:true,borderVisible:true};
+let applyingData=false, syncing=false;
+let displayedCandles=[], displayedTail=null, candleFrame=0;
+const liveRightOffset=2;
+const candleFields=['open','high','low','close'];
+const sameCandle=(a,b)=>a.time===b.time&&candleFields.every(key=>a[key]===b[key]);
+
+function updateCandles(candles, preserve){
+ const previous=displayedCandles;
+ const last=candles[candles.length-1];
+ const previousLast=previous[previous.length-1];
+ const sameBar=preserve&&previousLast?.time===last.time;
+ const appendOnly=preserve&&previous.length>0&&previous.length<=candles.length&&
+  previous.slice(0,-1).every((bar,index)=>sameCandle(bar,candles[index]))&&
+  previousLast.time===candles[previous.length-1].time;
+ if(sameBar&&appendOnly&&sameCandle(previousLast,last))return;
+ if(candleFrame)cancelAnimationFrame(candleFrame);
+ candleFrame=0;
+ const start=sameBar&&appendOnly?displayedTail:null;
+ displayedCandles=candles;
+ if(!appendOnly){
+  candleSeries.setData(candles);
+ }else if(!sameBar){
+  for(const bar of candles.slice(previous.length-1))candleSeries.update(bar);
+ }
+ if(!start||sameCandle(start,last)||window.matchMedia('(prefers-reduced-motion: reduce)').matches){
+  if(sameBar&&appendOnly)candleSeries.update(last);
+  displayedTail=last;
+  return;
+ }
+ const started=performance.now();
+ const animate=now=>{
+  const progress=Math.min(1,(now-started)/300);
+  const weight=progress*(2-progress);
+  const candle={time:last.time};
+  for(const key of candleFields)candle[key]=start[key]+(last[key]-start[key])*weight;
+  displayedTail=progress===1?last:candle;
+  candleSeries.update(displayedTail);
+  candleFrame=progress<1?requestAnimationFrame(animate):0;
+ };
+ candleFrame=requestAnimationFrame(animate);
+}
+const candleOptions={upColor:'#00dfb5',downColor:'#e64b4b',borderUpColor:'#00dfb5',borderDownColor:'#e64b4b',wickUpColor:'#00dfb5',wickDownColor:'#e64b4b'};
 function chartRows(data){return (data.rows||[]).filter(r=>Number.isFinite(r.t)&&[r.open,r.high,r.low,r.close].every(Number.isFinite))
  .map(r=>({time:r.t,open:r.open,high:r.high,low:r.low,close:r.close}));}
 function seriesRows(key){return (D.rows||[]).filter(r=>Number.isFinite(r.t)&&Number.isFinite(r[key]))
@@ -4376,23 +4039,23 @@ function initChart(){
  const L=window.LightweightCharts;
  lwChart=L.createChart($('canvas'),{
   width:$('canvas').clientWidth,height:$('canvas').clientHeight,
-  layout:{background:{type:L.ColorType.Solid,color:'#080d20'},textColor:'#b9c8d9',fontFamily:'Inter,system-ui,sans-serif',fontSize:11},
-  grid:{vertLines:{color:'#1b2138'},horzLines:{color:'#1b2138'}},
-  rightPriceScale:{autoScale:true,borderColor:'#34546c',scaleMargins:{top:.12,bottom:.17}},
-  timeScale:{borderColor:'#34546c',rightOffset:6,barSpacing:10,minBarSpacing:3,timeVisible:true,secondsVisible:false,fixLeftEdge:false,fixRightEdge:false},
+  layout:{background:{type:L.ColorType.Solid,color:'#06121a'},textColor:'#b9c8d9',fontFamily:'Inter,system-ui,sans-serif',fontSize:11},
+  grid:{vertLines:{color:'#142b3a'},horzLines:{color:'#142b3a'}},
+  rightPriceScale:{borderColor:'#34546c',scaleMargins:{top:.12,bottom:.17}},
+  timeScale:{borderColor:'#34546c',rightOffset:liveRightOffset,barSpacing:11,minBarSpacing:3,timeVisible:true,secondsVisible:D.timeframe==='30s',fixLeftEdge:false,fixRightEdge:false,shiftVisibleRangeOnNewBar:false},
   crosshair:{mode:L.CrosshairMode.Normal,vertLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'},horzLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'}},
   kineticScroll:{touch:true,mouse:true},
   handleScroll:{mouseWheel:true,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:true},
   handleScale:{axisPressedMouseMove:{time:true,price:true},mouseWheel:true,pinch:true,axisDoubleClickReset:true}
  });
  candleSeries=lwChart.addCandlestickSeries({...candleOptions,priceFormat:{type:'price',precision:2,minMove:.01},lastValueVisible:true,priceLineVisible:true});
- for(const k of ['ema9','ema21','vwap'])overlays[k]=lwChart.addLineSeries({color:colors[k],lineWidth:2,autoscaleInfoProvider:()=>null,visible:!!toggles[k],lastValueVisible:false,priceLineVisible:false,...(k==='vwap'?{lineStyle:L.LineStyle.Dashed}:{})});
+ for(const k of ['ema9','ema21','vwap'])overlays[k]=lwChart.addLineSeries({color:colors[k],lineWidth:2,visible:!!toggles[k],lastValueVisible:false,priceLineVisible:false,...(k==='vwap'?{lineStyle:L.LineStyle.Dashed}:{})});
  volumeSeries=lwChart.addHistogramSeries({priceScaleId:'',visible:!!toggles.volume,priceLineVisible:false,lastValueVisible:false});
  volumeSeries.priceScale().applyOptions({scaleMargins:{top:.82,bottom:0}});
  rsiChart=L.createChart($('rsi-pane'),{
   width:$('rsi-pane').clientWidth,height:110,
-  layout:{background:{type:L.ColorType.Solid,color:'#080d20'},textColor:'#b9c8d9',fontSize:10},
-  grid:{vertLines:{color:'#1b2138'},horzLines:{color:'#1b2138'}},
+  layout:{background:{type:L.ColorType.Solid,color:'#06121a'},textColor:'#b9c8d9',fontSize:10},
+  grid:{vertLines:{color:'#142b3a'},horzLines:{color:'#142b3a'}},
   rightPriceScale:{borderColor:'#34546c'},timeScale:{visible:false,borderColor:'#34546c'},
   handleScroll:false,handleScale:false,crosshair:{mode:L.CrosshairMode.Normal}
  });
@@ -4422,13 +4085,27 @@ function persistView(){
 function redrawData(preserve=true){
  refreshToggles();if(!initChart())return;
  applyingData=true;
- let oldRange=preserve?lwChart.timeScale().getVisibleLogicalRange():null;
+ const scale=lwChart.timeScale();
+ const oldRange=preserve?scale.getVisibleLogicalRange():null;
+ const oldCandles=displayedCandles;
  const newC=chartRows(D),newN=newC.length;
- const previousIndex=lastChartTime===null?-1:newC.findIndex(r=>r.time===lastChartTime);
- const advance=lastChartTF===D.timeframe&&previousIndex>=0?Math.max(0,newN-1-previousIndex):0;
- const follow=oldRange&&oldRange.to>=newN-1-advance;
- if(!newN){applyingData=false;return;}
- candleSeries.setData(newC);
+ if(!newN){
+  if(candleFrame)cancelAnimationFrame(candleFrame);
+  candleFrame=0;displayedCandles=[];displayedTail=null;
+  candleSeries.setData([]);candleSeries.setMarkers([]);
+  for(const series of [...Object.values(overlays),volumeSeries,rsiSeries])series.setData([]);
+  for(const line of levelLines)candleSeries.removePriceLine(line);
+  levelLines=[];applyingData=false;
+  return;
+ }
+ const oldLast=oldCandles[oldCandles.length-1];
+ const following=oldRange&&oldLast&&oldRange.to>=oldCandles.length-1-.75;
+ updateCandles(newC,preserve);
+ candleSeries.setMarkers((D.reversal_markers||[]).map(mark => {
+  const up=mark.direction==='UP';
+  return {time:mark.time,position:up?'belowBar':'aboveBar',
+          shape:up?'arrowUp':'arrowDown',color:up?'#38eac3':'#ff7777',size:1.6};
+ }));
  for(const k of ['ema9','ema21','vwap']){overlays[k].setData(seriesRows(k));overlays[k].applyOptions({visible:!!toggles[k]});}
  volumeSeries.setData((D.rows||[]).filter(r=>Number.isFinite(r.t)&&Number.isFinite(r.volume)).map(r=>({time:r.t,value:r.volume,color:r.close>=r.open?'#00dfb573':'#e64b4b73'})));
  volumeSeries.applyOptions({visible:!!toggles.volume});
@@ -4439,463 +4116,39 @@ function redrawData(preserve=true){
   if(Number.isFinite(value))levelLines.push(candleSeries.createPriceLine({price:value,color,lineWidth:1,lineStyle:LightweightCharts.LineStyle.Dashed,axisLabelVisible:true,title:label}));
  }
  try{
-  if(oldRange&&preserve&&lastChartTF===D.timeframe&&oldRange.from<newN-1&&oldRange.to>0){
-   // Preserve the user's camera even when a new candle arrives.
-   // Move one logical bar if old range was already anchored to the live edge.
-   lwChart.timeScale().setVisibleLogicalRange({from:oldRange.from+(follow?advance:0),to:oldRange.to+(follow?advance:0)});
-  }else if(saved.visible&&saved.offset<newN-1){
-   lwChart.timeScale().setVisibleLogicalRange({from:Math.max(0,newN-saved.visible-saved.offset),to:newN-1-saved.offset+(saved.offset===0?5.5:0)});
+  if(oldRange&&preserve){
+   let shift=0;
+   if(oldLast&&newC[newN-1].time>oldLast.time&&following){
+    scale.setVisibleLogicalRange(oldRange);
+    scale.scrollToPosition(liveRightOffset, !matchMedia('(prefers-reduced-motion: reduce)').matches);
+    applyingData=false;
+    return;
+   }else if(oldLast){
+    // When the oldest bar drops off, preserve visible timestamps in history.
+    const reference=oldCandles[Math.min(oldCandles.length-1,Math.max(0,Math.round(oldRange.from)))];
+    const newIndex=newC.findIndex(bar=>bar.time===reference.time);
+    if(newIndex>=0)shift=newIndex-oldCandles.indexOf(reference);
+    else if(!following&&newC[0].time>reference.time)shift=-oldRange.from;
+   }
+   const current=scale.getVisibleLogicalRange();
+   const from=oldRange.from+shift,to=oldRange.to+shift;
+   if(!current||Math.abs(current.from-from)>.001||Math.abs(current.to-to)>.001)
+    scale.setVisibleLogicalRange({from,to});
   }else{
-   // Show recent candles at a readable size, with only two future candle spaces.
-   const count=Math.min(35,newN);
-   lwChart.timeScale().setVisibleLogicalRange({from:newN-count-0.5,to:newN+5.5});
+   const savedOffset=Math.max(0,Number(offset)||0);
+   const count=Math.min(visible,newN);
+   const to=newN-1+(savedOffset?-savedOffset:liveRightOffset);
+   scale.setVisibleLogicalRange({from:to-count,to});
   }
  }catch(_) {lwChart.timeScale().fitContent()}
- lastChartTime=newC.at(-1).time;lastChartTF=D.timeframe;
  applyingData=false;
- try{jcGuardian.observe(D)}catch(_){}
 }
-
-// Self-contained articulated 3-D mascot renderer. No external graphics dependency.
-function createJC3D(){
- const S=Math.sin,C=Math.cos,PI=Math.PI;
- const I=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
- function mul(a,b){const m=new Array(16);for(let j=0;j<4;j++)for(let i=0;i<4;i++)m[j*4+i]=a[i]*b[j*4]+a[4+i]*b[j*4+1]+a[8+i]*b[j*4+2]+a[12+i]*b[j*4+3];return m}
- const tr=(x,y,z)=>[1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1];
- const sc=(x,y,z)=>[x,0,0,0,0,y,0,0,0,0,z,0,0,0,0,1];
- const rx=a=>[1,0,0,0,0,C(a),S(a),0,0,-S(a),C(a),0,0,0,0,1];
- const ry=a=>[C(a),0,-S(a),0,0,1,0,0,S(a),0,C(a),0,0,0,0,1];
- const rz=a=>[C(a),S(a),0,0,-S(a),C(a),0,0,0,0,1,0,0,0,0,1];
- const at=(p,...xs)=>xs.reduce((m,x)=>mul(m,x),p);
- const transform=(m,x,y,z,w=1)=>[m[0]*x+m[4]*y+m[8]*z+m[12]*w,m[1]*x+m[5]*y+m[9]*z+m[13]*w,m[2]*x+m[6]*y+m[10]*z+m[14]*w,m[3]*x+m[7]*y+m[11]*z+m[15]*w];
- function cross(a,b){return[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]}
- const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2],norm=a=>{const k=Math.hypot(...a)||1;return a.map(v=>v/k)};
- const sub=(a,b)=>a.map((v,i)=>v-b[i]);
- function look(eye,center){const z=norm(sub(eye,center)),x=norm(cross([0,1,0],z)),y=cross(z,x);return[x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,-dot(x,eye),-dot(y,eye),-dot(z,eye),1]}
- const perspective=(fov,aspect,n,f)=>{const k=1/Math.tan(fov/2);return[k/aspect,0,0,0,0,k,0,0,0,0,(f+n)/(n-f),-1,0,0,2*f*n/(n-f),0]};
- function normalMatrix(m){const a=[m[0],m[1],m[2]],b=[m[4],m[5],m[6]],c=[m[8],m[9],m[10]],d=dot(a,cross(b,c))||1;return [...cross(b,c).map(x=>x/d),...cross(c,a).map(x=>x/d),...cross(a,b).map(x=>x/d)]}
- function applyN(a,x,y,z){return norm([a[0]*x+a[3]*y+a[6]*z,a[1]*x+a[4]*y+a[7]*z,a[2]*x+a[5]*y+a[8]*z])}
- function mesh(u,v,fn){
-  const p=[],n=[],idx=[];
-  for(let j=0;j<=v;j++)for(let i=0;i<=u;i++){const q=fn(i/u,j/v);p.push(...q.p);n.push(...q.n)}
-  for(let j=0;j<v;j++)for(let i=0;i<u;i++){const a=j*(u+1)+i,b=a+1,c=a+u+1,d=c+1;idx.push(a,b,c,b,d,c)}
-  return{p,n,idx,u,v,fn};
- }
- const sphere=mesh(28,18,(u,v)=>{const a=u*2*PI,b=v*PI,x=S(b)*C(a),y=C(b),z=S(b)*S(a);return{p:[x,y,z],n:[x,y,z]}});
- // A cloth-like tapered cowl, with a sculpted soft peak, cheek folds and a deep hood opening.
- const hoodFront=a=>{
-  const top=Math.max(0,S(a)),bottom=Math.max(0,-S(a));
-  const x=Math.sign(C(a))*Math.pow(Math.abs(C(a)),.83),y=Math.sign(S(a))*Math.pow(Math.abs(S(a)),.83);
-  return[.568*x*(1+.11*bottom),.452*y+.083*Math.pow(top,5)-.018*bottom,
-         .348+.047*top-.044*bottom];
- };
- function normalFrom(fn,u,v){
-  const e=.0003,a=fn(u+e,v),b=fn(u-e,v),c=fn(u,Math.min(1,v+e)),d=fn(u,Math.max(0,v-e));
-  return norm(cross(sub(c,d),sub(a,b)));
- }
- const hoodShape=(u,v)=>{
-  const a=u*PI*2,front=hoodFront(a),theta=.86+(PI-.86)*v,q=S(theta)/S(.86);
-  const top=Math.max(0,S(a)),bottom=Math.max(0,-S(a)),t=S(PI*v);
-  const pleat=1+.036*S(a*5+v*6)*t+.032*C(a*9-v*5)*t*bottom;
-  return[front[0]*q*pleat,
-         front[1]*q+.117*t*top**3-.036*t*bottom,
-         .57*C(theta)+(front[2]-.57*C(.86))*(1-v)-.075*t];
- };
- const hood=mesh(52,28,(u,v)=>{const p=hoodShape(u,v),n=normalFrom(hoodShape,u,v);return{p,n:dot(p,n)<0?n.map(x=>-x):n}});
- // Soft raised seam follows the non-circular shape of the fabric opening.
- const seam=(u,v)=>{
-  const a=u*PI*2,b=v*PI*2,f=hoodFront(a),n=norm([C(a),S(a),0]);
-  return{p:[f[0]+.029*C(b)*n[0],f[1]+.029*C(b)*n[1],f[2]+.032*S(b)],n:[C(b)*n[0],C(b)*n[1],S(b)]};
- };
- const rim=mesh(52,12,seam);
- const torus=mesh(36,10,(u,v)=>{const a=u*2*PI,b=v*2*PI,r=1+.085*C(b);return{p:[r*C(a),r*S(a),.085*S(b)],n:[C(b)*C(a),C(b)*S(a),S(b)]}});
- const coat=mesh(36,16,(u,v)=>{
-  const a=u*2*PI,t=v,rad=.64+.39*(1-t)+.11*S(t*PI);
-  const fold=1+.095*C(a*6)*Math.pow(1-t,2);
-  return{p:[rad*fold*C(a),t-.5,rad*fold*S(a)],n:norm([C(a),.30,S(a)])}
- });
- const robeFlap=mesh(18,16,(u,v)=>{
-  const a=(u-.5)*PI*.7,w=.10+.105*v;return{p:[w*S(a)+.105*v,.07-.41*v,.105-.027*v+.035*C(a*5)*v],n:norm([.25*S(a),.18,1])};
- });
- const cape=mesh(36,18,(u,v)=>{
-  const a=(u-.5)*PI*1.34,t=v,w=.30+.26*t,fold=.055*C(a*7+1.1*t)*t;
-  return{p:[(w+fold)*S(a),.17-.67*t+.075*C(a*5)*t*t,-.21-.14*t+.09*C(a*4)*t+fold],n:norm([.66*S(a),.24,-1])}
- });
- // Sculpted, double-sided curved metal scythe. Its geometry is attached to the hand.
- const bez=(a,b,c,d,t)=>a*(1-t)**3+3*b*t*(1-t)**2+3*c*t*t*(1-t)+d*t**3;
- function bladePoint(u,v,face){
-  const x=bez(-.035,.18,.44,.59,u);
-  const upper=bez(.255,.18,.22,.46,u),lower=bez(.095,-.015,.045,.46,u);
-  return[x,lower+(upper-lower)*v,face*(.014+.030*S(PI*v)*S(PI*u))];
- }
- const bladeFront=mesh(36,8,(u,v)=>({p:bladePoint(u,v,1),n:norm([-.11*S(u*PI),-.42*C(v*PI),1])}));
- const bladeBack=mesh(36,8,(u,v)=>({p:bladePoint(u,v,-1),n:norm([-.11*S(u*PI),-.42*C(v*PI),-1])}));
- const bladeEdge=mesh(36,5,(u,v)=>{
-  const p=bladePoint(u,.80+.20*v,1);p[2]+=.004;return{p,n:norm([-.18,.65,1])}
- });
- const bladeSpine=mesh(36,5,(u,v)=>{
-  const p=bladePoint(u,.16*v,1);p[2]+=.006;return{p,n:norm([.02,-.58,1])}
- });
- const shaftMesh=mesh(18,4,(u,v)=>{const a=u*2*PI;return{p:[C(a),v-.5,S(a)],n:[C(a),0,S(a)]}});
- const P={
-  hood:{c:[.34,.24,.57],spec:1.42,power:44,emit:0},
-  hoodrim:{c:[.48,.33,.74],spec:1.18,power:58,emit:0},
-  inner:{c:[.13,.09,.25],spec:.35,power:20,emit:0},
-  glass:{c:[.012,.021,.042],spec:1.18,power:92,emit:0},
-  graphite:{c:[.07,.083,.15],spec:.72,power:38,emit:0},
-  violet:{c:[.24,.19,.43],spec:.75,power:38,emit:0},
-  silver:{c:[.58,.62,.76],spec:.90,power:70,emit:0},
-  gold:{c:[.86,.58,.22],spec:.95,power:55,emit:0},
-  cloth:{c:[.19,.105,.36],spec:.61,power:24,emit:0},
-  shaft:{c:[.28,.105,.052],spec:.58,power:22,emit:0},
-  blade:{c:[.97,.40,.035],spec:1.26,power:38,emit:.04},
-  edge:{c:[1,.79,.27],spec:1.4,power:65,emit:.12},
-  pupil:{c:[.015,.055,.085],spec:.40,power:40,emit:0},
-  sole:{c:[.065,.05,.12],spec:.3,power:18,emit:0}
- };
- const eyeMat=side=>({c:side==='DOWN'?[1,.16,.26]:side==='TARGET'?[1,.73,.18]:side==='UP'?[.02,.93,1]:[.02,.90,1],spec:.3,power:20,emit:.8});
- const glowWhite={c:[.88,1,1],spec:.25,power:30,emit:.9};
- const canvas=document.createElement('canvas');canvas.width=canvas.height=256;let softCanvas=null;
- let gl=null;try{gl=canvas.getContext('webgl',{alpha:true,antialias:true,premultipliedAlpha:false,preserveDrawingBuffer:true})}catch(_){}
- // Software fallback renders the exact same scene, not a static image.
- let soft=null;if(!gl){softCanvas=canvas;soft=canvas.getContext('2d')}
- const V=look([0,1.38,5.25],[0,1.03,0]),Proj=perspective(.54,1,.1,30),VP=mul(Proj,V);
- let program=null,attrib=null,uniform=null;
- function shader(type,src){const sh=gl.createShader(type);gl.shaderSource(sh,src);gl.compileShader(sh);if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(sh));return sh}
- if(gl){
-  try{
-   const vs=shader(gl.VERTEX_SHADER,'attribute vec3 aP;attribute vec3 aN;uniform mat4 uMVP;uniform mat3 uN;uniform mat4 uM;varying vec3 n;varying vec3 p;void main(){gl_Position=uMVP*vec4(aP,1.);n=normalize(uN*aN);p=(uM*vec4(aP,1.)).xyz;}');
-   const fs=shader(gl.FRAGMENT_SHADER,'precision mediump float;varying vec3 n;varying vec3 p;uniform vec3 col;uniform float spec;uniform float powr;uniform float em;void main(){vec3 N=normalize(n);vec3 L=normalize(vec3(-.65,.9,.8));vec3 L2=normalize(vec3(.8,.3,-.5));vec3 V=normalize(vec3(0.,1.38,5.25)-p);float dif=max(dot(N,L),0.);float fill=max(dot(N,L2),0.);float rim=pow(1.-max(dot(N,V),0.),2.6);float hi=pow(max(dot(normalize(L+V),N),0.),powr)*spec;float hi2=pow(max(dot(normalize(L2+V),N),0.),22.)*spec*.45;vec3 c=col*(.54+dif*.69+fill*.24)+vec3(.70,.79,1.)*rim*.22+vec3(1.,.94,.86)*hi*.95+vec3(.54,.62,1.)*hi2+col*em;gl_FragColor=vec4(clamp(c,0.,1.),1.);}');
-   program=gl.createProgram();gl.attachShader(program,vs);gl.attachShader(program,fs);gl.linkProgram(program);if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));
-   gl.useProgram(program);attrib={p:gl.getAttribLocation(program,'aP'),n:gl.getAttribLocation(program,'aN')};uniform={};
-   for(const key of ['uMVP','uM','uN','col','spec','powr','em'])uniform[key]=gl.getUniformLocation(program,key);
-   gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.disable(gl.CULL_FACE);
-  }catch(_){program=null}
- }
- // Buffers are created once per geometry. All joints are animated by matrices.
- function buffer(geom){
-  if(geom.buf)return geom.buf;
-  const pb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,pb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(geom.p),gl.STATIC_DRAW);
-  const nb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,nb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(geom.n),gl.STATIC_DRAW);
-  const ib=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(geom.idx),gl.STATIC_DRAW);
-  return geom.buf={pb,nb,ib};
- }
- const commands=[];
- const add=(geom,parent,xyz,size,mat,...rots)=>{const m=at(parent,tr(...xyz),...rots,sc(...size));commands.push({geom,m,mat});return m};
- const ball=(p,xyz,size,mat,...rot)=>add(sphere,p,xyz,size,mat,...rot);
- function drawGL(){
-  gl.viewport(0,0,256,256);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.useProgram(program);
-  for(const {geom,m,mat} of commands){
-   const b=buffer(geom);gl.bindBuffer(gl.ARRAY_BUFFER,b.pb);gl.enableVertexAttribArray(attrib.p);gl.vertexAttribPointer(attrib.p,3,gl.FLOAT,false,0,0);
-   gl.bindBuffer(gl.ARRAY_BUFFER,b.nb);gl.enableVertexAttribArray(attrib.n);gl.vertexAttribPointer(attrib.n,3,gl.FLOAT,false,0,0);
-   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,b.ib);gl.uniformMatrix4fv(uniform.uMVP,false,new Float32Array(mul(VP,m)));gl.uniformMatrix4fv(uniform.uM,false,new Float32Array(m));gl.uniformMatrix3fv(uniform.uN,false,new Float32Array(normalMatrix(m)));
-   gl.uniform3fv(uniform.col,mat.c);gl.uniform1f(uniform.spec,mat.spec);gl.uniform1f(uniform.powr,mat.power);gl.uniform1f(uniform.em,mat.emit);gl.drawElements(gl.TRIANGLES,geom.idx.length,gl.UNSIGNED_SHORT,0);
-  }gl.flush();
- }
- function drawSoftware(){
-  if(!soft){softCanvas=document.createElement('canvas');softCanvas.width=softCanvas.height=256;soft=softCanvas.getContext('2d')}
-  if(!soft)return;
-  const all=[],L=norm([-.65,.9,.8]),L2=norm([.8,.3,-.5]);
-  for(const {geom:full,m,mat} of commands){
-   const geom=full.coarse||(full.coarse=mesh(Math.max(10,Math.floor(full.u/2)),Math.max(6,Math.floor(full.v/2)),full.fn));
-   const mm=mul(VP,m),nm=normalMatrix(m),v=[];
-   for(let i=0;i<geom.p.length;i+=3){
-    const p=transform(mm,geom.p[i],geom.p[i+1],geom.p[i+2]),n=applyN(nm,geom.n[i],geom.n[i+1],geom.n[i+2]);
-    const vx=transform(m,geom.p[i],geom.p[i+1],geom.p[i+2]),view=norm(sub([0,1.38,5.25],vx));
-    const diff=Math.max(0,dot(n,L)),fill=Math.max(0,dot(n,L2)),rim=Math.pow(1-Math.max(0,dot(n,view)),2.6);
-    const hi=Math.pow(Math.max(0,dot(norm([L[0]+view[0],L[1]+view[1],L[2]+view[2]]),n)),mat.power)*mat.spec;
-    const rgb=mat.c.map((c,j)=>Math.min(255,Math.round(255*(c*(.54+.69*diff+.24*fill+mat.emit)+[.70,.79,1][j]*rim*.22+hi*.95))));
-    v.push({x:(p[0]/p[3]+1)*128,y:(1-p[1]/p[3])*128,z:p[2]/p[3],rgb,front:dot(n,view)});
-   }
-   for(let i=0;i<geom.idx.length;i+=3){const a=v[geom.idx[i]],b=v[geom.idx[i+1]],c=v[geom.idx[i+2]],area=(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);if(Math.abs(area)<.03||a.front+b.front+c.front<-.12)continue;all.push({a,b,c,z:(a.z+b.z+c.z)/3})}
-  }
-  all.sort((a,b)=>b.z-a.z);soft.clearRect(0,0,256,256);
-  for(const {a,b,c} of all){const rgb=a.rgb.map((v,i)=>Math.round((v+b.rgb[i]+c.rgb[i])/3));soft.fillStyle='rgb('+rgb.join(',')+')';soft.strokeStyle=soft.fillStyle;soft.lineWidth=.4;soft.beginPath();soft.moveTo(a.x,a.y);soft.lineTo(b.x,b.y);soft.lineTo(c.x,c.y);soft.closePath();soft.fill();soft.stroke()}
- }
- function project(m,point){const a=transform(mul(VP,m),...point);return[(a[0]/a[3]+1)/2,(1-a[1]/a[3])/2]}
- function render({time,yaw=0,gait=0,walk=0,aim=0,charge=0,side='IDLE',lookYaw=0,pitch=0}){
-  commands.length=0;const wave=S(gait),opp=C(gait),blinkPhase=time%4600;const blink=blinkPhase<140?(.12+.88*Math.abs(blinkPhase-70)/70):1;
-  const bounce=walk*.070*Math.abs(S(gait))+.014*S(time*.004);const root=at(I(),tr(0,bounce,0),ry(yaw),rz(-walk*.035*opp));
-  const torso=at(root,tr(0,.78,0),rz(.055*S(gait)*walk),rx(-.09*walk+charge*.15),sc(1.10,1,1.05));
-  // Cloth mantle with metallic neck clasp and chest plate.
-  add(coat,torso,[0,-.105,-.04],[.36,.47,.28],P.cloth);ball(torso,[0,.045,.02],[.293,.235,.23],P.violet);
-  ball(torso,[0,.03,.216],[.222,.195,.069],P.silver,rx(.08));
-  ball(torso,[0,-.10,.232],[.16,.073,.06],P.hoodrim);
-  add(cape,torso,[0,.04,-.02],[1,1,1],P.cloth,rx(.10+walk*.09*S(gait)));
-  ball(torso,[0,-.13,.12],[.23,.15,.13],P.violet);
-  ball(torso,[.075,.16,.26],[.055,.043,.025],P.gold,rz(-.3));ball(torso,[.075,.16,.282],[.024,.023,.010],eyeMat(side));
-  ball(torso,[0,-.02,-.17],[.31,.29,.12],P.cloth,rx(.15));
-  for(const side of [-1,1]){const flap=at(torso,tr(side*.205,-.14,.05),sc(side,1,1),rz(.02+.09*walk*S(gait+side)));add(robeFlap,flap,[0,0,0],[1,1,1],P.cloth);}
-  // Hips and two separately articulated legs.
-  for(const s of [-1,1]){
-   const k=s*wave*walk;const leg=at(root,tr(s*.171,.49,0),rx(.68*k),rz(s*.075));
-   ball(leg,[0,-.105,0],[.104,.16,.10],P.graphite);
-   const knee=at(leg,tr(0,-.21,0),rx(Math.max(0,-k)*.71));
-   ball(knee,[0,0,0],[.105,.10,.105],P.silver);
-   ball(knee,[0,-.12,0],[.105,.14,.10],P.violet);
-   const foot=at(knee,tr(0,-.225,0),rx(-.32*k));
-   ball(foot,[0,.012,.063],[.157,.104,.213],P.graphite);
-   ball(foot,[0,-.036,.068],[.166,.041,.218],P.sole);
-   ball(foot,[0,.045,.136],[.117,.071,.123],P.hoodrim);
-   ball(foot,[0,.011,.211],[.12,.038,.047],P.silver);
-  }
-  // Jointed arms: arm swing, observed-level pointing, distinct hands.
-  for(const s of [-1,1]){
-   const swing=s===-1?-.20*walk*wave:-s*wave*.72*walk;
-   const a=at(torso,tr(s*.31,.15,.035),rz(s*(.14+.12*aim)),rx(swing-(s===1?aim*.85:charge*.20)));
-   ball(a,[0,0,0],[.114,.125,.12],P.hoodrim);ball(a,[0,-.12,0],[.091,.15,.091],P.violet);
-   const el=at(a,tr(0,-.22,0),rx(-.15-aim*(s===1?.57:.12)-charge*.32));
-   ball(el,[0,0,0],[.086,.086,.086],P.silver);
-   ball(el,[0,-.105,.01],[.082,.12,.084],P.graphite);ball(el,[0,-.215,.022],[.095,.096,.086],P.violet);
-   ball(el,[s*.055,-.20,.085],[.047,.07,.046],P.silver);
-   if(s===-1){
-    // Shaft passes through the grip. The blade sweeps forward during a market reaction.
-    // Interpolated carry/guard pose stays attached throughout every step.
-    const swingAngle=.10-.43*aim-.20*charge+.06*S(gait)*walk;
-    const tool=at(el,tr(0,-.216,.079),rx(.22+aim*.34),rz(swingAngle),ry(.12+.16*aim));
-    add(shaftMesh,tool,[0,-.115,0],[.030,.79,.030],P.shaft);
-    ball(tool,[0,-.506,0],[.041,.059,.041],P.gold);
-    add(shaftMesh,tool,[0,.249,0],[.046,.102,.046],P.gold);
-    for(const gy of [-.16,-.10,-.04,.10,.16])add(shaftMesh,tool,[0,gy,0],[.035,.025,.035],P.graphite);
-    const metal=at(tool,tr(0,.01,.062),ry(aim*1.0),sc(-1,1,1));
-    add(bladeBack,metal,[0,0,0],[1,1,1],P.blade);
-    add(bladeFront,metal,[0,0,0],[1,1,1],P.blade);
-    add(bladeEdge,metal,[0,0,0],[1,1,1],P.edge);
-    add(bladeSpine,metal,[0,0,0],[1,1,1],P.edge);
-   }
-  }
-  
-  // Independent head: a tapered hood and glossy visor with a soft cloth-like lip.
-  const head=at(root,tr(0,1.405,0),ry(lookYaw),rx(pitch+charge*.11),rz(S(time*.0017)*.028*(1-walk)),sc(1.065,.985,1));
-  add(hood,head,[0,0,-.025],[1,1,1],P.hood);
-  add(rim,head,[0,0,-.022],[1,1,1],P.hoodrim);
-  // Deep black face cavity; do not add a circular metallic helmet ring.
-  ball(head,[0,-.016,.255],[.537,.419,.173],P.inner);
-  ball(head,[0,-.018,.327],[.502,.374,.214],P.glass);
-  // Draping cheek panels, asymmetric seam clasp and a discreet turquoise hood mark.
-  for(const s of [-1,1]){
-   ball(head,[s*.46,-.285,.155],[.102,.159,.12],P.cloth,rz(-s*.36));
-   ball(head,[s*.482,-.27,.262],[.029,.088,.035],P.hoodrim,rz(-s*.32));
-  }
-  ball(head,[-.305,.298,.376],[.026,.069,.017],P.gold,rz(-.40));
-  ball(head,[-.304,.300,.395],[.009,.031,.008],eyeMat('IDLE'),rz(-.40));
-  const eyes=eyeMat(side);
-  for(const s of [-1,1]){
-   const x=s*.205;
-   ball(head,[x,-.013,.511],[.147,.141*blink,.035],P.inner);
-   ball(head,[x,-.013,.535],[.119,.116*blink,.028],eyes);
-   ball(head,[x,-.013,.559],[.047,.048*blink,.010],P.pupil);
-   ball(head,[x-.038,.025*blink,.57],[.019,.019*blink,.008],glowWhite);
-  }
-  // Small reflective mouth/sensor below eyes, separate from the visor.
-  ball(head,[0,-.184,.507],[.025,.013,.010],P.graphite);
-  const gpu=!!(gl&&program&&!gl.isContextLost());if(gpu)drawGL();else drawSoftware();
-  return{canvas:gpu?canvas:softCanvas,eye:project(head,[yaw+lookYaw>=0?.205:-.205,-.013,.568]),eyes:[project(head,[-.205,-.013,.568]),project(head,[.205,-.013,.568])],feet:project(root,[0,0,.05]),gpu};
- }
- return{render,ready:true,fast:()=>!!(gl&&program&&!gl.isContextLost())};
-}
-
-// Native candle-series primitive. The actor is a true 3D articulated model.
-// Only chart presentation changes; no new market calculation or trade rule.
-const jcGuardian=(()=>{
- const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
- const reduced=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches||false;
- let market=null,receipt=0,actor=null,model=null,modelAt=0,requestPaint=null,raf=0,lastFrame=0;
- let attached=false,observer=null,visible=true,previous=null,tf=null,lastTrade=null;
- let position=.17,patrol=.67,nextWalk=0,yaw=0,head=0,pitch=0,walk=0,gait=0;
- let effect=null,fire=null,lastPaint=null;
- const median=arr=>{const s=arr.filter(Number.isFinite).sort((a,b)=>a-b);return s.length?s[Math.floor(s.length/2)]:0;};
- // Use the same three existing prices that the chart actually displays.
- const levels=d=>[['support',d.support],['resistance',d.resistance],['target',d.target]].filter(([,p])=>Number.isFinite(p));
- function hitLevel(d,c,prev){
-  if(!prev)return null;
-  const same=prev.t===c.t;
-  const a=prev.price,b=c.close;
-  const found=levels(d).filter(([key,p])=>{
-   if(!Number.isFinite(prev[key])||Math.abs(prev[key]-p)>.005)return false;
-   const crossed=(a<p&&b>=p)||(a>p&&b<=p);
-   const newHigh=c.high>=p&&(same?prev.high<p:c.open<p);
-   const newLow=c.low<=p&&(same?prev.low>p:c.open>p);
-   return crossed||newHigh||newLow;
-  });
-  // Prefer the newly crossed level closest to the active candle's price.
-  found.sort((a,b)=>Math.abs(a[1]-c.close)-Math.abs(b[1]-c.close));
-  return found[0]||null;
- }
- function trigger(now,c,side,kind,level=null){
-  if(reduced)return;
-  const priority={impulse:1,trade:2,level:3};
-  if(effect&&now-effect.start<1700&&priority[kind]<=priority[effect.kind])return;
-  effect={start:now,t:c.t,side,kind,level};
- }
- function observe(d){
-  const now=performance.now(),rows=d.rows||[],c=rows.at(-1);
-  if(tf!==d.timeframe){tf=d.timeframe;position=.17;patrol=.67;nextWalk=now+2200;previous=null;effect=null;fire=null;lastTrade=null;}
-  market=d;receipt=now;
-  if(c&&d.mascot_live&&Number.isFinite(d.price)&&[c.close,c.open,c.high,c.low].every(Number.isFinite)){
-   const sample=rows.slice(-26,-1);
-   const typicalRange=median(sample.map(r=>r.high-r.low));
-   const typicalBody=median(sample.map(r=>Math.abs(r.close-r.open)));
-   const typicalVol=median(sample.map(r=>r.volume));
-   const side=c.close>=c.open?1:-1,body=Math.abs(c.close-c.open);
-   const delta=previous?c.close-previous.price:0;
-   const newCandle=!!previous&&previous.t!==c.t;
-   if(newCandle){effect=null;fire=null;}
-   const strongBody=body>=Math.max(typicalBody*1.65,typicalRange*.66,d.price*.000025);
-   const volumeBurst=typicalVol>0&&c.volume>typicalVol*1.4&&body>typicalBody;
-   const quickMove=!!previous&&Math.abs(delta)>=Math.max(typicalRange*.20,d.price*.000025);
-   const growing=!!previous&&(newCandle||body>previous.body+Math.max(typicalRange*.09,d.price*.00001));
-   const impulse=quickMove||(growing&&((strongBody&&!previous.strong)||volumeBurst));
-   const e=d.mascot_event,age=d.mascot_stamp-e?.t;
-   const freshTrade=!!(d.flow?.ok&&e&&e.id!==lastTrade&&age>=0&&age<12);
-   if(freshTrade)lastTrade=e.id;
-   const level=hitLevel(d,c,previous);
-   const direction=quickMove?Math.sign(delta):side;
-   // Do not restart effects on identical chart data or on an old, unchanged large candle.
-   if(impulse){
-    fire={t:c.t,side:direction,until:now+1800,intensity:clamp(Math.max(body,Math.abs(delta))/Math.max(typicalRange,1),.45,1.65)};
-    trigger(now,c,direction,'impulse');
-   }
-   if(freshTrade){
-    const sign=e.side==='UP'?1:-1;
-    trigger(now,c,sign,'trade');
-    if(!fire||fire.until<now)fire={t:c.t,side:sign,until:now+1700,intensity:.8};
-   }
-   if(level){
-    const sign=level[0]==='support'?-1:level[0]==='resistance'?1:direction;
-    trigger(now,c,sign,'level',{key:level[0],price:level[1]});
-    fire={t:c.t,side:direction,until:now+1900,intensity:1.1};
-   }
-   previous={t:c.t,price:c.close,high:c.high,low:c.low,body,strong:strongBody,support:d.support,resistance:d.resistance,target:d.target};
-  }else{previous=null;effect=null;fire=null;}
-  if(!installed()&&typeof candleSeries?.attachPrimitive==='function')candleSeries.attachPrimitive(primitive);
-  if(requestPaint)requestPaint();
- }
- function installed(){return attached}
- function pump(){
-  if(raf)return;
-  const frame=now=>{
-   raf=0;if(!requestPaint)return;raf=requestAnimationFrame(frame);
-   if(!visible||document.hidden)return;
-   if(now-lastFrame<(reduced?200:(actor?.fast()?30:85)))return;
-   lastFrame=now;requestPaint();
-  };raf=requestAnimationFrame(frame);
- }
- function marketCoords(W,H){
-  const d=market,c=d?.rows?.at(-1);
-  if(!c)return null;
-  const ts=lwChart.timeScale(),x=ts.timeToCoordinate(c.t),r=ts.getVisibleLogicalRange();
-  if(!r||!Number.isFinite(x)||x<0||x>W||r.to<d.rows.length-1)return null;
-  return{c,x,ts};
- }
- function electric(g,ax,ay,bx,by,t,alpha){
-  const dx=bx-ax,dy=by-ay,length=Math.hypot(dx,dy);if(length<8)return;
-  const nx=-dy/length,ny=dx/length,steps=Math.max(6,Math.ceil(length/12));
-  function stroke(branch,color,width,blur){
-   g.shadowColor='#a887ff';g.shadowBlur=blur;g.strokeStyle=color;g.lineWidth=width;g.beginPath();g.moveTo(ax,ay);
-   for(let i=1;i<steps;i++){const u=i/steps,noise=(Math.sin(i*8.13+t*.045+branch*1.7)+.3*Math.cos(i*3.4-t*.061))*Math.sin(u*Math.PI)*(branch?9:5);
-    g.lineTo(ax+dx*u+nx*noise,ay+dy*u+ny*noise);}
-   g.lineTo(bx,by);g.stroke();
-  }
-  g.save();g.globalAlpha=alpha;g.lineCap='round';stroke(0,'#7f4eff',7,15);stroke(1,'#c3a7ff',1,7);stroke(0,'#e1e9ff',1.6,5);
-  g.shadowBlur=13;g.strokeStyle='#c7b0ff';g.lineWidth=1;for(let i=0;i<2;i++){const r=3+((t+i*210)%420)/420*16;g.beginPath();g.arc(bx,by,r,0,Math.PI*2);g.stroke();}
-  g.restore();
- }
- function flames(g,x,y,now,side,intensity,alpha=1){
-  if(reduced)return;
-  const h=22+intensity*17,w=7+intensity*4;
-  const hot=side>0?'90,255,201':'255,116,47',edge=side>0?'20,229,155':'255,70,91';
-  g.save();g.globalAlpha=alpha;g.globalCompositeOperation='lighter';
-  const glow=g.createRadialGradient(x,y-h*.22,0,x,y-h*.22,h*.75);
-  glow.addColorStop(0,'rgba('+hot+',.58)');glow.addColorStop(.4,'rgba('+edge+',.26)');glow.addColorStop(1,'transparent');
-  g.fillStyle=glow;g.fillRect(x-h,y-h*1.2,h*2,h*2);
-  // Multiple tapered moving tongues, rooted exactly on the live candle.
-  for(let i=0;i<5;i++){
-   const phase=now*.012+i*2.03,dx=(i-2)*w*.30,hh=h*(.60+.26*Math.sin(phase)+.16*(i===2)),ww=w*(.65+.11*Math.sin(phase+2));
-   const tip=x+dx+Math.sin(phase*.74)*ww*.58;
-   const grad=g.createLinearGradient(x,y+2,x,y-hh);
-   grad.addColorStop(0,'rgba(255,255,225,.94)');grad.addColorStop(.27,'rgba('+hot+',.85)');
-   grad.addColorStop(.67,'rgba('+edge+',.42)');grad.addColorStop(1,'rgba('+edge+',0)');
-   g.fillStyle=grad;g.beginPath();g.moveTo(x+dx-ww*.5,y+3);
-   g.bezierCurveTo(x+dx-ww,y-hh*.27,tip+ww*.36,y-hh*.52,tip,y-hh);
-   g.bezierCurveTo(tip+ww,y-hh*.55,x+dx+ww*.85,y-hh*.12,x+dx+ww*.5,y+3);g.closePath();g.fill();
-  }
-  for(let i=0;i<18;i++){
-   const u=(now*.0015+i*.137)%1,life=1-u,px=x+Math.sin(i*8.1+now*.007)*(2+u*w),py=y-u*h*1.45;
-   g.fillStyle='rgba('+hot+','+life*.85+')';g.beginPath();g.arc(px,py,.65+life*1.1,0,Math.PI*2);g.fill();
-  }
-  g.restore();
- }
- function render(g,W,H,now){
-  if(!market||W<100||H<100)return;
-  const c=marketCoords(W,H);if(!c)return;
-  const size=clamp(W*.38,116,200),floor=H-11,lo=size*.41+5,hi=Math.max(lo+1,Math.min(c.x-size*.14,W-size*.4));
-  const dt=clamp((now-(lastPaint?.time??now-33))/1000,.001,.11);
-  const fresh=now-receipt<17000&&market.mascot_live;
-  if(effect&&(!fresh||now-effect.start>2700||effect.t!==c.c.t))effect=null;
-  if(!effect&&now>nextWalk){patrol=patrol>.49?.12:.81;nextWalk=now+4600;}
-  const phase=effect?now-effect.start:0;
-  const priceY=candleSeries.priceToCoordinate(c.c.close);
-  const inView=y=>Number.isFinite(y)&&y>=0&&y<H;
-  const level=effect?.level;
-  // If the displayed line moves or scrolls out of view, never aim at a hidden value.
-  const levelY=level&&Math.abs(market[level.key]-level.price)<.005?candleSeries.priceToCoordinate(level.price):null;
-  const useLevel=inView(levelY);
-  const hitY=useLevel?levelY:priceY;
-  const goal=effect?position:patrol;
-  const diff=goal-position,direction=Math.sign(diff)||1;
-  const moving=!reduced&&Math.abs(diff)>.012;
-  const step=dt*34/Math.max(20,hi-lo);
-  if(moving)position+=Math.sign(diff)*Math.min(Math.abs(diff),step);
-  const cx=lo+(hi-lo)*position;
-  walk+=(Number(moving)-walk)*Math.min(1,dt*8);gait+=dt*(moving?10.0:2);
-  const shooting=!!(effect&&phase>350&&phase<2250&&inView(hitY)&&!reduced);
-  const aim=shooting?Math.min(1,(phase-350)/160):0;
-  // Face the actual point on the graph (world geometry, not UP/DOWN market direction).
-  const look=effect?(Math.sign(c.x-cx)||1):(moving?direction:1);
-  const eyeBase=floor-size*.56;
-  yaw+=((effect?look*.66:moving?direction*.85:Math.sin(now*.0008)*.36)-yaw)*Math.min(1,dt*8);
-  head+=((effect?look*.23:Math.sin(now*.0013)*.22)-head)*Math.min(1,dt*9);
-  pitch+=((effect&&inView(hitY)?clamp(Math.atan2(hitY-eyeBase,Math.max(45,Math.abs(c.x-cx)))*.58,-.54,.44):.035*Math.sin(now*.002))-pitch)*Math.min(1,dt*7);
-  const expression=effect?(effect.side<0?'DOWN':'UP'):'IDLE';
-  if(!actor)actor=createJC3D();
-  if(!model||now-modelAt>(actor.fast()?30:85)){
-   model=actor.render({time:now,yaw:reduced?0:yaw,gait,walk:reduced?0:walk,aim,charge:effect&&phase<350?phase/350:0,side:expression,lookYaw:head,pitch});modelAt=now;
-  }
-  g.save();g.beginPath();g.rect(0,0,W,H);g.clip();
-  const aura=g.createRadialGradient(cx,floor,0,cx,floor,size*.75);aura.addColorStop(0,'rgba(225,55,255,.72)');aura.addColorStop(.35,'rgba(136,37,240,.35)');aura.addColorStop(1,'transparent');g.fillStyle=aura;g.fillRect(cx-size,floor-size*.68,size*2,size*.75);
-  if(!reduced){g.save();g.globalCompositeOperation='lighter';for(let i=0;i<35;i++){const t=(i*.131+now*.00032)%1,xx=cx+(Math.sin(i*9.2)*size*.74)+Math.sin(now*.001+i)*9,yy=floor-t*size*.81;g.fillStyle='rgba(202,135,255,'+(1-t)*.34+')';g.beginPath();g.arc(xx,yy,.7+(i%4)*.22,0,Math.PI*2);g.fill();}g.restore();}
-  g.fillStyle='#090a18aa';g.beginPath();g.ellipse(cx,floor+1,size*.2,4,0,0,Math.PI*2);g.fill();
-  const burning=!!(fresh&&fire&&now<fire.until&&fire.t===c.c.t&&inView(priceY));
-  if(burning)flames(g,c.x,priceY,now,fire.side,fire.intensity,clamp((fire.until-now)/250,0,1));
-  if(model?.canvas){
-   const xx=cx-size*model.feet[0],yy=floor-size*model.feet[1];
-   g.drawImage(model.canvas,xx,yy,size,size);
-   if(shooting){
-    // Project the model's actual eye and connect to the active candle or touched line.
-    const ex=xx+model.eye[0]*size,ey=yy+model.eye[1]*size;
-    const alpha=clamp(Math.min((phase-350)/160,(2250-phase)/300),0,1);
-    electric(g,ex,ey,c.x,hitY,phase,alpha);
-    g.shadowBlur=9;g.shadowColor='#7df9ff';g.fillStyle='#d6ffff';g.beginPath();g.arc(ex,ey,1.5,0,Math.PI*2);g.fill();
-   }
-  }
-  g.restore();
-  lastPaint={time:now,x:cx,y:floor,moving,shooting,fire:burning,model:!!model,hit:shooting?{x:c.x,y:hitY,kind:useLevel?level.key:'candle',price:useLevel?level.price:c.c.close}:null};
- }
- const actionView={zOrder:()=> 'top',renderer:()=>({draw(target){target.useMediaCoordinateSpace(({context,mediaSize})=>render(context,mediaSize.width,mediaSize.height,performance.now()));}})};
- const primitive={attached({requestUpdate}){requestPaint=requestUpdate;attached=true;
-  if(window.IntersectionObserver){observer=new IntersectionObserver(e=>{visible=e.some(a=>a.isIntersecting);});observer.observe($('canvas'));}pump();},
-  detached(){if(raf)cancelAnimationFrame(raf);raf=0;requestPaint=null;observer?.disconnect();observer=null;attached=false;},
-  paneViews:()=>[actionView],updateAllViews(){}};
- return{observe,debug:()=>lastPaint};
-})();
-
 function draw(){redrawData(true)}
 $('zoomin').onclick=()=>{if(!lwChart)return;const t=lwChart.timeScale(),r=t.getVisibleLogicalRange();if(r){const m=(r.from+r.to)/2,w=(r.to-r.from)*.72;t.setVisibleLogicalRange({from:m-w/2,to:m+w/2})}};
 $('zoomout').onclick=()=>{if(!lwChart)return;const t=lwChart.timeScale(),r=t.getVisibleLogicalRange();if(r){const m=(r.from+r.to)/2,w=(r.to-r.from)*1.35;t.setVisibleLogicalRange({from:m-w/2,to:m+w/2})}};
 $('older').onclick=()=>{if(!lwChart)return;lwChart.timeScale().scrollToPosition(lwChart.timeScale().scrollPosition()+10,false)};
 $('newer').onclick=()=>{if(!lwChart)return;lwChart.timeScale().scrollToPosition(lwChart.timeScale().scrollPosition()-10,false)};
-$('reset').onclick=()=>{if(!lwChart)return;lwChart.priceScale('right').applyOptions({autoScale:true});const n=chartRows(D).length;lwChart.timeScale().setVisibleLogicalRange({from:Math.max(0,n-35),to:n+5});persistView()};
+$('reset').onclick=()=>{if(!lwChart)return;lwChart.timeScale().scrollToRealTime();persistView()};
 // Controls call draw(), so toggles update the native series without a new chart element.
 window.addEventListener('message',function(event){
  if(!event.data||event.data.kind!=='alpha-chart-update')return;
@@ -4903,13 +4156,18 @@ window.addEventListener('message',function(event){
  if(!next||!Array.isArray(next.rows))return;
  const previous=D;
  const sameTimeframe=previous.timeframe===next.timeframe;
- D=next;refreshLabels();
+ D=next;lastChartUpdate=performance.now();refreshLabels();
  if(!initChart())return;
- if(!sameTimeframe){redrawData(false);return;}
+ if(!sameTimeframe){
+  lwChart.timeScale().applyOptions({secondsVisible:next.timeframe==='30s'});
+  redrawData(false);
+  return;
+ }
  // Native data update never rebuilds the canvas; gestures and scroll are preserved.
  redrawData(true);
 });
 draw();
+setInterval(refreshChartAge,1000);
 </script></html>'''
 
 
@@ -4972,8 +4230,7 @@ def live_dashboard():
     kalshi_live_error = ""
 
     try:
-        chart_raw_df = get_btc_data().copy(deep=True)
-        btc_df = add_indicators(chart_raw_df.copy(deep=True))
+        btc_df = add_indicators(get_btc_data())
         btc_ok = True
     except Exception as error:
         btc_ok = False
@@ -5039,7 +4296,7 @@ def live_dashboard():
     if btc_ok:
         sig = build_signal(
             btc_df, target, seconds_left, live_btc_price, source, whale=whale,
-            round_close_time=(market or {}).get("close_time"),round_ticker=ticker
+            market=market, ut_live_price=coinbase_live_price if coinbase_live_ok else None
         )
     else:
         _TRACE_CONTEXT.build_id = None
@@ -5090,8 +4347,20 @@ def live_dashboard():
     # No se consulta por segunda vez ni modifica las confirmaciones temporales.
 
     state = round_signal.get("round_state")
-    active = state.get("active_direction") if state else None
-    current_signal_data = btc_ok and sig.get("data_valid") is not False
+    active = (
+        state.get("active_direction")
+        if state and btc_ok
+        else None
+    )
+
+    whale_alert = (whale or {}).get("alert") or {}
+    whale_event = None
+    if (active in ("UP", "DOWN") and state.get("ticker") == ticker
+            and seconds_left is not None and 0 < seconds_left <= 900
+            and whale_alert.get("direction") == active):
+        event_start = whale_alert.get("event_start")
+        if event_start is not None and event_start >= time.time() - (900 - seconds_left):
+            whale_event = f"{ticker}:{active}:{event_start}"
 
     # Read-only notices. These do not alter the official UP/DOWN or trading.
     # Render del panel de ballenas. Solo visual; no altera el motor v4.6.1.
@@ -5266,13 +4535,19 @@ def live_dashboard():
       </div>
     </div>'''
 
-    # Advertencia compacta únicamente visual; usa el aviso existente del motor.
-    # Aviso informativo: no modifica la señal.
+    # Filtra el aviso visual sin intervenir en la confirmación de señales.
+    ut_warning = active in ("UP", "DOWN") and ut.get("ut_short") in ("UP", "DOWN") and ut["ut_short"] != active
+    show_weakness, weakness_reading = _show_weakness_warning(
+        ticker, active, seconds_left, distance, speed10 if speed_ready else None,
+        btc_ok and (ut_warning or round_signal.get("reversal")),
+        st.session_state.get("weakness_reading"),
+    )
+    st.session_state["weakness_reading"] = weakness_reading
     weakness_html = (
         '<div class="weakness-inline" role="status">⚠ ' +
-        html.escape(round_signal.get("reversal_text") or "SEÑAL PERDIENDO FUERZA") +
+        html.escape(f"{active} PERDIENDO FUERZA" if ut_warning else round_signal.get("reversal_text") or "SEÑAL PERDIENDO FUERZA") +
         '</div>'
-        if round_signal.get("reversal") and active in ("UP", "DOWN") else ""
+        if show_weakness else ""
     )
 
     reader_html = f'''
@@ -5342,7 +4617,7 @@ def live_dashboard():
 
   <section class="rhero {'waiting' if active not in ('UP','DOWN') else ''}" data-official-signal="{hero_word}">
     <div class="rsignal"><span class="cssarrow"></span><span>{hero_word}</span></div>
-    <div class="rconf">{('APOYO DEL MOTOR ' + str(confidence) + '%' if current_signal_data else 'ÚLTIMA SEÑAL · SIN DATOS ACTUALES') if active in ('UP','DOWN') else round_signal["signal"]}</div>
+    <div class="rconf">{'APOYO DEL MOTOR ' + str(confidence) + '%' if active in ('UP','DOWN') else round_signal["signal"]}</div>
   </section>
 
   {weakness_html}
@@ -5399,8 +4674,9 @@ def live_dashboard():
     # Cambia solo texto y atributos, manteniendo nodos existentes.
     # La UI vive fuera del fragmento; este fragmento sigue calculando cada 2 s.
     panel_data = json.dumps(panel_html, ensure_ascii=False).replace("<", "\\u003c")
+    whale_data = json.dumps(whale_event).replace("<", "\\u003c")
     st.html(
-        "<script>window.__alphaUpdatePanel(" + panel_data + ");</script>",
+        "<script>window.__alphaUpdatePanel(" + panel_data + "," + whale_data + ");</script>",
         unsafe_allow_javascript=True,
     )
 
@@ -5476,33 +4752,35 @@ def live_dashboard():
         }
         </style>
         """, unsafe_allow_html=True)
+        if st.session_state.get("chart_timeframe") == "1D":
+            st.session_state["chart_timeframe"] = "1m"
         chart_timeframe = st.segmented_control(
             "Temporalidad del gráfico",
-            ["1m", "3m", "5m", "15m", "1h", "4h", "1D"],
+            ["30s", "1m", "3m", "5m", "15m", "1h", "4h"],
             default="1m", key="chart_timeframe", label_visibility="collapsed",
             selection_mode="single", width="stretch",
         )
         try:
-            chart_df = _chart_btc_history().copy(deep=True) if chart_timeframe in ("1m", "3m", "5m") else _neon_chart_history(chart_timeframe)
-            chart_html = render_neon_chart(
-                chart_df, coinbase_live_price if coinbase_live_ok else None,
-                target, active, chart_timeframe, sig, whale, market, btc_df, order_book,
-            )
-            # Keep the chart in its permanent host outside this 2-second fragment.
-            # Send only new JSON payload; never recreate the iframe on each refresh.
+            if chart_timeframe == "30s":
+                chart_df = btc_df
+            elif chart_timeframe in ("1m", "3m", "5m"):
+                chart_df = _neon_minute_history(btc_df)
+            else:
+                chart_df = _neon_chart_history(chart_timeframe)
             chart_payload = _neon_payload(
                 chart_df, coinbase_live_price if coinbase_live_ok else None,
-                target, active, chart_timeframe, sig, whale, market, btc_df, order_book,
+                target, active, chart_timeframe, sig, whale, market, btc_df,
             )
-            st.session_state["_alpha_chart_html_initial"] = chart_html
+            # The iframe preserves its controls and receives the same payload as its initial render.
             payload_script = json.dumps(chart_payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
+            st.session_state["_alpha_chart_html_initial"] = _NEON_HTML.replace("__PAYLOAD__", payload_script)
             st.html(
                 "<script>window.__alphaNextChart=" + payload_script + ";"
                 "if(window.__alphaPushChart)window.__alphaPushChart(window.__alphaNextChart);</script>",
                 unsafe_allow_javascript=True,
             )
-        except Exception as chart_error:
-            st.warning("No se pudo actualizar la gráfica: " + str(chart_error))
+        except Exception:
+            st.warning("No se pudo cargar esta temporalidad. Prueba 1m o vuelve a seleccionarla.")
 
     if target is None and kalshi_ok:
         st.warning(
@@ -5514,7 +4792,7 @@ def live_dashboard():
         st.warning("Coinbase live: " + live_price_error)
     if kalshi_live_error and coinbase_live_price is not None:
         st.warning(
-            "Kalshi BTC live falló temporalmente; Coinbase solo para los paneles. Sin nueva confirmación oficial."
+            "Kalshi BTC live falló temporalmente; usando Coinbase."
         )
     if kalshi_error:
         if market and market.get("_round_refresh_error"):
@@ -5736,11 +5014,16 @@ def _apply_ai_signal_gate(sig):
     return sig
 
 
-def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None, round_close_time=None, round_ticker=None):
+def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None,
+                 *, market=None, ut_live_price=None):
     _TRACE_CONTEXT.build_id = None
     _TRACE_CONTEXT.build_payload = None
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale)
+    ut_direction = _round_ut_direction(df, ut_live_price, market)
+    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale,
+                                       ut_direction=ut_direction)
     sig["price_source"] = price_source
+    sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(price_source)
+                                if live_price is not None else None)
     try:
         candles = [[row.time.isoformat(), float(row.open), float(row.high), float(row.low), float(row.close), float(row.volume)] for row in df.itertuples()]
         payload = {"candles":candles, "candle_metadata":dict(df.attrs), "target":target, "seconds_left":seconds_left, "live_price":live_price, "signal":sig}
@@ -5753,6 +5036,14 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
 
 def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=None):
     before = dict(state)
+    if state.get("signal_engine_revision") != "unified_evidence_v12_ut_required":
+        # Migrate state without deleting the already confirmed direction.
+        state["signal_engine_revision"] = "unified_evidence_v12_ut_required"
+        state.update(pending_direction=None, pending_count=0,
+                     pending_since=None, pending_last_at=None,
+                     pending_price_source=None)
+        state.pop("opening_live_tape", None)
+        _reset_withdrawal(state)
     result = _confirmation_without_trace(state, candidate, market, seconds_left, now, signal)
     # Solo seguimiento: el resultado de confirmación y su primera señal no cambian.
     if not isinstance(state.get("exit_plan"), dict) and state.get("first_direction") in ("UP", "DOWN"):
@@ -5903,7 +5194,82 @@ _ALPHA_STABLE_PANEL = r"""
     }
   }
   window.__alphaSyncOfficialSignal = syncOfficialSignal;
-  window.__alphaUpdatePanel = function(html) {
+  const seenWhaleEvents = new Set();
+  let audioContext, swimmingWhale;
+  function resumeWhaleAudio() {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!Audio) return;
+    audioContext ??= new Audio();
+    if (audioContext.state !== 'running') return audioContext.resume();
+  }
+  function primeWhaleAudio() {
+    try {
+      Promise.resolve(resumeWhaleAudio()).catch(() => {});
+    } catch {
+      // Algunos navegadores restringen el audio antes de un gesto.
+    }
+  }
+  document.addEventListener('pointerup', primeWhaleAudio, {passive: true});
+  document.addEventListener('keydown', primeWhaleAudio);
+
+  async function whaleCall(whale) {
+    const started = performance.now();
+    try {
+      await resumeWhaleAudio();
+    } catch {
+      return;
+    }
+    if (audioContext?.state !== 'running' || !whale.isConnected
+        || performance.now() - started > 700) return;
+    const start = audioContext.currentTime;
+    const voice = audioContext.createOscillator();
+    const gain = audioContext.createGain();
+    voice.type = 'triangle';
+    voice.frequency.setValueAtTime(230, start);
+    voice.frequency.exponentialRampToValueAtTime(355, start + .32);
+    voice.frequency.exponentialRampToValueAtTime(125, start + 1.2);
+    gain.gain.setValueAtTime(.001, start);
+    gain.gain.exponentialRampToValueAtTime(.09, start + .18);
+    gain.gain.exponentialRampToValueAtTime(.001, start + 1.25);
+    voice.connect(gain).connect(audioContext.destination);
+    voice.start(start);
+    voice.stop(start + 1.26);
+  }
+  function showWhale(event) {
+    if (!event) {
+      swimmingWhale?.remove();
+      return;
+    }
+    if (seenWhaleEvents.has(event)) return;
+    seenWhaleEvents.add(event);
+    swimmingWhale?.remove();
+    const whale = document.createElement('div');
+    swimmingWhale = whale;
+    whale.textContent = '🐋';
+    whale.setAttribute('role', 'status');
+    whale.setAttribute('aria-label', event.includes(':UP:') ? 'Ballenazo comprador' : 'Ballenazo vendedor');
+    Object.assign(whale.style, {
+      position:'fixed', top:'0', left:'0', zIndex:'2147483640', pointerEvents:'none',
+      fontSize:'36px', lineHeight:'44px', width:'44px', textAlign:'center',
+      filter:'drop-shadow(0 0 9px #38bdf8)'
+    });
+    const bounds = root.getBoundingClientRect();
+    const left = Math.max(8, bounds.left + 8);
+    const right = Math.max(left, Math.min(innerWidth, bounds.right) - 52);
+    const top = Math.max(8, Math.min(innerHeight - 52, bounds.top + 8));
+    const bottom = Math.max(top, Math.min(innerHeight, bounds.bottom) - 52);
+    document.body.appendChild(whale);
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const points = reduced ? [[right, top], [right, top]] :
+      [[left, top], [right, top], [right, bottom], [left, bottom], [left, top]];
+    const animation = whale.animate(points.map(([x, y], index) => ({
+      transform: `translate(${x}px, ${y}px) scaleX(${index < 2 ? -1 : 1})`,
+      opacity: index === points.length - 1 ? 0 : 1
+    })), {duration: reduced ? 1800 : 5200, easing:'linear'});
+    animation.onfinish = () => whale.remove();
+    whaleCall(whale);
+  }
+  window.__alphaUpdatePanel = function(html, whaleEvent) {
     const template = document.createElement('template');
     template.innerHTML = html;
     const incoming = template.content;
@@ -5916,6 +5282,7 @@ _ALPHA_STABLE_PANEL = r"""
     while (root.childNodes.length > incoming.childNodes.length)
       root.lastChild.remove();
     syncOfficialSignal();
+    showWhale(whaleEvent);
   };
 })();
 </script>
@@ -6218,6 +5585,3 @@ else:
             '})();</script>',
             unsafe_allow_javascript=True,
         )
-
-    st.markdown(_RECENT_ALERTS_HOST, unsafe_allow_html=True)
-    recent_alerts_panel()
