@@ -4151,6 +4151,22 @@ def _neon_chart_history(timeframe):
     return frame.sort_values("time").drop_duplicates("time")
 
 
+@st.cache_data(ttl=10, show_spinner=False)
+def _chart_btc_history():
+    # Independent chart feed: reject a frozen recent window, not genuine dojis.
+    errors = []
+    for source in ("COINBASE", "KRAKEN"):
+        try:
+            frame = _fetch_btc_candle_source(source, datetime.now(timezone.utc))
+            recent = frame.tail(30)
+            if float(recent["high"].max()) <= float(recent["low"].min()):
+                raise ValueError("Últimas 30 velas sin movimiento")
+            return frame
+        except Exception as exc:
+            errors.append(source + ": " + str(exc))
+    raise ValueError(" | ".join(errors))
+
+
 def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None, order_book=None):
     intervals = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1D": 1440}
     minutes = intervals[timeframe]
@@ -4322,9 +4338,9 @@ _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name
 <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
 <script>
 let D=__PAYLOAD__; const $=id=>document.getElementById(id), fmt=(v,n=2)=>v==null?'—':Number(v).toLocaleString('en-US',{minimumFractionDigits:n,maximumFractionDigits:n}), usd=v=>v==null?'—':'$'+fmt(v), compact=v=>v==null?'—':v>=1e6?'$'+(v/1e6).toFixed(2)+'M':v>=1000?'$'+(v/1000).toFixed(0)+'K':'$'+fmt(v,0);
-let saved={};try{saved=JSON.parse(localStorage.getItem('btc-neon-panel-v1')||'{}')}catch(e){}
+let saved={};try{saved=JSON.parse(localStorage.getItem('btc-neon-panel-v2')||'{}')}catch(e){}
 let toggles=Object.assign({ema9:true,ema21:true,vwap:true,volume:true,rsi:true,},saved.toggles),visible=saved.visible||32,offset=saved.offset||0,pricePan=Number.isFinite(saved.pricePan)?saved.pricePan:0;
-function persist(){try{localStorage.setItem('btc-neon-panel-v1',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
+function persist(){try{localStorage.setItem('btc-neon-panel-v2',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
 for(const name of ['whale','momentum']){$(name).open=!!saved[name];$(name).addEventListener('toggle',persist)}
 function refreshLabels(){
 $('subtitle').textContent=D.timeframe.toUpperCase()+' · '+(D.candle_source||'COINBASE')+' · BTC SIGNAL';$('price').textContent=usd(D.price);$('live').textContent=D.price==null?'● SIN COTIZACIÓN':'● PRECIO RECIBIDO';$('model').textContent=fmt(D.signal==='UP'?D.up:D.signal==='DOWN'?D.down:Math.max(D.up,D.down),1)+'%';$('status').textContent=D.rows.length?'DATOS RECIBIDOS':'SIN VELAS';$('updated').textContent='Actualizado '+D.updated;$('viewtf').textContent=D.timeframe+' · VELAS REALES';
@@ -4362,7 +4378,7 @@ function initChart(){
   width:$('canvas').clientWidth,height:$('canvas').clientHeight,
   layout:{background:{type:L.ColorType.Solid,color:'#080d20'},textColor:'#b9c8d9',fontFamily:'Inter,system-ui,sans-serif',fontSize:11},
   grid:{vertLines:{color:'#1b2138'},horzLines:{color:'#1b2138'}},
-  rightPriceScale:{borderColor:'#34546c',scaleMargins:{top:.12,bottom:.17}},
+  rightPriceScale:{autoScale:true,borderColor:'#34546c',scaleMargins:{top:.12,bottom:.17}},
   timeScale:{borderColor:'#34546c',rightOffset:6,barSpacing:10,minBarSpacing:3,timeVisible:true,secondsVisible:false,fixLeftEdge:false,fixRightEdge:false},
   crosshair:{mode:L.CrosshairMode.Normal,vertLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'},horzLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'}},
   kineticScroll:{touch:true,mouse:true},
@@ -4370,7 +4386,7 @@ function initChart(){
   handleScale:{axisPressedMouseMove:{time:true,price:true},mouseWheel:true,pinch:true,axisDoubleClickReset:true}
  });
  candleSeries=lwChart.addCandlestickSeries({...candleOptions,priceFormat:{type:'price',precision:2,minMove:.01},lastValueVisible:true,priceLineVisible:true});
- for(const k of ['ema9','ema21','vwap'])overlays[k]=lwChart.addLineSeries({color:colors[k],lineWidth:2,visible:!!toggles[k],lastValueVisible:false,priceLineVisible:false,...(k==='vwap'?{lineStyle:L.LineStyle.Dashed}:{})});
+ for(const k of ['ema9','ema21','vwap'])overlays[k]=lwChart.addLineSeries({color:colors[k],lineWidth:2,autoscaleInfoProvider:()=>null,visible:!!toggles[k],lastValueVisible:false,priceLineVisible:false,...(k==='vwap'?{lineStyle:L.LineStyle.Dashed}:{})});
  volumeSeries=lwChart.addHistogramSeries({priceScaleId:'',visible:!!toggles.volume,priceLineVisible:false,lastValueVisible:false});
  volumeSeries.priceScale().applyOptions({scaleMargins:{top:.82,bottom:0}});
  rsiChart=L.createChart($('rsi-pane'),{
@@ -4879,7 +4895,7 @@ $('zoomin').onclick=()=>{if(!lwChart)return;const t=lwChart.timeScale(),r=t.getV
 $('zoomout').onclick=()=>{if(!lwChart)return;const t=lwChart.timeScale(),r=t.getVisibleLogicalRange();if(r){const m=(r.from+r.to)/2,w=(r.to-r.from)*1.35;t.setVisibleLogicalRange({from:m-w/2,to:m+w/2})}};
 $('older').onclick=()=>{if(!lwChart)return;lwChart.timeScale().scrollToPosition(lwChart.timeScale().scrollPosition()+10,false)};
 $('newer').onclick=()=>{if(!lwChart)return;lwChart.timeScale().scrollToPosition(lwChart.timeScale().scrollPosition()-10,false)};
-$('reset').onclick=()=>{if(!lwChart)return;lwChart.timeScale().scrollToRealTime();persistView()};
+$('reset').onclick=()=>{if(!lwChart)return;lwChart.priceScale('right').applyOptions({autoScale:true});const n=chartRows(D).length;lwChart.timeScale().setVisibleLogicalRange({from:Math.max(0,n-35),to:n+5});persistView()};
 // Controls call draw(), so toggles update the native series without a new chart element.
 window.addEventListener('message',function(event){
  if(!event.data||event.data.kind!=='alpha-chart-update')return;
@@ -5467,7 +5483,7 @@ def live_dashboard():
             selection_mode="single", width="stretch",
         )
         try:
-            chart_df = chart_raw_df.copy(deep=True) if chart_timeframe in ("1m", "3m", "5m") else _neon_chart_history(chart_timeframe)
+            chart_df = _chart_btc_history().copy(deep=True) if chart_timeframe in ("1m", "3m", "5m") else _neon_chart_history(chart_timeframe)
             chart_html = render_neon_chart(
                 chart_df, coinbase_live_price if coinbase_live_ok else None,
                 target, active, chart_timeframe, sig, whale, market, btc_df, order_book,
@@ -5485,8 +5501,8 @@ def live_dashboard():
                 "if(window.__alphaPushChart)window.__alphaPushChart(window.__alphaNextChart);</script>",
                 unsafe_allow_javascript=True,
             )
-        except Exception:
-            st.warning("No se pudo cargar esta temporalidad. Prueba 1m o vuelve a seleccionarla.")
+        except Exception as chart_error:
+            st.warning("No se pudo actualizar la gráfica: " + str(chart_error))
 
     if target is None and kalshi_ok:
         st.warning(
