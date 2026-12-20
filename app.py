@@ -5239,7 +5239,14 @@ def _ob_scan(df, target, price, feeds, now=None):
     for minutes in (1,5,15):
         g=x.set_index("time")["close"].resample(f"{minutes}min").agg(["last","count"])
         g=g[(g["count"]==minutes)&(g.index+pd.Timedelta(minutes=minutes)<=pd.Timestamp(now,unit="s",tz="UTC"))]
-        mtf[str(minutes)]=_ob_direction(g["last"].tolist()) if len(g) and (pd.Timestamp(now,unit="s",tz="UTC")-g.index[-1]).total_seconds() <= minutes*60+120 else "SIN DATOS"
+        # Una vela de 5m cerrada sigue siendo la última válida durante los
+        # siguientes 5 minutos. Medir su edad desde el CIERRE, no desde la
+        # apertura, y tolerar hasta 120 s de retraso en la siguiente vela.
+        # El comportamiento preexistente de 1m y 15m se conserva.
+        last_closed_at = g.index[-1] + pd.Timedelta(minutes=minutes) if len(g) else None
+        max_closed_age = minutes*60+120 if minutes == 5 else 120
+        closed_age = (pd.Timestamp(now,unit="s",tz="UTC")-last_closed_at).total_seconds() if last_closed_at is not None else None
+        mtf[str(minutes)] = _ob_direction(g["last"].tolist()) if closed_age is not None and 0 <= closed_age <= max_closed_age else "SIN DATOS"
     if mtf["15"]=="SIN DATOS":
         # Independent real 15m candles; prefer the same venue as the chart.
         for venue in dict.fromkeys((source,"COINBASE","KRAKEN","BINANCE")):
