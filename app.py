@@ -5134,56 +5134,86 @@ def _ob_direction(close):
     mom = close.iloc[-1] - close.iloc[-4]
     return "UP" if fast > slow and mom > 0 else "DOWN" if fast < slow and mom < 0 else "MIXTO"
 
-def _ob_exchange(name):
-    now = int(time.time())
-    def get(url, params):
-        r = requests.get(url, params=params, timeout=4, headers={"User-Agent":"AlphaEdge-Obsidian/1"})
-        r.raise_for_status()
-        return r.json()
+def _ob_closed_bars(rows, minutes=1, minimum=30, now=None):
+    now = time.time() if now is None else now
+    step = minutes * 60
+    bars = sorted({int(t):float(p) for t,p in rows if int(t)%step==0 and int(t)+step<=now and math.isfinite(float(p)) and float(p)>0}.items())
+    if not bars or not 0 <= now-bars[-1][0]-step <= (step+120 if minutes>1 else 120):
+        raise ValueError("Última vela cerrada ausente o atrasada")
+    # Use only the latest uninterrupted segment; never invent missing candles.
+    start=len(bars)-1
+    while start>0 and bars[start][0]-bars[start-1][0]==step:
+        start-=1
+    bars=bars[start:][-60:]
+    if len(bars)<minimum:
+        raise ValueError("Historial consecutivo insuficiente")
+    return bars
+
+
+def _ob_get(url, params):
+    r=requests.get(url,params=params,timeout=6,headers={"User-Agent":"AlphaEdge-Obsidian/2","Cache-Control":"no-cache"})
+    r.raise_for_status()
+    return r.json()
+
+
+def _ob_exchange(name, minutes=1):
+    now=int(time.time())
+    step=minutes*60
     if name == "COINBASE":
-        rows = get("https://api.exchange.coinbase.com/products/BTC-USD/candles",
-                   {"granularity":60})
-        rows = [(int(x[0]), float(x[4])) for x in rows]
+        end=datetime.fromtimestamp(now//step*step,timezone.utc)
+        start=end-pd.Timedelta(seconds=step*110)
+        rows=_ob_get("https://api.exchange.coinbase.com/products/BTC-USD/candles",{"granularity":step,"start":start.isoformat(),"end":end.isoformat()})
+        rows=[(int(x[0]),float(x[4])) for x in rows]
     elif name == "KRAKEN":
-        data = get("https://api.kraken.com/0/public/OHLC", {"pair":"XBTUSD","interval":1})
-        if data.get("error"): raise ValueError("Kraken")
+        data=_ob_get("https://api.kraken.com/0/public/OHLC",{"pair":"XBTUSD","interval":minutes})
+        if data.get("error"): raise ValueError(str(data["error"]))
         result=data["result"]
-        rows = [(int(x[0]), float(x[4])) for x in (result.get("XXBTZUSD") or result.get("XBTUSD") or [])]
+        rows=[(int(x[0]),float(x[4])) for x in (result.get("XXBTZUSD") or result.get("XBTUSD") or [])]
     elif name == "BINANCE":
-        rows = get("https://data-api.binance.vision/api/v3/klines",
-                   {"symbol":"BTCUSDT","interval":"1m","limit":100})
-        rows = [(int(x[0])//1000,float(x[4])) for x in rows]
+        rows=_ob_get("https://data-api.binance.vision/api/v3/klines",{"symbol":"BTCUSDT","interval":f"{minutes}m","limit":100})
+        rows=[(int(x[0])//1000,float(x[4])) for x in rows]
     elif name == "BITSTAMP":
-        data = get("https://www.bitstamp.net/api/v2/ohlc/btcusd/", {"step":60,"limit":100})
-        rows = [(int(x["timestamp"]),float(x["close"])) for x in data["data"]["ohlc"]]
+        data=_ob_get("https://www.bitstamp.net/api/v2/ohlc/btcusd/",{"step":step,"limit":100})
+        rows=[(int(x["timestamp"]),float(x["close"])) for x in data["data"]["ohlc"]]
     elif name == "BYBIT":
-        data = get("https://api.bybit.com/v5/market/kline", {"category":"spot","symbol":"BTCUSDT","interval":"1","limit":100})
-        if data.get("retCode") != 0: raise ValueError("Bybit")
-        rows = [(int(x[0])//1000,float(x[4])) for x in data["result"]["list"]]
+        params={"category":"spot","symbol":"BTCUSDT","interval":str(minutes),"limit":100}
+        try:
+            data=_ob_get("https://api.bybit.com/v5/market/kline",params)
+        except requests.RequestException as exc:
+            status=getattr(getattr(exc,"response",None),"status_code",None)
+            # Do not bypass access restrictions or rate limits.
+            if status is not None and status<500: raise
+            data=_ob_get("https://api.bytick.com/v5/market/kline",params)
+        if data.get("retCode") != 0: raise ValueError(str(data.get("retMsg","Bybit")))
+        rows=[(int(x[0])//1000,float(x[4])) for x in data["result"]["list"]]
     else:
         raise ValueError(name)
-    bars = sorted({t:p for t,p in rows if t+60 <= now and t%60==0 and math.isfinite(p) and p>0}.items())[-60:]
-    if len(bars)<30 or any(b[0]-a[0]!=60 for a,b in zip(bars,bars[1:])) or not 0<=now-bars[-1][0]-60<=120:
-        raise ValueError("Velas incompletas o atrasadas")
-    return {"direction":_ob_direction([p for t,p in bars]),"price":bars[-1][1],"closed_at":bars[-1][0]+60}
+    bars=_ob_closed_bars(rows,minutes,minimum=10 if minutes>1 else 30)
+    return {"direction":_ob_direction([p for t,p in bars]),"price":bars[-1][1],"closed_at":bars[-1][0]+step,"source":name}
 
 @st.cache_resource
 def _ob_feed_worker():
-    state = {"feeds": {}, "lock":threading.Lock()}
+    state={"feeds":{},"lock":threading.Lock(),"errors":{}}
+    jobs=[(n,1) for n in _OB_EXCHANGES]+[(n,15) for n in ("COINBASE","KRAKEN","BINANCE")]
     def loop():
-        with ThreadPoolExecutor(max_workers=5) as executor:
+        with ThreadPoolExecutor(max_workers=len(jobs)) as executor:
             while True:
                 start=time.monotonic()
-                futures={n:executor.submit(_ob_exchange,n) for n in _OB_EXCHANGES}
-                fresh={}
-                for n,f in futures.items():
-                    try: fresh[n]=f.result()
-                    except Exception: pass
+                futures={(n,m):executor.submit(_ob_exchange,n,m) for n,m in jobs}
+                fresh={}; errors={}
+                for (n,m),f in futures.items():
+                    key=n if m==1 else n+"_15M"
+                    try: fresh[key]=f.result()
+                    except Exception as exc: errors[key]=str(exc)
                 with state["lock"]:
-                    state["feeds"]=fresh
+                    # Keep a successful observation only until its original timestamp expires.
+                    state["feeds"].update(fresh)
+                    state["feeds"]={k:v for k,v in state["feeds"].items() if 0<=time.time()-v["closed_at"]<=(1020 if k.endswith("_15M") else 120)}
+                    state["errors"]=errors
                 time.sleep(max(2,20-(time.monotonic()-start)))
-    threading.Thread(target=loop, name="obsidian-market-scanner", daemon=True).start()
+    threading.Thread(target=loop,name="obsidian-market-scanner",daemon=True).start()
     return state
+
 
 def _ob_feed_snapshot():
     state=_ob_feed_worker()
@@ -5192,16 +5222,31 @@ def _ob_feed_snapshot():
 
 def _ob_scan(df, target, price, feeds, now=None):
     now = time.time() if now is None else now
-    feeds = {n:f for n,f in feeds.items() if n in _OB_EXCHANGES and 0<=now-f["closed_at"]<=120}
+    all_feeds=feeds
+    feeds = {n:f for n,f in all_feeds.items() if n in _OB_EXCHANGES and 0<=now-f["closed_at"]<=120}
     x=df.copy()
     x["time"]=pd.to_datetime(x["time"],utc=True)
     x=x.sort_values("time").drop_duplicates("time")
     x=x[x["time"]+pd.Timedelta(minutes=1)<=pd.Timestamp(now,unit="s",tz="UTC")]
+    # Reuse the original validated chart feed if its own scanner request failed.
+    source=str(df.attrs.get("candle_source", "")).upper()
+    if source in ("COINBASE","KRAKEN") and source not in feeds:
+        try:
+            bars=_ob_closed_bars([(t.timestamp(),p) for t,p in zip(x["time"],x["close"])],now=now)
+            feeds[source]={"direction":_ob_direction([p for t,p in bars]),"price":bars[-1][1],"closed_at":bars[-1][0]+60,"source":source}
+        except (ValueError,TypeError): pass
     mtf={}
     for minutes in (1,5,15):
         g=x.set_index("time")["close"].resample(f"{minutes}min").agg(["last","count"])
         g=g[(g["count"]==minutes)&(g.index+pd.Timedelta(minutes=minutes)<=pd.Timestamp(now,unit="s",tz="UTC"))]
         mtf[str(minutes)]=_ob_direction(g["last"].tolist()) if len(g) and (pd.Timestamp(now,unit="s",tz="UTC")-g.index[-1]).total_seconds() <= minutes*60+120 else "SIN DATOS"
+    if mtf["15"]=="SIN DATOS":
+        # Independent real 15m candles; prefer the same venue as the chart.
+        for venue in dict.fromkeys((source,"COINBASE","KRAKEN","BINANCE")):
+            f=all_feeds.get(venue+"_15M",{})
+            if f.get("source")==venue and 0<=now-f.get("closed_at",0)<=1020 and f.get("direction") in ("UP","DOWN","MIXTO"):
+                mtf["15"]=f["direction"]
+                break
     out={"feeds":{n:feeds.get(n,{}).get("direction","SIN DATOS") for n in _OB_EXCHANGES},"mtf":mtf,"available":len(feeds),"direction":None,"strength":"SIN DATOS","score":None,"setup":"—","momentum":None,"acceleration":"—","spread":None,"pressure":None,"location":"—","zone":"—","volatility":"—"}
     if len(x)<64 or (now-x["time"].iloc[-1].timestamp()-60)>120:
         return out
