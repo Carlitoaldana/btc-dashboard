@@ -953,6 +953,15 @@ section.main .block-container > * {
     transform: none !important;
   }
 }
+
+/* OBSIDIAN: nuevo exterior, sin imagen de fondo ni franjas doradas. */
+html,body,.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],section.main{background:#060911!important}
+[data-testid="stMain"] .block-container,section.main .block-container{
+ background:#060911!important;background-image:none!important;
+ width:100%!important;max-width:520px!important;padding:10px 11px 20px!important}
+[data-testid="stMain"] .block-container::before,section.main .block-container::before{display:none!important;content:none!important;background:none!important}
+@media(min-width:601px) and (max-width:1199px){
+ [data-testid="stMain"] .block-container,section.main .block-container{max-width:760px!important;padding:12px 16px 24px!important}}
 </style>
 """,
     unsafe_allow_html=True,
@@ -1656,6 +1665,52 @@ def history_stats(df):
                 no_trade=int((df['Estado']=='NO TRADE').sum()),
                 pending=int((df['Estado']=='PENDIENTE').sum()),decided=decided,
                 win_rate=wins/decided*100 if decided else 0.0)
+
+
+# Obsidian starts a new DISPLAY epoch without deleting old official history.
+OBSIDIAN_STATS_DB = "btc_obsidian_stats_epoch_v1.db"
+
+@st.cache_resource
+def obsidian_epoch():
+    conn = sqlite3.connect(OBSIDIAN_STATS_DB, timeout=2)
+    try:
+        with conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS stats_epoch (id INTEGER PRIMARY KEY CHECK(id=1), started_at TEXT NOT NULL)")
+            conn.execute("INSERT OR IGNORE INTO stats_epoch VALUES (1,?)", (datetime.now(timezone.utc).isoformat(),))
+            return conn.execute("SELECT started_at FROM stats_epoch WHERE id=1").fetchone()[0]
+    finally:
+        conn.close()
+
+@st.cache_data(ttl=8, show_spinner=False)
+def obsidian_history_stats(started_at):
+    conn = None
+    try:
+        conn = sqlite3.connect("file:" + HISTORY_DB + "?mode=ro", uri=True, timeout=0.2)
+        rows = conn.execute("""
+        SELECT CASE
+            WHEN first_signal IS NULL OR first_signal NOT IN ('UP','DOWN') THEN 'NO TRADE'
+            WHEN verification_status IS NULL OR verification_status != 'official' THEN 'PENDIENTE'
+            WHEN official_result IS NULL OR official_result NOT IN ('yes','no') THEN 'PENDIENTE'
+            WHEN first_signal = CASE official_result WHEN 'yes' THEN 'UP' WHEN 'no' THEN 'DOWN' END THEN 'GANADA'
+            ELSE 'PERDIDA' END
+        FROM round_history
+        WHERE julianday(COALESCE(NULLIF(first_signal_time,''),closed_at)) >= julianday(?)
+        """, (started_at,)).fetchall()
+        return history_stats(pd.DataFrame(rows,columns=['Estado']))
+    except (OSError,sqlite3.Error):
+        return None
+    finally:
+        if conn is not None: conn.close()
+
+def obsidian_stats():
+    try: return obsidian_history_stats(obsidian_epoch())
+    except (OSError,sqlite3.Error): return None
+
+def ob_count(stats,key):
+    return str(stats[key]) if stats is not None else "—"
+
+def ob_accuracy(stats):
+    return f"{stats['win_rate']:.1f}%" if stats and stats['decided'] else "—"
 
 
 # =========================================================
@@ -3486,18 +3541,18 @@ def render_history_page():
 .panel{background:#06121a!important}
 
 </style>""", unsafe_allow_html=True)
-    df=load_history(2000); stats=history_stats(df)
+    stats=obsidian_stats()
     st.markdown(f"""
     <a class="settings-back" href="?page=signal" target="_self">← Señal</a>
     <div class="settings-title">⚙ Ajustes</div>
     <div class="settings-sub">Historial y rendimiento · registro automático por ronda</div>
     <div class="history-stats">
-      <div class="history-stat"><div class="history-label">Rondas</div><div class="history-value" style="color:#54c6f5">{stats["total"]}</div></div>
-      <div class="history-stat"><div class="history-label">Ganadas</div><div class="history-value" style="color:#00dfb5">{stats["wins"]}</div></div>
-      <div class="history-stat"><div class="history-label">Perdidas</div><div class="history-value" style="color:#e64b4b">{stats["losses"]}</div></div>
-      <div class="history-stat"><div class="history-label">Acierto</div><div class="history-value" style="color:#f7bd4d">{f"{stats['win_rate']:.1f}%" if stats['decided'] else "—"}</div></div>
+      <div class="history-stat"><div class="history-label">Rondas</div><div class="history-value" style="color:#54c6f5">{ob_count(stats, "total")}</div></div>
+      <div class="history-stat"><div class="history-label">Ganadas</div><div class="history-value" style="color:#00dfb5">{ob_count(stats, "wins")}</div></div>
+      <div class="history-stat"><div class="history-label">Perdidas</div><div class="history-value" style="color:#e64b4b">{ob_count(stats, "losses")}</div></div>
+      <div class="history-stat"><div class="history-label">Acierto</div><div class="history-value" style="color:#f7bd4d">{ob_accuracy(stats)}</div></div>
     </div>
-    <div class="history-note">Pendientes: {stats["pending"]} · NO TRADE: {stats["no_trade"]} · Acierto basado solo en resultados oficiales verificados.</div>
+    <div class="history-note">Pendientes: {ob_count(stats, "pending")} · NO TRADE: {ob_count(stats, "no_trade")} · Desde el inicio de Obsidian · resultados oficiales verificados.</div>
     """, unsafe_allow_html=True)
 
 
@@ -4565,6 +4620,14 @@ def live_dashboard():
 
 '''
 
+    ob_stats = obsidian_stats()
+    ob_price = f"{sig['price']:,.2f}" if btc_ok and sig.get("price") is not None else "—"
+    ob_target = f"{target:,.2f}" if target is not None else "—"
+    ob_distance = f"{distance:+,.2f}" if distance is not None else "—"
+    ob_active = active in ("UP","DOWN")
+    ob_support = f"{confidence}%" if ob_active else "—"
+    ob_percent = max(0,min(100,float(confidence))) if ob_active else 0
+    ob_status = "EN VIVO" if market_live and btc_ok else "SIN DATOS ACTUALES"
     panel_html = f"""
 <style>
 /* app 31: conserve el encabezado dibujado en el fondo; solo un logo y titulo. */
@@ -4608,54 +4671,83 @@ def live_dashboard():
 .refapp .jcclose .finalnote {{display:none!important}}
 .refapp .jcclose .analysistext span {{display:none!important}}
 @media(max-width:380px){{.refapp .jcclose-main{{grid-template-columns:minmax(0,1fr) 80px}}.refapp .jcclose-dial{{width:78px;height:78px}}.refapp .jcclose-dial span{{font-size:19px}}.refapp .jcclose-signal{{height:72px}}}}
+
+#alpha-stable-panel .ob-header {{display:flex;justify-content:space-between;align-items:center;gap:9px;margin:3px 0 12px}}
+#alpha-stable-panel .ob-brand {{display:flex;align-items:center;gap:10px}}
+#alpha-stable-panel .ob-logo {{height:36px;width:36px;display:grid;place-items:center;flex:none;background:linear-gradient(140deg,#42e8ff,#1954cf);clip-path:polygon(22% 0,78% 0,100% 22%,100% 78%,78% 100%,22% 100%,0 78%,0 22%);color:#081423;font-size:17px;font-weight:900}}
+#alpha-stable-panel .ob-brand b {{font-size:19px;color:#e7f3ff;letter-spacing:-.05em;white-space:nowrap}}
+#alpha-stable-panel .ob-brand b span {{color:#3de2ff}}
+#alpha-stable-panel .ob-brand small {{display:block;font-size:9px;color:#92a8c8;letter-spacing:.15em}}
+#alpha-stable-panel .ob-live {{font-size:9px;color:#8fa5bd;text-align:right;line-height:1.5}}
+#alpha-stable-panel .ob-live strong {{display:block;color:var(--accent)}}
+#alpha-stable-panel .ob-gear {{font-size:23px;color:#9ecbff!important;text-decoration:none!important;padding:4px}}
+#alpha-stable-panel .ob-right {{display:flex;align-items:center;gap:4px}}
+#alpha-stable-panel .ob-hero {{background:radial-gradient(ellipse at 85% 48%,var(--soft),transparent 48%),radial-gradient(at 0% 0%,#254588,transparent 65%),linear-gradient(145deg,#101d35,#0b0d19);border:1px solid #344b71;border-radius:14px;padding:13px;overflow:hidden}}
+#alpha-stable-panel .ob-top {{display:flex;justify-content:space-between;align-items:center;color:#abbedb;font-size:11px;font-weight:800;letter-spacing:.07em}}
+#alpha-stable-panel .ob-btc {{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;background:#ffae3b;color:#101622;font-size:17px;margin-right:4px}}
+#alpha-stable-panel .ob-price {{color:#f2f7ff;font-size:clamp(28px,7vw,39px);font-weight:850;letter-spacing:-.055em;line-height:1.2;margin:7px 0 10px}}
+#alpha-stable-panel .ob-price small {{font-size:11px;color:#9badc6;letter-spacing:0}}
+#alpha-stable-panel .ob-hero .rhero {{display:flex;justify-content:space-between;align-items:center;gap:8px;text-align:left;margin:0!important;padding:12px 0!important;border-top:1px solid #344561;border-bottom:1px solid #344561;filter:none!important}}
+#alpha-stable-panel .ob-over {{font-size:10px;font-weight:750;letter-spacing:.075em;color:#a2b5cf}}
+#alpha-stable-panel .ob-hero .rsignal {{display:block!important;font-size:clamp(33px,8vw,53px)!important;line-height:1.15!important;letter-spacing:-.05em!important;color:var(--accent);text-shadow:0 0 17px var(--glow);white-space:nowrap}}
+#alpha-stable-panel .ob-hero .rhero.waiting .rsignal {{font-size:clamp(21px,5vw,29px)!important;white-space:normal}}
+#alpha-stable-panel .ob-reason {{font-size:11px;color:#adbdd3;overflow-wrap:anywhere}}
+#alpha-stable-panel .ob-ring {{width:94px;height:94px;flex:0 0 94px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(from 210deg,var(--accent) calc(var(--p)*1%),#29384d 0);box-shadow:0 0 18px var(--soft)}}
+#alpha-stable-panel .ob-ring div {{width:81px;height:81px;border-radius:50%;background:#101725;display:grid;place-content:center;text-align:center}}
+#alpha-stable-panel .ob-ring b {{font-size:27px;line-height:1.1;color:#f3f7ff;letter-spacing:-.05em}}
+#alpha-stable-panel .ob-ring small {{font-size:9px;color:#9aabc5}}
+#alpha-stable-panel .ob-targets {{display:grid;grid-template-columns:1.2fr .95fr .85fr;gap:7px;padding-top:12px}}
+#alpha-stable-panel .ob-targets small {{display:block;color:#92a7c3;font-size:9px;letter-spacing:.05em;white-space:nowrap}}
+#alpha-stable-panel .ob-targets b {{display:block;font-size:clamp(13px,3.6vw,21px);letter-spacing:-.035em;white-space:nowrap;margin-top:3px}}
+#alpha-stable-panel .ob-time {{height:3px;background:#34465d;border-radius:3px;overflow:hidden;margin-top:4px}}
+#alpha-stable-panel .ob-time i {{display:block;height:100%;background:#36d8f1}}
+#alpha-stable-panel .ob-support {{display:flex;justify-content:space-between;color:#a0b2cb;font-size:10px;margin:10px 0 4px}}
+#alpha-stable-panel .ob-supportbar {{display:flex;gap:2px;height:5px;border-radius:5px;overflow:hidden}}
+#alpha-stable-panel .ob-supportbar i {{display:block;height:100%}}
+#alpha-stable-panel .ob-stats {{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:9px 0 4px}}
+#alpha-stable-panel .ob-stat {{background:linear-gradient(155deg,#142139,#0b1422);border:1px solid #2a3c54;border-radius:10px;padding:10px 5px;text-align:center}}
+#alpha-stable-panel .ob-stat small {{display:block;font-size:10px;color:#9cafd0;font-weight:700}}
+#alpha-stable-panel .ob-stat b {{display:block;font-size:24px;line-height:1.2;font-weight:850;overflow-wrap:anywhere}}
+#alpha-stable-panel .ob-hist {{display:flex;justify-content:space-between;gap:6px;font-size:10px;color:#91a9c5!important;text-decoration:none!important;margin:0 2px 9px}}
+#alpha-stable-panel .presignal,#alpha-stable-panel .reader.jcclose,#alpha-stable-panel .finalcard,#alpha-stable-panel .finalclose,#alpha-stable-panel .analysisbox,#alpha-stable-panel .probbox,#alpha-stable-panel .tech {{background:#0e1929!important;background-image:none!important;border:1px solid #2a3e56!important;box-shadow:none!important}}
+#alpha-stable-panel .presignal::before,#alpha-stable-panel .finalcard::before,#alpha-stable-panel .finalclose::before,#alpha-stable-panel .analysisbox::before,#alpha-stable-panel .probbox::before,#alpha-stable-panel .tech::before {{display:none!important}}
+#alpha-stable-panel .ob-details {{background:#0b1422!important;border:1px solid #2b3b53!important;border-radius:9px;margin:7px 0;padding:0 9px!important;box-shadow:none!important}}
+#alpha-stable-panel .ob-details summary {{color:#b5c8df;font-size:12px;font-weight:750;padding:10px 1px;cursor:pointer}}
+#alpha-stable-panel .ob-details summary b {{float:right;color:var(--accent);font-size:11px}}
+#alpha-stable-panel .ob-charttitle {{display:flex;justify-content:space-between;margin:12px 2px 2px;color:#e3efff;font-size:15px;font-weight:750}}
+#alpha-stable-panel .ob-charttitle small {{font-size:10px;color:#88a4c4;font-weight:600}}
+@media(max-width:360px){{#alpha-stable-panel .ob-brand b{{font-size:16px}}#alpha-stable-panel .ob-ring{{width:80px;height:80px;flex-basis:80px}}#alpha-stable-panel .ob-ring div{{width:68px;height:68px}}#alpha-stable-panel .ob-ring b{{font-size:23px}}#alpha-stable-panel .ob-targets b{{font-size:13px}}}}
 </style>
 <div class="refapp dir-{active.lower() if active in ("UP","DOWN") else "wait"}" style="--accent:{accent};--glow:{glow};--soft:{soft};">
-  <!-- El fondo ya incluye logo, título, mercado y engranaje. -->
-  <header class="rhead jc-bg-header" aria-label="Encabezado JC Alpha Edge">
-    <a class="jc-bg-gear-hitbox" href="?page=settings" target="_self" aria-label="Abrir ajustes" title="Ajustes"></a>
-  </header>
-
-  <section class="rhero {'waiting' if active not in ('UP','DOWN') else ''}" data-official-signal="{hero_word}">
-    <div class="rsignal"><span class="cssarrow"></span><span>{hero_word}</span></div>
-    <div class="rconf">{'APOYO DEL MOTOR ' + str(confidence) + '%' if active in ('UP','DOWN') else round_signal["signal"]}</div>
-  </section>
-
-  {weakness_html}
-
-  {pre_html}
-
-  <div class="rgrid">
-    <div class="rcard keycard">
-      <div class="bigicon btcicon">₿</div>
-      <div><div class="rlabel">BTC</div><div class="rvalue">${sig["price"]:,.0f}</div>
-      <div class="rdelta {'green' if sig["mom3"] >= 0 else 'red'}">{btc_delta}</div></div>
-    </div>
-    <div class="rcard keycard">
-      <div class="bigicon targeticon"><svg viewBox="0 0 64 64" aria-label="Target dorado" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="tgGold" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff4b5"/><stop offset=".45" stop-color="#ffc84e"/><stop offset="1" stop-color="#9b5b12"/></linearGradient></defs><circle cx="29" cy="36" r="23" fill="none" stroke="url(#tgGold)" stroke-width="5"/><circle cx="29" cy="36" r="14" fill="none" stroke="url(#tgGold)" stroke-width="4"/><circle cx="29" cy="36" r="5" fill="#ffcf59"/><path d="M29 36L51 13M45 8l7 5 6-1-6 7-1 7-5-7" fill="none" stroke="#ffd36a" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/></svg></div>
-      <div><div class="rlabel">TARGET</div><div class="rvalue">{target_text}</div></div>
-    </div>
-    <div class="rcard keycard">
-      <div class="bars" style="--accent:{distance_color}"><b></b><b></b><b></b></div>
-      <div><div class="rlabel">DISTANCIA AL TARGET</div><div class="rvalue" style="color:{distance_color}">{distance_text}</div>
-      <div class="rdelta" style="color:{distance_color}">{distance_sub}</div></div>
-    </div>
-    <div class="rcard keycard">
-      <div class="clock"><svg viewBox="0 0 64 64" aria-label="Cronómetro dorado" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="clGold" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff4b5"/><stop offset=".5" stop-color="#ffca50"/><stop offset="1" stop-color="#99580e"/></linearGradient></defs><path d="M26 4h13v6H26zM44 14l6-6 6 6-6 6" fill="#f4b83c"/><circle cx="32" cy="37" r="23" fill="#14232c" stroke="url(#clGold)" stroke-width="5"/><path d="M32 19v18l-9 7" stroke="#ffd469" stroke-width="4" stroke-linecap="round" fill="none"/><circle cx="32" cy="37" r="4" fill="#ffe49b"/></svg></div>
-      <div class="timecontent"><div class="rlabel">TIEMPO RESTANTE</div><div class="rvalue">{countdown}</div>
-      <div class="timebar"><b style="width:{time_pct}%"></b></div></div>
-    </div>
+  <div class="ob-header">
+    <div class="ob-brand"><div class="ob-logo">JC</div><div><b>ALPHA<span>EDGE</span></b><small>BTC SIGNAL · OBSIDIAN</small></div></div>
+    <div class="ob-right"><div class="ob-live"><strong>● {ob_status}</strong>BTC 15 MIN</div><a class="ob-gear" href="?page=settings" target="_self" aria-label="Abrir ajustes e historial">⚙</a></div>
   </div>
-
-  <section class="rcard probs">
-    <div class="rlabel">APOYO CALCULADO · UP / DOWN</div>
-    <div class="pbar"><div class="pup" style="width:{up}%">{up}%</div><div class="pdown" style="width:{down}%">{down}%</div></div>
-    <div class="pleg"><span class="green">● &nbsp;UP&nbsp; {up}%</span><span class="red">● &nbsp;DOWN&nbsp; {down}%</span></div>
+  <section class="ob-hero">
+    <div class="ob-top"><span><b class="ob-btc">₿</b> BITCOIN / USD</span><span>15 MIN</span></div>
+    <div class="ob-price">{ob_price} <small>USD <span class="{'green' if sig['mom3']>=0 else 'red'}">{btc_delta}</span></small></div>
+    <section class="rhero {'waiting' if not ob_active else ''}" data-official-signal="{hero_word}">
+      <div><div class="ob-over">{'SEÑAL CONFIRMADA' if ob_active else 'ANÁLISIS DE RONDA'}</div><div class="rsignal">{'↑ ' if active=='UP' else '↓ ' if active=='DOWN' else ''}{hero_word}</div><div class="ob-reason">{html.escape(ema_display if ob_active else str(round_signal['signal']))}</div></div>
+      <div class="ob-ring" style="--p:{ob_percent}"><div><b>{ob_support}</b><small>APOYO MOTOR</small></div></div>
+    </section>
+    <div class="ob-targets">
+      <div><small>OBJETIVO</small><b style="color:#ffc66b">{ob_target}</b></div>
+      <div><small>DISTANCIA</small><b style="color:{distance_color}">{ob_distance}</b></div>
+      <div><small>CIERRE</small><b>{countdown}</b><div class="ob-time"><i style="width:{time_pct}%"></i></div></div>
+    </div>
+    <div class="ob-support"><span class="green">UP {up}%</span><span>APOYO CALCULADO</span><span class="red">DOWN {down}%</span></div>
+    <div class="ob-supportbar"><i style="width:{up}%;background:#00dfb5"></i><i style="width:{down}%;background:#e64b4b"></i></div>
   </section>
-
-  {reader_html}
-
-
-
+  {weakness_html}
+  <div class="ob-stats" aria-label="Resultados desde el inicio de Obsidian">
+    <div class="ob-stat"><small>GANADAS</small><b style="color:#00dfb5">{ob_count(ob_stats,'wins')}</b></div>
+    <div class="ob-stat"><small>PERDIDAS</small><b style="color:#ff6d7b">{ob_count(ob_stats,'losses')}</b></div>
+    <div class="ob-stat"><small>ACIERTO</small><b style="color:#ffc66b">{ob_accuracy(ob_stats)}</b></div>
+  </div>
+  <a class="ob-hist" href="?page=settings" target="_self"><span>1ª señal · Pendientes {ob_count(ob_stats,'pending')}</span><span>Historial ›</span></a>
+  {pre_html}
+  <details class="ob-details"><summary>LECTOR DE CIERRE <b>{reader_percent_label if reader_active else '—'}</b></summary>{reader_html}</details>
+  <details class="ob-details"><summary>DETALLES TÉCNICOS <b>{ema_display} · RSI {sig['rsi']:.0f}</b></summary>
   <section class="rcard tech">
     <div class="techhead"><span>DETALLES TÉCNICOS</span><span>⌃</span></div>
     <div class="techrow">
@@ -4667,7 +4759,8 @@ def live_dashboard():
     </div>
   </section>
 
-  <footer><span>BTC SIGNAL v4.6.1 &nbsp; | &nbsp; DISEÑADO PARA TRADERS REALES</span><span>MENOS RUIDO. MÁS RESULTADOS.</span></footer>
+  </details>
+  <div class="ob-charttitle"><span>Gráfica de Bitcoin</span><small>VELAS · INDICADORES</small></div>
 </div>
 <div class="ticker">{ticker} • SCORE {sig["final_score"]:+.2f}</div>
 """
@@ -5169,7 +5262,7 @@ _ALPHA_STABLE_PANEL = r"""
     if (current.nodeType !== 1) return;
     // Preservar nodos existentes evita que Safari pierda altura y posición.
     for (const attr of Array.from(current.attributes))
-      if (!fresh.hasAttribute(attr.name)) current.removeAttribute(attr.name);
+      if (!fresh.hasAttribute(attr.name) && !(current.tagName === 'DETAILS' && attr.name === 'open')) current.removeAttribute(attr.name);
     for (const attr of Array.from(fresh.attributes))
       if (current.getAttribute(attr.name) !== attr.value)
         current.setAttribute(attr.name, attr.value);
@@ -5536,6 +5629,11 @@ _RECENT_ALERTS_HOST = r'''
 </style>
 '''
 
+
+try:
+    obsidian_epoch()
+except (OSError,sqlite3.Error):
+    pass
 
 # Inicia una sola vez el registrador autónomo continuo.
 start_continuous_history_worker()
