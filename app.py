@@ -4012,22 +4012,26 @@ body,.panel{background:#0b1422!important;color:#e3efff!important}
 #canvas{height:420px!important;border:1px solid #25354a;border-radius:7px}
 @media(max-width:480px){#canvas{height:375px!important}}
 </style>
+<style>
+body{background:#090d15!important;color:#e8edf6!important}.panel{background:#10151f!important;border:1px solid #242d3e!important;box-shadow:none!important;margin:0!important;padding:10px!important;border-radius:12px!important}.tools{padding:0!important}.tools h3{display:none}.toggles{gap:4px!important}.toggle{border:1px solid #30394f!important;border-radius:4px!important;background:#171f30!important;padding:5px 7px!important;font-size:10px!important}.toggle span{display:none}.legend,.floatcounts,.tooltip,#whale,#momentum{display:none!important}.chartnav{padding:5px 0!important;border:0!important}.chartnav button{background:#151c29!important;border:1px solid #283349!important}.chartnav span{font-size:9px!important}.charttitle{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}.charttitle b{font-size:16px}.charttitle small{display:block;font-size:10px;color:#8491a8;margin-top:4px}.charttitle em{font-size:10px;color:#91b9db;font-style:normal}#canvas{height:350px!important;border:0!important;margin-top:8px!important}#rsi-pane{height:90px!important;border-color:#273143!important}.intelligence{margin:14px -10px -10px;padding:10px;background:#090d15;border-top:1px solid #273143}.intelhead{display:flex;align-items:center;justify-content:space-between;margin:2px 0 10px}.intelhead b{font-size:15px}.intelhead small,article header{font-size:9px;letter-spacing:1px;color:#8c9bb2}.intelgrid{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-bottom:7px}.intelligence article{min-width:0;background:linear-gradient(140deg,#182132,#101622);border:1px solid #293449;border-radius:8px;padding:10px}.intelligence header{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px}.intelligence header span{color:#7caddd;font-size:13px}.intelligence strong{font-size:21px;display:block;letter-spacing:-.5px}.positive{color:#32d8a6!important}.negative{color:#f0527c!important}.muted{color:#a3aec2!important}.mombars{display:flex;align-items:flex-end;gap:4px;height:35px;margin:4px 0}.mombars i{flex:1;border-radius:3px 3px 0 0;background:currentColor;opacity:.8}.intelligence article small{font-size:9px}.mtfrow{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #273044;font-size:10px;color:#9ba8bd}.mtfrow:last-child{border:0}.exchangebox{margin-bottom:7px}.feedgrid{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;text-align:center}.feed b{display:flex;align-items:center;justify-content:center;margin:0 auto 5px;width:28px;height:28px;border:1px solid currentColor;border-radius:7px;background:#202638;font-size:13px}.feed small{display:block;font-size:8px!important;color:#8491a8}.exchangebox footer{margin-top:8px;border-top:1px solid #293449;padding:7px 0 0;display:flex;justify-content:space-between;gap:4px;font-size:8px;color:#9ba8bd}.intelnote{font-size:9px;text-align:center;color:#8491a8}.rsi-label{font-size:10px;color:#9ba8bd;padding:5px 0 0;border-top:1px solid #273143;display:flex;justify-content:space-between}.rsi-label b{color:#d34ce9}
+</style>
 <section class="panel">
+<div class="charttitle"><div><b>Gráfica de Bitcoin</b><small>BTC/USD · <span id="obtf">1m</span></small></div><em>▥ Velas</em></div>
 <!-- Panel BTC/USD y tarjetas visuales retirados. Se conservan los nodos que usa el JavaScript para actualizar datos. -->
 <div style="display:none!important" aria-hidden="true"><span id="subtitle"></span><span id="price"></span><span id="live"></span><span id="signal"></span><span id="model"></span><span id="status"></span><span id="updated"></span></div>
 <div class="tools"><h3>INDICADORES</h3><div class="toggles" id="toggles"></div><div class="legend" id="legend"></div></div>
 <div class="floatcounts"><div>🐋 BUY WHALES <b id="floatbuy"></b></div><div>🐋 SELL WHALES <b id="floatsell"></b></div></div>
-<div class="tooltip" id="tooltip">Arrastra velas y escala de precios · pellizca para zoom · AHORA regresa al presente.</div><div class="canvas" id="canvas"></div><div id="rsi-pane" style="height:110px;display:none;background:#0b1422;border-top:1px solid #294c69"></div>
+<div class="tooltip" id="tooltip">Arrastra velas y escala de precios · pellizca para zoom · AHORA regresa al presente.</div><div class="canvas" id="canvas"></div><div class="rsi-label">RSI 14 <b id="ob-rsi">—</b></div><div id="rsi-pane" style="height:90px;display:none;background:#0b1422;border-top:1px solid #294c69"></div>
 <div class="chartnav"><button id="older" aria-label="Velas anteriores">←</button><button id="newer" aria-label="Velas siguientes">→</button><button id="zoomin" aria-label="Acercar">＋</button><button id="zoomout" aria-label="Alejar">−</button><button id="reset">AHORA</button><span id="viewtf"></span></div>
 <details id="whale"><summary>🐋 WHALE FLOW <small>EN VIVO · TOCA PARA ABRIR</small></summary><div class="detail"><h3>🐋 WHALE FLOW — LIVE</h3><div class="note">Operaciones observadas de Coinbase · últimos 30 s</div><div class="watch" id="watch"></div><div class="metrics"><div class="metric"><small>BUY FLOW</small><b class="green" id="buy"></b></div><div class="metric"><small>SELL FLOW</small><b class="red" id="sell"></b></div><div class="metric"><small>DIFERENCIA</small><b id="diff"></b></div><div class="metric"><small>ACTIVIDAD</small><b id="activity"></b></div><div class="metric"><small>FUERZA DEL DESEQUILIBRIO</small><b id="strength"></b></div></div><div class="bars"><div class="bar">BUY<div class="track"><i id="buybar" style="background:#00dfb5"></i></div><b id="buytotal"></b></div><div class="bar">SELL<div class="track"><i id="sellbar" style="background:#e64b4b"></i></div><b id="selltotal"></b></div></div><div class="count"><div class="metric"><small>🐋 BUY WHALES</small><b class="green" id="buys"></b></div><div class="metric"><small>🐋 SELL WHALES</small><b class="red" id="sells"></b></div></div><div class="metric difference"><small>DIFERENCIA DE OPERACIONES</small><b id="countdiff"></b></div><p class="note">«Whales»: operaciones individuales de al menos $10,000, no personas identificadas. Muestra recibida por la API; puede omitir operaciones entre consultas. Actividad: ritmo de los últimos 10 s frente a los 20 s anteriores. En el laboratorio, el flujo puede apoyar una candidatura solo con confirmación técnica; no decide por sí solo.</p></div></details>
 <details id="momentum"><summary>⚡ SHORT-TERM MOMENTUM <small>EN VIVO · TOCA PARA ABRIR</small></summary><div class="detail"><h3>MOVIMIENTO RECIENTE DE BTC</h3><div class="metrics" id="momrows"></div><p class="note">Cambio porcentual calculado por el motor en 3, 5 y 15 minutos. La temporalidad de la gráfica no cambia estos valores.</p></div></details>
-</section>
+<div id="ob-intelligence"></div></section>
 <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
 <script>
 let D=__PAYLOAD__; const $=id=>document.getElementById(id), fmt=(v,n=2)=>v==null?'—':Number(v).toLocaleString('en-US',{minimumFractionDigits:n,maximumFractionDigits:n}), usd=v=>v==null?'—':'$'+fmt(v), compact=v=>v==null?'—':v>=1e6?'$'+(v/1e6).toFixed(2)+'M':v>=1000?'$'+(v/1000).toFixed(0)+'K':'$'+fmt(v,0);
-let saved={};try{saved=JSON.parse(localStorage.getItem('btc-neon-panel-v1')||'{}')}catch(e){}
-let toggles=Object.assign({ema9:true,ema21:true,vwap:true,volume:true,rsi:true,},saved.toggles),visible=saved.visible||32,offset=saved.offset||0,pricePan=Number.isFinite(saved.pricePan)?saved.pricePan:0;
-function persist(){try{localStorage.setItem('btc-neon-panel-v1',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
+let saved={};try{saved=JSON.parse(localStorage.getItem('btc-obsidian-panel-v2')||'{}')}catch(e){}
+let toggles=Object.assign({ema9:true,ema21:true,vwap:false,volume:true,rsi:true,},saved.toggles),visible=saved.visible||24,offset=saved.offset||0,pricePan=Number.isFinite(saved.pricePan)?saved.pricePan:0;
+function persist(){try{localStorage.setItem('btc-obsidian-panel-v2',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
 for(const name of ['whale','momentum']){$(name).open=!!saved[name];$(name).addEventListener('toggle',persist)}
 let lastChartUpdate=performance.now();
 function refreshChartAge(){
@@ -4039,6 +4043,7 @@ function refreshChartAge(){
 }
 function refreshLabels(){
 refreshChartAge();
+$("ob-intelligence").innerHTML=D.scanner_html||"";$("obtf").textContent=D.timeframe;const lastRow=D.rows?.[D.rows.length-1];$("ob-rsi").textContent=lastRow?.rsi==null?"—":fmt(lastRow.rsi,1);
 $('subtitle').textContent=D.timeframe.toUpperCase()+' · '+(D.candle_source||'COINBASE')+' · BTC SIGNAL';$('price').textContent=usd(D.price);$('live').textContent=D.price==null?'● SIN COTIZACIÓN':'● PRECIO RECIBIDO';$('model').textContent=fmt(D.signal==='UP'?D.up:D.signal==='DOWN'?D.down:Math.max(D.up,D.down),1)+'%';$('status').textContent=D.rows.length?'DATOS RECIBIDOS':'SIN VELAS';$('updated').textContent='Actualizado '+D.updated;
 const F=D.flow,total=F.buy+F.sell,known=F.ok;
 $('watch').textContent=!known?'SIN DATOS DE FLUJO':total===0?'ESPERANDO OPERACIONES':F.direction==='NEUTRAL'?'FLUJO EQUILIBRADO':'WATCH '+F.direction;
@@ -4050,7 +4055,7 @@ $('momrows').replaceChildren();
 for(const key of ['mom3','mom5','mom15']){const v=D[key],box=document.createElement('div');box.className='metric';box.innerHTML='<small>'+key.slice(3)+' MINUTOS</small><b class="'+(v>=0?'green':'red')+'">'+(v==null?'—':(v>0?'+':'')+fmt(v,2)+'%')+'</b>';$('momrows').append(box)}
 }
 refreshLabels();
-const colors={ema9:'#6da9ff',ema21:'#b08afa',vwap:'#49b9bb',volume:'#39c6a8',rsi:'#b08afa'};
+const colors={ema9:'#d34ce9',ema21:'#36d6e4',vwap:'#49b9bb',volume:'#39c6a8',rsi:'#d34ce9'};
 for(const [key,label] of Object.entries({ema9:'EMA9',ema21:'EMA21',vwap:'VWAP',volume:'VOLUME',rsi:'RSI'})){const b=document.createElement('button');b.style.setProperty('--c',colors[key]);b.dataset.key=key;b.onclick=()=>{toggles[key]=!toggles[key];persist();draw()};$('toggles').append(b);b.dataset.label=label}
 // The original custom SVG/pointer engine has been fully replaced by TradingView Lightweight Charts.
 // The surrounding cards, signals, toolbars, Python payload and market calculations remain unchanged.
@@ -4112,8 +4117,8 @@ function initChart(){
  const L=window.LightweightCharts;
  lwChart=L.createChart($('canvas'),{
   width:$('canvas').clientWidth,height:$('canvas').clientHeight,
-  layout:{background:{type:L.ColorType.Solid,color:'#0b1422'},textColor:'#b9c8d9',fontFamily:'Inter,system-ui,sans-serif',fontSize:11},
-  grid:{vertLines:{color:'#192a40'},horzLines:{color:'#192a40'}},
+  layout:{background:{type:L.ColorType.Solid,color:'#10151f'},textColor:'#b9c8d9',fontFamily:'Inter,system-ui,sans-serif',fontSize:11},
+  grid:{vertLines:{color:'#222b3a'},horzLines:{color:'#222b3a'}},
   rightPriceScale:{borderColor:'#35475f',scaleMargins:{top:.12,bottom:.17}},
   timeScale:{borderColor:'#35475f',rightOffset:liveRightOffset,barSpacing:11,minBarSpacing:3,timeVisible:true,secondsVisible:D.timeframe==='30s',fixLeftEdge:false,fixRightEdge:false,shiftVisibleRangeOnNewBar:false},
   crosshair:{mode:L.CrosshairMode.Normal,vertLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'},horzLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'}},
@@ -4122,13 +4127,13 @@ function initChart(){
   handleScale:{axisPressedMouseMove:{time:true,price:true},mouseWheel:true,pinch:true,axisDoubleClickReset:true}
  });
  candleSeries=lwChart.addCandlestickSeries({...candleOptions,priceFormat:{type:'price',precision:2,minMove:.01},lastValueVisible:true,priceLineVisible:true});
- for(const k of ['ema9','ema21','vwap'])overlays[k]=lwChart.addLineSeries({color:colors[k],lineWidth:2,visible:!!toggles[k],lastValueVisible:false,priceLineVisible:false,...(k==='vwap'?{lineStyle:L.LineStyle.Dashed}:{})});
+ for(const k of ['ema9','ema21','vwap'])overlays[k]=lwChart.addLineSeries({color:colors[k],lineWidth:2,visible:!!toggles[k],lastValueVisible:false,priceLineVisible:false,...(k==='vwap'?{lineStyle:L.LineStyle.Dashed,autoscaleInfoProvider:()=>null}:{})});
  volumeSeries=lwChart.addHistogramSeries({priceScaleId:'',visible:!!toggles.volume,priceLineVisible:false,lastValueVisible:false});
  volumeSeries.priceScale().applyOptions({scaleMargins:{top:.82,bottom:0}});
  rsiChart=L.createChart($('rsi-pane'),{
-  width:$('rsi-pane').clientWidth,height:110,
-  layout:{background:{type:L.ColorType.Solid,color:'#0b1422'},textColor:'#b9c8d9',fontSize:10},
-  grid:{vertLines:{color:'#192a40'},horzLines:{color:'#192a40'}},
+  width:$('rsi-pane').clientWidth,height:90,
+  layout:{background:{type:L.ColorType.Solid,color:'#10151f'},textColor:'#b9c8d9',fontSize:10},
+  grid:{vertLines:{color:'#222b3a'},horzLines:{color:'#222b3a'}},
   rightPriceScale:{borderColor:'#35475f'},timeScale:{visible:false,borderColor:'#35475f'},
   handleScroll:false,handleScale:false,crosshair:{mode:L.CrosshairMode.Normal}
  });
@@ -4145,7 +4150,7 @@ function initChart(){
   const date=new Date(Number(param.time)*1000).toLocaleString('en-US',{timeZone:'America/New_York'});
   $('tooltip').textContent=date+' · O '+fmt(r.open)+' H '+fmt(r.high)+' L '+fmt(r.low)+' C '+fmt(r.close);
  });
- const resize=()=>{if(!lwChart)return;lwChart.applyOptions({width:$('canvas').clientWidth,height:$('canvas').clientHeight});rsiChart.applyOptions({width:$('rsi-pane').clientWidth,height:110})};
+ const resize=()=>{if(!lwChart)return;lwChart.applyOptions({width:$('canvas').clientWidth,height:$('canvas').clientHeight});rsiChart.applyOptions({width:$('rsi-pane').clientWidth,height:90})};
  if(window.ResizeObserver){new ResizeObserver(resize).observe($('canvas'));new ResizeObserver(resize).observe($('rsi-pane'))}else window.addEventListener('resize',resize);
  return true;
 }
@@ -4185,7 +4190,7 @@ function redrawData(preserve=true){
  rsiSeries.setData((D.rows||[]).filter(r=>Number.isFinite(r.t)).map(r=>Number.isFinite(r.rsi)?{time:r.t,value:r.rsi}:{time:r.t}));
  $('rsi-pane').style.display=toggles.rsi?'block':'none';
  for(const l of levelLines)candleSeries.removePriceLine(l);levelLines=[];
- for(const [value,label,color] of [[D.target,'TARGET','#f1c46b'],[D.support,'SUPPORT','#00dfb5'],[D.resistance,'RESISTANCE','#e64b4b']]){
+ for(const [value,label,color] of [[D.target,'TARGET','#f1c46b'],[D.support,'SOPORTE','#00dfb5'],[D.resistance,'RESISTENCIA','#e64b4b']]){
   if(Number.isFinite(value))levelLines.push(candleSeries.createPriceLine({price:value,color,lineWidth:1,lineStyle:LightweightCharts.LineStyle.Dashed,axisLabelVisible:true,title:label}));
  }
  try{
@@ -4729,6 +4734,15 @@ def live_dashboard():
 #alpha-stable-panel .ob-scan-votes.exchanges {{grid-template-columns:repeat(5,minmax(0,1fr))}}
 #alpha-stable-panel .ob-scan-label {{font-size:10px;font-weight:750;color:#9cb3d3;margin:11px 0 4px}}
 #alpha-stable-panel .ob-scan-note {{display:block;color:#8fa7c3;font-size:9px;margin-top:9px}}
+#alpha-stable-panel .refapp {{background:#090d15!important;padding:0!important;gap:6px!important}}
+#alpha-stable-panel .ob-hero,#alpha-stable-panel .ob-stat {{background:#111722!important;border:1px solid #283244!important;box-shadow:none!important;border-radius:9px!important}}
+#alpha-stable-panel .ob-header {{padding:5px 0!important;margin:0 0 6px!important}}
+#alpha-stable-panel .ob-hero {{padding:10px!important}}
+#alpha-stable-panel .rhero {{box-shadow:none!important;margin:5px 0!important;min-height:0!important;padding:8px!important}}
+#alpha-stable-panel .ob-stats {{margin:7px 0!important}}
+#alpha-stable-panel .ob-stat {{padding:8px!important}}
+#alpha-stable-panel .ob-logo {{background:#182132!important;border-color:#30394f!important}}
+.stApp,[data-testid="stAppViewContainer"] {{background:#090d15!important}}
 </style>
 <div class="refapp dir-{active.lower() if active in ("UP","DOWN") else "wait"}" style="--accent:{accent};--glow:{glow};--soft:{soft};">
   <div class="ob-header">
@@ -4757,24 +4771,8 @@ def live_dashboard():
     <div class="ob-stat"><small>ACIERTO</small><b style="color:#ffc66b">{ob_accuracy(ob_stats)}</b></div>
   </div>
   <a class="ob-hist" href="?page=settings" target="_self"><span>1ª señal · Pendientes {ob_count(ob_stats,'pending')}</span><span>Historial ›</span></a>
-  {scanner_html}
-  <details class="ob-details"><summary>LECTOR DE CIERRE <b>{reader_percent_label if reader_active else '—'}</b></summary>{reader_html}</details>
-  <details class="ob-details"><summary>DETALLES TÉCNICOS <b>{ema_display} · RSI {sig['rsi']:.0f}</b></summary>
-  <section class="rcard tech">
-    <div class="techhead"><span>DETALLES TÉCNICOS</span><span>⌃</span></div>
-    <div class="techrow">
-      <div><small>1ª SEÑAL</small><b style="color:{first_color}">{first_signal}</b><i>{first_time}</i></div>
-      <div><small>KALSHI · PRECIO</small><b>{f"{round_signal['entry_price'] * 100:.0f}¢" if round_signal['entry_price'] is not None else "—"}</b><i>{round_signal["entry_quality"]}</i></div>
-      <div><small>EMA</small><b class="{ema_class}">{ema_display}</b><i>9 / 21</i></div>
-      <div><small>RSI</small><b class="{rsi_class}">{sig["rsi"]:.0f}</b><i>14</i></div>
-      <div><small>MOMENTUM</small><b class="{mom_class}">{sig["mom3"]:+.2f}</b><i>3 MIN</i></div>
-    </div>
-  </section>
-
-  </details>
-  <div class="ob-charttitle"><span>Gráfica de Bitcoin</span><small>VELAS · INDICADORES</small></div>
 </div>
-<div class="ticker">{ticker} • SCORE {sig["final_score"]:+.2f}</div>
+
 """
     # Cambia solo texto y atributos, manteniendo nodos existentes.
     # La UI vive fuera del fragmento; este fragmento sigue calculando cada 2 s.
@@ -4878,6 +4876,7 @@ def live_dashboard():
                 chart_df, coinbase_live_price if coinbase_live_ok else None,
                 target, active, chart_timeframe, sig, whale, market, btc_df,
             )
+            chart_payload["scanner_html"] = scanner_html
             # The iframe preserves its controls and receives the same payload as its initial render.
             payload_script = json.dumps(chart_payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
             st.session_state["_alpha_chart_html_initial"] = _NEON_HTML.replace("__PAYLOAD__", payload_script)
@@ -5211,6 +5210,7 @@ def _ob_scan(df, target, price, feeds, now=None):
     mom=float(last["mom3"]); accel=mom-float(prev["mom3"])
     direction="UP" if mom>0 else "DOWN" if mom<0 else "MIXTO"
     out["momentum"]=mom
+    out["momentum_history"]=[float(v) for v in i["mom3"].tail(8) if math.isfinite(float(v))]
     out["acceleration"]=direction+" · "+("ACELERANDO" if mom*accel>0 else "DESACELERANDO" if mom*accel<0 else "ESTABLE")
     atr=float(last["atr"]); avg=float(i["atr"].tail(50).mean())
     technical={"UP":sum((last["ema9"]>last["ema21"],last["rsi"]>=55,last["macd_hist"]>0,mom>0)),
@@ -5239,24 +5239,27 @@ def _ob_scan(df, target, price, feeds, now=None):
 
 def _ob_scanner_html(scan):
     s=scan or {}
-    def paint(v):
-        color="#4cdbb8" if v in ("UP","CONCORDANCIA UP") else "#ff7785" if v in ("DOWN","CONCORDANCIA DOWN") else "#a1b2cb"
-        return f'<b style="color:{color}">{html.escape(str(v))}</b>'
-    def cells(items):
-        return "".join(f'<div class="ob-scan-cell"><small>{html.escape(str(k))}</small>{paint(v)}</div>' for k,v in items)
-    def num(v, fmt="", suffix=""):
+    def esc(v): return html.escape(str(v))
+    def num(v, fmt=".2f", suffix=""):
         return "—" if v is None else format(v,fmt)+suffix
-    feeds=s.get("feeds",{})
-    mtf=s.get("mtf",{})
-    score=s.get("score")
-    return ('<section class="ob-scan"><div class="ob-scan-head"><b>MARKET SCANNER</b>'
-        +paint("CONCORDANCIA "+s["direction"] if s.get("direction") else "NEUTRAL")+'</div><div class="ob-scan-strength"><span>FUERZA TÉCNICA · '
-        +html.escape(s.get("strength","SIN DATOS"))+'</span><b>'+num(score,".0f","%")+'</b></div>'
-        +'<div class="ob-scan-track"><i style="width:'+str(score or 0)+'%"></i></div>'
-        +'<div class="ob-scan-grid">'+cells([("Momentum",num(s.get("momentum"),"+.3f","%")),("Impulso",s.get("acceleration","—")),("Presión target",num(s.get("pressure"),"+.2f"," ATR")),("Setup",s.get("setup","—")),("Ubicación",s.get("location","—")),("Zona",s.get("zone","—")),("Volatilidad",s.get("volatility","—")),("Dispersión USD/USDT",num(s.get("spread"),".3f","%"))])+'</div>'
-        +'<div class="ob-scan-label">CONFIRMACIÓN TEMPORAL · '+str(max(s.get("mtf_count",{}).values(),default=0))+'/3</div><div class="ob-scan-votes">'+cells([(n+"m",mtf.get(n,"SIN DATOS")) for n in ("1","5","15")])+'</div>'
-        +'<div class="ob-scan-label">EXCHANGES SPOT · '+str(max(s.get("exchange_count",{}).values(),default=0))+'/5 coinciden · '+str(s.get("available",0))+'/5 fuentes</div><div class="ob-scan-votes exchanges">'+cells([(n,feeds.get(n,"SIN DATOS")) for n in _OB_EXCHANGES])+'</div>'
-        +'<small class="ob-scan-note">Velas cerradas · fuerza de concordancia, no probabilidad de ganar. USD y USDT pueden divergir.</small></section>')
+    def cls(v):
+        return "positive" if v=="UP" else "negative" if v=="DOWN" else "muted"
+    def side(v): return "↑ UP" if v=="UP" else "↓ DOWN" if v=="DOWN" else "— MIXTO" if v in ("MIXTO","NEUTRAL","MIXED") else esc(v)
+    feeds=s.get("feeds",{}); mtf=s.get("mtf",{}); score=s.get("score")
+    mom=s.get("momentum"); mc="positive" if mom is not None and mom>0 else "negative" if mom is not None and mom<0 else "muted"
+    mrows="".join(f'<div class="mtfrow"><span>{n}m</span><b class="{cls(mtf.get(n))}">{side(mtf.get(n,"SIN DATOS"))}</b></div>' for n in ("1","5","15"))
+    tiles="".join(f'<div class="feed"><b class="{cls(feeds.get(n))}">{esc(n[0].upper())}</b><small>{esc(n.title())}</small></div>' for n in _OB_EXCHANGES)
+    counts=s.get("exchange_count",{}); ups=counts.get("UP",0); downs=counts.get("DOWN",0); available=s.get("available",0)
+    history=s.get("momentum_history",[])
+    maximum=max([abs(v) for v in history]+[.001])
+    bars="".join(f'<i class="{"positive" if v>=0 else "negative"}" style="height:{max(3,round(abs(v)/maximum*30))}px"></i>' for v in history)
+    pressure=s.get("pressure"); pc="positive" if pressure is not None and pressure>0 else "negative" if pressure is not None and pressure<0 else "muted"
+    return f'''<div class="intelligence"><div class="intelhead"><b>⌁ Inteligencia de mercado</b><small>ANÁLISIS 15M</small></div>
+    <div class="intelgrid"><article><header>MOMENTUM <span>ϟ</span></header><strong class="{mc}">{num(mom,"+.2f","%")}</strong><div class="mombars">{bars}</div><small class="{mc}">{esc(s.get("acceleration","—"))}</small></article>
+    <article><header>TEMPORALIDADES <span>▱</span></header>{mrows}</article></div>
+    <article class="exchangebox"><header>CONSENSO ENTRE EXCHANGES <span class="{cls('UP' if ups>downs else 'DOWN' if downs>ups else '')}">{max(ups,downs)}/5</span></header><div class="feedgrid">{tiles}</div><footer>{ups} alcistas · {downs} bajistas · {available-ups-downs} mixtos · {5-available} sin datos <span>Spread {num(s.get("spread"),".2f","%")}</span></footer></article>
+    <div class="intelgrid"><article><header>PRESIÓN TARGET</header><strong class="{pc}">{num(pressure,"+.2f"," ATR")}</strong></article><article><header>VOLATILIDAD</header><strong class="positive">{esc(s.get("volatility","—")).title()}</strong></article></div>
+    <div class="intelgrid"><article><header>FUERZA TÉCNICA</header><strong>{num(score,".0f","%")}</strong><small>{esc(s.get("strength","—"))}</small></article><article><header>SETUP</header><strong>{esc(s.get("setup","—"))}</strong><small>{esc(s.get("location","—"))} · {esc(s.get("zone","—"))}</small></article></div><p class="intelnote">Velas cerradas · consenso técnico, no probabilidad de ganar.</p></div>'''
 
 
 def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None,
@@ -5816,7 +5819,7 @@ else:
             'let frame=host.querySelector("iframe");'
             'if(!frame){frame=document.createElement("iframe");'
             'frame.setAttribute("title","Gráfica BTC interactiva");'
-            'frame.style.cssText="width:100%;height:1830px;border:0;display:block;background:#0b1422";'
+            'frame.style.cssText="width:100%;height:780px;border:0;display:block;background:#090d15";'
             'frame.setAttribute("scrolling","yes");'
             'frame.srcdoc=' + safe_html + ';host.appendChild(frame);}'
             'window.__alphaPushChart=function(payload){'
