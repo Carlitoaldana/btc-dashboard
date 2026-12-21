@@ -32,8 +32,10 @@ st.set_page_config(
 NEW_ROUND_WAIT = 8
 NEW_ENTRY_LOCK = 75
 
+# Dos lecturas coherentes, separadas por al menos 2 s (mínimo 2 s).
+SIGNAL_CONFIRM_READINGS = 2
 SIGNAL_CONFIRM_INTERVAL = 2.0
-# Edad máxima de la lectura en vivo para la primera señal.
+# Caducidad operativa: una pausa >10s reinicia las lecturas pendientes.
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
@@ -57,6 +59,7 @@ DOWN_THRESHOLD = -4.0
 
 FLIP_UP_THRESHOLD = 4.75
 FLIP_DOWN_THRESHOLD = -4.75
+FLIP_CONFIRMATIONS = 2
 
 # =========================================================
 # DISEÑO MOBILE — BASADO EN LA REFERENCIA APROBADA
@@ -953,15 +956,6 @@ section.main .block-container > * {
     transform: none !important;
   }
 }
-
-/* OBSIDIAN: nuevo exterior, sin imagen de fondo ni franjas doradas. */
-html,body,.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],section.main{background:#060911!important}
-[data-testid="stMain"] .block-container,section.main .block-container{
- background:#060911!important;background-image:none!important;
- width:100%!important;max-width:520px!important;padding:10px 11px 20px!important}
-[data-testid="stMain"] .block-container::before,section.main .block-container::before{display:none!important;content:none!important;background:none!important}
-@media(min-width:601px) and (max-width:1199px){
- [data-testid="stMain"] .block-container,section.main .block-container{max-width:760px!important;padding:12px 16px 24px!important}}
 </style>
 """,
     unsafe_allow_html=True,
@@ -1667,52 +1661,6 @@ def history_stats(df):
                 win_rate=wins/decided*100 if decided else 0.0)
 
 
-# Obsidian starts a new DISPLAY epoch without deleting old official history.
-OBSIDIAN_STATS_DB = "btc_obsidian_stats_epoch_v1.db"
-
-@st.cache_resource
-def obsidian_epoch():
-    conn = sqlite3.connect(OBSIDIAN_STATS_DB, timeout=2)
-    try:
-        with conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS stats_epoch (id INTEGER PRIMARY KEY CHECK(id=1), started_at TEXT NOT NULL)")
-            conn.execute("INSERT OR IGNORE INTO stats_epoch VALUES (1,?)", (datetime.now(timezone.utc).isoformat(),))
-            return conn.execute("SELECT started_at FROM stats_epoch WHERE id=1").fetchone()[0]
-    finally:
-        conn.close()
-
-@st.cache_data(ttl=8, show_spinner=False)
-def obsidian_history_stats(started_at):
-    conn = None
-    try:
-        conn = sqlite3.connect("file:" + HISTORY_DB + "?mode=ro", uri=True, timeout=0.2)
-        rows = conn.execute("""
-        SELECT CASE
-            WHEN first_signal IS NULL OR first_signal NOT IN ('UP','DOWN') THEN 'NO TRADE'
-            WHEN verification_status IS NULL OR verification_status != 'official' THEN 'PENDIENTE'
-            WHEN official_result IS NULL OR official_result NOT IN ('yes','no') THEN 'PENDIENTE'
-            WHEN first_signal = CASE official_result WHEN 'yes' THEN 'UP' WHEN 'no' THEN 'DOWN' END THEN 'GANADA'
-            ELSE 'PERDIDA' END
-        FROM round_history
-        WHERE julianday(COALESCE(NULLIF(first_signal_time,''),closed_at)) >= julianday(?)
-        """, (started_at,)).fetchall()
-        return history_stats(pd.DataFrame(rows,columns=['Estado']))
-    except (OSError,sqlite3.Error):
-        return None
-    finally:
-        if conn is not None: conn.close()
-
-def obsidian_stats():
-    try: return obsidian_history_stats(obsidian_epoch())
-    except (OSError,sqlite3.Error): return None
-
-def ob_count(stats,key):
-    return str(stats[key]) if stats is not None else "—"
-
-def ob_accuracy(stats):
-    return f"{stats['win_rate']:.1f}%" if stats and stats['decided'] else "—"
-
-
 # =========================================================
 # COINBASE — VELAS ORIGINALES DE 1 MINUTO
 # =========================================================
@@ -1815,121 +1763,6 @@ def get_btc_data():
     return _fetch_current_btc_candles()
 
 
-CHART_INTERVAL_30S = 30
-CHART_30S_HISTORY_BARS = 180
-CHART_30S_INITIAL_SECONDS = 180
-CHART_30S_MAX_PAGES = 6
-
-
-def _record_chart_trade(candles, seconds, timestamp, trade_id, price, size):
-    bucket = int(timestamp) // seconds * seconds
-    order = (timestamp, int(trade_id))
-    bar = candles.setdefault(bucket, {
-        "open": price, "high": price, "low": price, "close": price,
-        "volume": 0.0, "first": order, "last": order,
-    })
-    if order < bar["first"]:
-        bar["open"], bar["first"] = price, order
-    if order > bar["last"]:
-        bar["close"], bar["last"] = price, order
-    bar["high"] = max(bar["high"], price)
-    bar["low"] = min(bar["low"], price)
-    bar["volume"] += size
-
-
-def _observed_chart_frame(candles, seconds, now):
-    cutoff = int(now.timestamp()) // seconds * seconds - (CHART_30S_HISTORY_BARS - 1) * seconds
-    frame = pd.DataFrame(
-        [(pd.to_datetime(bucket, unit="s", utc=True), bar["open"], bar["high"],
-          bar["low"], bar["close"], bar["volume"])
-         for bucket, bar in sorted(candles.items()) if bucket >= cutoff],
-        columns=["time", "open", "high", "low", "close", "volume"],
-    )
-    frame["time"] = pd.to_datetime(frame["time"], utc=True)
-    return frame.astype(dict.fromkeys(("open", "high", "low", "close", "volume"), float))
-
-
-def _fetch_chart_trade_pages(session, last_trade_id, cutoff):
-    """Fetch overlapping trade pages until the existing tape or time window."""
-    trades = {}
-    cursor = None
-    for _ in range(CHART_30S_MAX_PAGES):
-        params = {"limit": 1000}
-        if cursor is not None:
-            params["after"] = cursor
-        response = session.get(
-            "https://api.exchange.coinbase.com/products/BTC-USD/trades",
-            params=params, timeout=4,
-        )
-        response.raise_for_status()
-        rows = response.json()
-        if not isinstance(rows, list):
-            raise ValueError("Respuesta de operaciones de Coinbase inválida.")
-        for row in rows:
-            trade_id = int(row["trade_id"])
-            if last_trade_id is not None and trade_id <= last_trade_id:
-                return trades, False, True
-            stamp = datetime.fromisoformat(row["time"].replace("Z", "+00:00")).timestamp()
-            if stamp < cutoff:
-                return trades, True, False
-            price, volume = float(row["price"]), float(row["size"])
-            if price > 0 and volume > 0 and np.isfinite(price) and np.isfinite(volume):
-                trades[trade_id] = (stamp, price, volume)
-        next_cursor = response.headers.get("CB-AFTER")
-        if not rows or not next_cursor or next_cursor == cursor:
-            break
-        cursor = next_cursor
-    return trades, False, False
-
-
-def _refresh_chart_30s(session, candles, last_trade_id, now):
-    bucket = int(now) // CHART_INTERVAL_30S * CHART_INTERVAL_30S
-    history_start = bucket - (CHART_30S_HISTORY_BARS - 1) * CHART_INTERVAL_30S
-    cutoff = history_start if last_trade_id is not None else bucket - CHART_30S_INITIAL_SECONDS
-    trades, reached_cutoff, overlaps = _fetch_chart_trade_pages(session, last_trade_id, cutoff)
-    if not trades:
-        return candles, last_trade_id
-    if not overlaps:
-        candles = {}
-        if not reached_cutoff:
-            # The oldest fetched bucket may be partial when the page limit is hit.
-            oldest = min(stamp for stamp, _, _ in trades.values())
-            cutoff = (int(oldest) // CHART_INTERVAL_30S + 1) * CHART_INTERVAL_30S
-            if not any(stamp >= cutoff for stamp, _, _ in trades.values()):
-                return {}, None
-    else:
-        candles = {stamp: bar.copy() for stamp, bar in candles.items() if stamp >= history_start}
-    for trade_id, (stamp, price, volume) in trades.items():
-        if stamp >= cutoff:
-            _record_chart_trade(candles, CHART_INTERVAL_30S, stamp, trade_id, price, volume)
-    return candles, max(trades)
-
-
-def _run_chart_30s_feed(snapshot, lock):
-    candles, last_trade_id = {}, None
-    with requests.Session() as session:
-        session.headers["User-Agent"] = "MacalyAlphaBot/4.6.1-chart"
-        while True:
-            try:
-                candles, last_trade_id = _refresh_chart_30s(session, candles, last_trade_id, time.time())
-                with lock:
-                    snapshot["candles"] = candles
-            except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-                time.sleep(5)
-                continue
-            time.sleep(2)
-
-
-@st.cache_resource(validate=lambda feed: feed[2].is_alive())
-def _chart_30s_feed():
-    snapshot = {"candles": {}}
-    lock = threading.Lock()
-    worker = threading.Thread(target=_run_chart_30s_feed, args=(snapshot, lock),
-                              name="btc-chart-30s", daemon=True)
-    worker.start()
-    return snapshot, lock, worker
-
-
 def get_coinbase_whale_flow(flow_state=None):
     """Lee presión agresiva de Coinbase en ventanas 10s/30s/60s y conserva alertas breves."""
     response = requests.get(
@@ -1944,8 +1777,7 @@ def get_coinbase_whale_flow(flow_state=None):
         raise ValueError("Coinbase no devolvió operaciones recientes.")
 
     now = pd.Timestamp.now(tz="UTC").timestamp()
-    if flow_state is None:
-        flow_state = st.session_state
+    flow_state = st.session_state if flow_state is None else flow_state
     tape = flow_state.setdefault("whale_flow_tape", [])
     seen = flow_state.setdefault("whale_seen_ids", {})
 
@@ -1997,10 +1829,8 @@ def get_coinbase_whale_flow(flow_state=None):
 
     alert = flow_state.get("whale_flow_alert")
     if qualifies:
-        same_event = alert and alert.get("direction") == d10 and now - alert["time"] <= 12
-        event_start = alert.get("event_start", now) if same_event else now
         alert = {
-            "direction": d10, "time": now, "event_start": event_start,
+            "direction": d10, "time": now,
             "buy": b30, "sell": s30, "total": t30,
             "imbalance": i30, "buy10": b10, "sell10": s10,
         }
@@ -2352,10 +2182,10 @@ def _internal_impulse_context(one, price, atr, mom3, mom15, rvol):
 def _entry_route_checks(sig, seconds_left):
     """Evaluate both sides from the same evidence; shared by engine and UI."""
     required = ("rsi", "rsi3", "adx3", "vwap_atr", "macd1", "macd3",
-                "vol_ratio", "mom3", "target_atr")
+                "vol_ratio", "mom3", "target_atr", "price_ema9_atr")
     if sig.get("data_valid") is False or any(_plan_number(sig.get(k)) is None for k in required):
         return {"valid":False, "sides":{}, "noise_ok":False}
-    r1,r3,adx,vw,m1,m3,vol,mom,cushion = (float(sig[k]) for k in required)
+    r1,r3,adx,vw,m1,m3,vol,mom,cushion,live_ema = (float(sig[k]) for k in required)
     d3 = sig.get("trend3")
     impulse = sig.get("impulse_internal") or {}
     noise_ok = not (abs(vw)<.18 and (sig.get("distance") is None or abs(cushion)<.22) and adx<20)
@@ -2366,6 +2196,7 @@ def _entry_route_checks(sig, seconds_left):
         strength = float(impulse.get("up" if up else "down", 0))
         reliable = bool(impulse.get("reliable"))
         current = [
+            ("EMA de 1 minuto y precio actual a favor", sig.get("ema") == ("BULL" if up else "BEAR") and live_ema*sign>0),
             ("RSI y momentum actuales a favor", (r1>=53 if up else r1<=47) and mom*sign>=.025),
             ("MACD de 1 minuto y VWAP a favor", m1*sign>0 and vw*sign>=.03),
             ("Impulso actual sin agotamiento detectado", not exhausted),
@@ -2405,7 +2236,7 @@ def _entry_route_checks(sig, seconds_left):
         flow_ok = flow.get("direction")==side and flow.get("valid",False)
         routes.append(("FLUJO + IMPULSO", [
             ("Flujo agresor significativo a favor", flow_ok),
-            ("RSI y MACD actuales a favor", (r1>=50 if up else r1<=50) and m1*sign>0),
+            ("RSI, MACD y precio actuales a favor", (r1>=50 if up else r1<=50) and m1*sign>0 and live_ema*sign>0),
             ("Momentum y VWAP a favor", mom*sign>=.012 and vw*sign>=-.04),
             ("Tendencia de 3 minutos compatible o momentum reforzado", d3 != other or mom * sign >= .025),
             ("Impulso fiable sin agotamiento", reliable and not exhausted),
@@ -2418,67 +2249,202 @@ def _entry_route_checks(sig, seconds_left):
             if -sign*cushion>tolerance:
                 target_ok = (reliable and strength>=.75 and mom*sign>.04 and not exhausted
                              and (all(ok for _,ok in current) or d3 == side))
-        # El UT cubre un solo indicador, incluso dentro de un requisito combinado.
-        technical_indicators = {
-            "Tendencia de 3 minutos a favor": [("structure", "tendencia 3m", d3 == side)],
-            "Fuerza de tendencia o RSI suficientes": [
-                ("adx_or_rsi", "ADX o RSI 3m", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
-            ],
-            "MACD de 3 minutos a favor": [("macd", "MACD 3m", m3 * sign > 0)],
-            "Momentum de 3 minutos a favor": [("momentum", "momentum 3m", mom * sign > .015)],
-            "RSI y momentum actuales a favor": [
-                ("oscillator", "RSI 1m", r1 >= 53 if up else r1 <= 47),
-                ("momentum", "momentum 3m", mom * sign >= .025),
-            ],
-            "MACD de 1 minuto y VWAP a favor": [
-                ("macd", "MACD 1m", m1 * sign > 0),
-                ("vwap", "VWAP", vw * sign >= .03),
-            ],
-            "VWAP y momentum actual respaldan la tendencia": [
-                ("vwap", "VWAP", vw > -.15 if up else vw < .15),
-                ("momentum", "momentum 3m", mom * sign >= .012),
-            ],
-            "RSI de 1 minuto y VWAP a favor": [
-                ("oscillator", "RSI 1m", r1 >= 52 if up else r1 <= 48),
-                ("vwap", "VWAP", vw * sign >= .05),
-            ],
-        }
         sides[side] = []
         for name,checks in routes:
-            missing = [label for label, ok in checks if not ok]
-            ut_replaced = None
-            if sig.get("ut_direction") == side and len(missing) == 1:
-                unmet = [(key, indicator) for key, indicator, ok
-                         in technical_indicators.get(missing[0], ()) if not ok]
-                if len(unmet) == 1:
-                    ut_replaced, indicator = unmet[0]
-                    checks = [(f"UT cubre {indicator}", True) if label == missing[0]
-                              else (label, ok) for label, ok in checks]
-                    name += " + UT"
             checks = checks+[("Fuera de la zona de ruido",noise_ok),
-                            ("Distancia al target y tiempo respaldan la dirección",target_ok),
-                            ("UT vigente a favor", sig.get("ut_direction") == side)]
-            sides[side].append({"name":name,"checks":checks,"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
+                            ("Distancia al target y tiempo respaldan la dirección",target_ok)]
+            sides[side].append({"name":name,"checks":checks,"met":sum(bool(ok) for _,ok in checks),
                                 "total":len(checks),"complete":all(bool(ok) for _,ok in checks)})
     return {"valid":True,"sides":sides,"noise_ok":noise_ok}
 
 
-def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None,
-                                 ut_direction=None):
+
+
+def _structure_context(df, price, atr, rvol):
+    """Same previous-20-candle levels used by the chart; no look-ahead.
+
+    Distinguish confirmed breaks from rejection, rather than treating every
+    touch of a level as a reversal. ATR scales the comparison to volatility.
+    """
+    candles = df.tail(22)
+    if len(candles) < 21:
+        return {"available": False, "support": None, "resistance": None,
+                "up_blocked": False, "down_blocked": False, "event": "INSUFFICIENT_DATA"}
+    prior = candles.iloc[-21:-1]
+    last = candles.iloc[-1]
+    support = float(prior["low"].min())
+    resistance = float(prior["high"].max())
+    op, hi, lo, close = (float(last[k]) for k in ("open", "high", "low", "close"))
+    span = max(hi-lo, 1e-9)
+    body = abs(close-op)
+    upper_wick = hi-max(op, close)
+    lower_wick = min(op, close)-lo
+    # Rejection requires a level test and a meaningful counter-direction candle.
+    rejection_up = (hi >= resistance and close < resistance and close < op
+                    and upper_wick >= body * 0.7 and upper_wick/span >= .25)
+    rejection_down = (lo <= support and close > support and close > op
+                      and lower_wick >= body * 0.7 and lower_wick/span >= .25)
+    # Confirmed continuation requires closing beyond the level with a body
+    # in the breakout direction and volume or a meaningful ATR-sized body.
+    break_up = (close > resistance and close > op and
+                (rvol >= 1.15 or body >= atr*.45))
+    break_down = (close < support and close < op and
+                  (rvol >= 1.15 or body >= atr*.45))
+    # Near a boundary without breakout confirmation, do not chase into it
+    # when the last candle is already turning against the proposed entry.
+    near_resistance = 0 <= resistance-price <= atr*.45
+    near_support = 0 <= price-support <= atr*.45
+    up_blocked = bool(rejection_up or (near_resistance and close < op and not break_up))
+    down_blocked = bool(rejection_down or (near_support and close > op and not break_down))
+    event = ("RESISTANCE_REJECTION" if rejection_up else
+             "SUPPORT_REJECTION" if rejection_down else
+             "BREAKOUT_UP" if break_up else "BREAKOUT_DOWN" if break_down else
+             "NEAR_RESISTANCE" if near_resistance else
+             "NEAR_SUPPORT" if near_support else "NONE")
+    return {"available": True, "support": support, "resistance": resistance,
+            "up_blocked": up_blocked, "down_blocked": down_blocked,
+            "break_up": bool(break_up), "break_down": bool(break_down),
+            "event": event}
+
+
+
+def _level_decision_context(df, price, atr, seconds_left, target, mom3, rsi, rvol, whale):
+    """Unified price-structure decision for the OFFICIAL signal only.
+
+    Look for repeatedly tested zones, current rejection/continuation, and the
+    remaining time relative to target distance. No fixed BTC dollar limits.
+    """
+    ctx = {"event":"NONE", "veto":None, "reversal":None,
+           "support":None, "resistance":None, "breakout":None}
+    if len(df) < 26 or not np.isfinite(atr) or atr <= 0:
+        return ctx
+    past = df.iloc[-65:-3]
+    recent = df.iloc[-3:]
+    if len(past) < 20:
+        return ctx
+    support = float(past["low"].min())
+    resistance = float(past["high"].max())
+    tol = float(atr) * .40
+    upper_tests = int((past["high"] >= resistance-tol).sum())
+    lower_tests = int((past["low"] <= support+tol).sum())
+    latest = recent.iloc[-1]
+    previous = recent.iloc[-2]
+    close = float(latest["close"])
+    prev_close = float(previous["close"])
+    op = float(latest["open"])
+    hi = float(latest["high"])
+    lo = float(latest["low"])
+    volume_ok = bool(rvol >= 1.05)
+    whale = whale if isinstance(whale,dict) else {}
+    buy = float(whale.get("buy30") or 0)
+    sell = float(whale.get("sell30") or 0)
+    bearish_pressure = mom3 < 0 and (rsi < 52 or sell > buy)
+    bullish_pressure = mom3 > 0 and (rsi > 48 or buy > sell)
+    # Breakout confirmation uses direction, continuation and volume/impulse.
+    breakout_up = (close > resistance+tol and prev_close > resistance
+                   and close >= prev_close and (volume_ok or mom3 > .04))
+    breakout_down = (close < support-tol and prev_close < support
+                     and close <= prev_close and (volume_ok or mom3 < -.04))
+    ctx.update(support=support,resistance=resistance,
+               resistance_tests=upper_tests,support_tests=lower_tests)
+    if breakout_up:
+        ctx.update(event="BREAKOUT_UP",breakout="UP")
+        return ctx
+    if breakout_down:
+        ctx.update(event="BREAKOUT_DOWN",breakout="DOWN")
+        return ctx
+    # A rejection may begin with a wick, but requires a counter-move.
+    rejected_resistance = (upper_tests >= 2
+        and float(recent["high"].max()) >= resistance-tol
+        and close < resistance and close < prev_close and bearish_pressure)
+    rejected_support = (lower_tests >= 2
+        and float(recent["low"].min()) <= support+tol
+        and close > support and close > prev_close and bullish_pressure)
+    if rejected_resistance:
+        ctx.update(event="RESISTANCE_REJECTION",veto="UP",reversal="DOWN")
+    elif rejected_support:
+        ctx.update(event="SUPPORT_REJECTION",veto="DOWN",reversal="UP")
+    else:
+        # At an established boundary, don't chase an old trend into a new
+        # counter-direction candle; no automatic opposite signal.
+        if upper_tests >= 2 and resistance-tol <= price <= resistance+tol and close < op:
+            ctx.update(event="RESISTANCE_WARNING",veto="UP")
+        elif lower_tests >= 2 and support-tol <= price <= support+tol and close > op:
+            ctx.update(event="SUPPORT_WARNING",veto="DOWN")
+    # Close to settlement, countertrend calls need plausible target crossing.
+    # Use observed recent volatility, not a fixed dollar or seconds cutoff.
+    if ctx["reversal"] and seconds_left is not None and target is not None:
+        seconds = max(0.,float(seconds_left))
+        recent_speed = float(recent["close"].diff().abs().dropna().mean()) / 60.
+        travel = max(recent_speed, float(atr)/60.*.35) * seconds
+        distance = float(price)-float(target)
+        required = max(0.,distance) if ctx["reversal"]=="DOWN" else max(0.,-distance)
+        if seconds <= 0 or required > travel:
+            ctx["reversal"] = None
+            ctx["event"] += "_TARGET_UNREACHABLE"
+    return ctx
+
+
+OPENING_TARGET_LEVEL_MIN_DISTANCE_USD = 60.0
+
+
+def _opening_level_gate(df, price, atr, rvol, target=None):
+    """Opening protection based on the SAME previous 20 candles as the chart.
+
+    Block chasing a boundary, not a confirmed counter-direction rejection.
+    A verified break can authorize continuation. This is an opening-entry
+    gate, not a prohibition throughout the entire round.
+    """
+    result = {"blocked": ["UP", "DOWN"], "reason": "LEVEL_DATA_INSUFFICIENT",
+              "support": None, "resistance": None,
+              "break_up": False, "break_down": False}
+    if (df is None or len(df) < 21 or price is None or target is None
+            or not np.isfinite(float(price)) or not np.isfinite(float(target))
+            or not np.isfinite(float(atr)) or float(atr) <= 0):
+        return result
+    ctx = _structure_context(df, float(price), float(atr), rvol)
+    if not ctx.get("available"):
+        return result
+    support, resistance = ctx["support"], ctx["resistance"]
+    width = float(atr) * .65
+    support_distance = abs(float(target) - support)
+    resistance_distance = abs(float(target) - resistance)
+    near_support = support_distance <= width
+    near_resistance = resistance_distance <= width
+    target_width = max(width, OPENING_TARGET_LEVEL_MIN_DISTANCE_USD)
+    first_signal_blocked = {}
+    if resistance_distance <= target_width and not (ctx["break_up"] and price > resistance):
+        first_signal_blocked["UP"] = "Target cerca de la resistencia · esperando ruptura alcista"
+    if support_distance <= target_width and not (ctx["break_down"] and price < support):
+        first_signal_blocked["DOWN"] = "Target cerca del soporte · esperando ruptura bajista"
+    blocked = []
+    if near_resistance and not ctx["break_up"]:
+        blocked.append("UP")
+    if near_support and not ctx["break_down"]:
+        blocked.append("DOWN")
+    # When the target is clear, a live approach to the boundary also requires
+    # rejection/breakout evidence before chasing through the level.
+    if abs(float(price)-resistance) <= width and not ctx["break_up"]:
+        blocked.append("UP")
+    if abs(float(price)-support) <= width and not ctx["break_down"]:
+        blocked.append("DOWN")
+    result.update(blocked=list(dict.fromkeys(blocked)),
+                  first_signal_blocked=first_signal_blocked,
+                  reason="OPENING_LEVEL_CAUTION" if blocked else "NONE",
+                  support=support, resistance=resistance,
+                  break_up=ctx["break_up"], break_down=ctx["break_down"])
+    return result
+
+
+def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None):
     one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
     l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
     candle_price=float(l1["close"]); price=float(live_price) if live_price is not None else candle_price
     def direction(row):
-        bull=(row["macd_hist"]>=0 and row["plus_di"]>=row["minus_di"])
-        bear=(row["macd_hist"]<=0 and row["minus_di"]>=row["plus_di"])
-        if bull == bear:
-            return "NEUTRAL"
-        return "UP" if bull else "DOWN"
-    d3 = direction(l3)
-    d5 = direction(l5)
-    if ((d5 == "UP" and l5["ema9"] <= l5["ema21"])
-            or (d5 == "DOWN" and l5["ema9"] >= l5["ema21"])):
-        d5 = "NEUTRAL"
+        bull=(row["ema9"]>row["ema21"] and row["macd_hist"]>=0 and row["plus_di"]>=row["minus_di"])
+        bear=(row["ema9"]<row["ema21"] and row["macd_hist"]<=0 and row["minus_di"]>=row["plus_di"])
+        return "UP" if bull else "DOWN" if bear else "NEUTRAL"
+    d3,d5=direction(l3),direction(l5)
     atr=float(l1["atr"]) if pd.notna(l1["atr"]) and l1["atr"]>0 else max(price*.0005,1)
     distance=(price-target) if target is not None else None; distance_pct=(distance/target*100) if target else None
     target_atr=(distance/atr) if distance is not None else 0.0
@@ -2495,17 +2461,47 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         flow_context["valid"] = (flow_side in ("UP","DOWN") and
             float(whale.get("buy30") or 0)+float(whale.get("sell30") or 0)>=500_000 and
             float(whale.get("flow_strength") or 0)>=.20)
-    route_input = {"ut_direction":ut_direction,"rsi":rsi1,"rsi3":rsi3,"adx3":adx3,"vwap_atr":vwap_atr,
+    route_input = {"rsi":rsi1,"rsi3":rsi3,"adx3":adx3,"vwap_atr":vwap_atr,
         "macd1":float(l1["macd_hist"]),"macd3":float(l3["macd_hist"]),"vol_ratio":rvol,
         "mom3":mom3,"target_atr":target_atr,"distance":distance,
+        "price_ema9_atr":(price-float(l1["ema9"]))/atr,
+        "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
         "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
     route_view = _entry_route_checks(route_input, seconds_left)
     eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
                 for side in ("UP","DOWN")}
+    # One coherent structure evaluation, shared by all official entry routes.
+    # PRESEÑAL is computed separately and is not modified.
+    structure = _structure_context(df, price, atr, rvol)
+    levels = _level_decision_context(
+        df, price, atr, seconds_left, target, mom3, rsi1, rvol, whale)
+    structure["level_decision"] = levels
+    if levels["veto"] in ("UP", "DOWN"):
+        eligible[levels["veto"]] = []
+    if levels["reversal"] in ("UP", "DOWN"):
+        side = levels["reversal"]
+        opposite = "DOWN" if side == "UP" else "UP"
+        if not eligible[opposite]:
+            eligible[side].append({
+                "name": "RECHAZO ESTRUCTURAL CONFIRMADO",
+                "checks": [("Nivel probado previamente", True),
+                           ("Rechazo y presión actual", True),
+                           ("Tiempo y distancia al target compatibles", True)],
+                "met": 3, "total": 3, "complete": True})
+    # Preserve chart-level protection; confirmed breakouts may pass it.
+    if structure["up_blocked"] and levels["breakout"] != "UP":
+        eligible["UP"] = []
+    if structure["down_blocked"] and levels["breakout"] != "DOWN":
+        eligible["DOWN"] = []
+    # Mandatory boundary gate on the OFFICIAL entry candidate, independent
+    # of route scoring or EMA momentum. Presignal is untouched.
+    opening_levels = _opening_level_gate(df, price, atr, rvol, target)
+    structure["opening_level_gate"] = opening_levels
+    for blocked_side in opening_levels["blocked"]:
+        eligible[blocked_side] = []
     choices = [side for side in ("UP","DOWN") if eligible[side]]
     candidate = choices[0] if len(choices)==1 else None
-    selected = min(eligible[candidate], key=lambda route: bool(route.get("ut_replaced"))) if candidate else None
-    quality = selected["name"] if selected else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
+    quality = eligible[candidate][0]["name"] if candidate else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
     flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
                     "reason":"FLUJO CORROBORADO" if quality=="FLUJO + IMPULSO" else "CONTEXTO"}
     # Compatibility score: descriptive evidence for existing UI/closing reader; no longer gates entries at +/-4.
@@ -2520,7 +2516,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
     momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
-    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
 
 def build_presignal(sig, seconds_left):
@@ -2678,6 +2674,9 @@ def _direction_evidence(signal):
     if not isinstance(signal, dict) or signal.get("data_valid") is False:
         return {}
     families = {}
+    ema = signal.get("ema")
+    if ema in ("BULL", "BEAR"):
+        families["trend"] = "UP" if ema == "BULL" else "DOWN"
     trend = signal.get("trend3")
     if trend in ("UP", "DOWN"):
         families["structure"] = trend
@@ -2690,54 +2689,94 @@ def _direction_evidence(signal):
     return families
 
 
-def _direction_consistent(candidate, signal):
-    """Confirm a qualified route only when the current UT direction agrees."""
-    if candidate not in ("UP", "DOWN") or not signal or signal.get("data_valid") is False:
-        return False
-    return candidate == signal.get("ut_direction")
+def _direction_consistent(candidate, signal, active=None):
+    """Single policy for entry and reversal, using nonduplicated families.
 
-
-def _round_opening_crosscheck(state, candidate, signal, market, now):
-    """Validate the live price used for this round’s first signal."""
-    state["opening_conflict"] = None
-    if state.get("first_direction") in ("UP", "DOWN"):
-        return candidate
-
-    signal = signal or {}
-    market = market or {}
-    price = _plan_number(signal.get("price"))
-    distance = _plan_number(signal.get("distance"))
-    observed = _plan_number(signal.get("price_observed_at"))
-    source = signal.get("price_source")
-    end = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
-    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
-    if not market.get("open_time") and not pd.isna(end):
-        opened = end - pd.Timedelta(minutes=15)
-
-    if (signal.get("data_valid") is False or source not in ("COINBASE", "KALSHI LIVE")
-            or price is None or price <= 0 or distance is None or observed is None or pd.isna(opened) or pd.isna(end)
-            or not opened.timestamp() <= observed < end.timestamp()
-            or not 0 <= now.timestamp() - observed <= SIGNAL_CONFIRM_MAX_GAP):
-        state["opening_conflict"] = "Esperando lecturas en vivo de esta ronda"
-        return None
-
+    Reversal requires stronger consensus than first entry; a transient
+    oscillation cannot override a previously confirmed signal.
+    """
     if candidate not in ("UP", "DOWN"):
-        state["opening_conflict"] = "Esperando una dirección clara"
+        return False
+    families = _direction_evidence(signal)
+    if len(families) < 3:
+        return False
+    agree = sum(v == candidate for v in families.values())
+    oppose = len(families) - agree
+    if active in ("UP", "DOWN") and active != candidate:
+        return agree >= 3 and oppose == 0
+    return agree >= 3 and agree > oppose
+
+
+def _round_opening_crosscheck(state, candidate, signal, now):
+    """Require fresh directional evidence before the first entry of this ticker.
+
+    Old candles remain context, never sufficient evidence for an opening entry.
+    Each live feed has a separate short tape. Later reversals are unrestricted.
+    """
+    if state.get("first_direction") in ("UP", "DOWN"):
+        state["opening_conflict"] = None
+        return candidate
+    def wait(reason):
+        state["opening_conflict"] = reason
         return None
+    if state.get("opening_gate_revision") != "fresh_first_entry_v1":
+        state.update(opening_gate_revision="fresh_first_entry_v1", opening_live_tapes={})
+    if not signal or signal.get("data_valid") is False:
+        return wait("Esperando datos actuales para la primera señal")
+    price = _plan_number(signal.get("price"))
+    atr = _plan_number(signal.get("atr"))
+    source = signal.get("price_source")
+    if (price is None or price <= 0 or atr is None or atr <= 0
+            or source not in ("COINBASE", "KALSHI LIVE")):
+        return wait("Esperando precio en vivo para la primera señal")
+    stamp = now.timestamp()
+    tapes = state.setdefault("opening_live_tapes", {})
+    tape = tapes.get(source, [])
+    if tape and (stamp < tape[-1][0] or stamp-tape[-1][0] > LIVE_PRICE_MAX_AGE):
+        tape = []
+    tape = [x for x in tape if 0 <= stamp-x[0] <= 30]
+    if not tape or stamp-tape[-1][0] >= SIGNAL_CONFIRM_INTERVAL:
+        tape.append([stamp, price])
+    tapes[source] = tape
+    if candidate not in ("UP", "DOWN"):
+        return wait("Analizando fuerza actual antes de la primera señal")
+    if len(tape) < 3 or tape[-1][0]-tape[0][0] < 6:
+        return wait("Observando movimiento actual antes de la primera señal")
+    prices = [float(x[1]) for x in tape]
+    sign = 1 if candidate == "UP" else -1
+    split = len(prices)//2
+    net = sign*(prices[-1]-prices[0])
+    recent = sign*(prices[-1]-prices[split])
+    travel = sum(abs(y-x) for x,y in zip(prices,prices[1:]))
+    efficiency = net/max(travel, 1e-8)
+    minimum = max(2.0, .10*atr)
+    latest = sign*(prices[-1]-prices[-2])
+    if (net < minimum or recent < .5*minimum or efficiency < .60
+            or latest < -.25*minimum):
+        return wait("Sin fuerza actual suficiente para " + candidate)
+    state["opening_conflict"] = None
     return candidate
+
 
 
 def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
     """One confirmation path for foreground and background. Neutral readings
     cancel pending candidates, never erase a confirmed active direction.
     """
-    if candidate in ("UP", "DOWN") and not _direction_consistent(candidate, signal):
+    # A candidate is not a confirmation when the available directional
+    # evidence contradicts it. Keep the active signal while reassessing.
+    if candidate in ("UP", "DOWN") and not _direction_consistent(candidate, signal, state.get("active_direction")):
         candidate = None
-    candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
-    if candidate in ("UP", "DOWN") and candidate != state.get("active_direction"):
-        scanner = (signal or {}).get("market_scanner") or {}
-        if scanner.get("direction") != candidate:
-            state["opening_conflict"] = "Scanner: falta concordancia de mercados y temporalidades"
+    level_gate = ((signal or {}).get("structure_internal") or {}).get("opening_level_gate") or {}
+    level_wait = level_gate.get("first_signal_blocked", {}).get(candidate)
+    candidate = _round_opening_crosscheck(state, candidate, signal, now)
+    # Opening-only veto. Once the round has a confirmed first direction,
+    # subsequent retention/reversal is governed by its separate checks.
+    if state.get("first_direction") not in ("UP", "DOWN"):
+        if level_wait:
+            state["opening_conflict"] = level_wait
+            candidate = None
+        elif candidate in level_gate.get("blocked", ["UP", "DOWN"]):
             candidate = None
 
     # Recalcular el cierre aquí: las consultas de red pueden agotar el contador.
@@ -2758,7 +2797,8 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
             state[key] = None
         state["pending_count"] = 0
         return
-    # La primera señal requiere una lectura actual de la ronda y un reloj válido.
+    # La primera señal puede confirmarse desde la apertura con datos en vivo
+    # y un reloj de ronda válido.
     if state.get("first_direction") is None and seconds_left is None:
         state["pending_direction"] = None
         state["pending_count"] = 0
@@ -2778,6 +2818,15 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
             state["active_direction"] = None
             state["active_since"] = None
         return
+    source = signal.get("price_source") if signal else None
+    if source in ("KALSHI LIVE", "COINBASE", "COINBASE CANDLE"):
+        if state.get("pending_count", 0) and state.get("pending_price_source") != source:
+            # Tres lecturas deben pertenecer a una misma referencia de precio.
+            state["pending_direction"] = None
+            state["pending_count"] = 0
+            state["pending_since"] = None
+            state["pending_last_at"] = None
+        state["pending_price_source"] = source
     if candidate not in ("UP", "DOWN"):
         state["pending_direction"] = None
         state["pending_count"] = 0
@@ -2794,18 +2843,52 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["pending_last_at"] = None
         return
 
-    state["active_direction"] = candidate
-    state["active_since"] = now
-    if state.get("first_direction") is None:
-        state["first_direction"] = candidate
-        state["first_signal_time"] = now
-        state["first_signal_seconds"] = seconds_left
-        state["first_signal_price"] = (get_yes_ask(market) if candidate == "UP"
-                                       else get_no_ask(market))
-    state["pending_direction"] = None
-    state["pending_count"] = 0
-    state["pending_since"] = None
-    state["pending_last_at"] = None
+    last = state.get("pending_last_at")
+    if isinstance(last, str):
+        try:
+            last = datetime.fromisoformat(last)
+        except ValueError:
+            last = None
+    since = state.get("pending_since")
+    if isinstance(since, str):
+        try:
+            since = datetime.fromisoformat(since)
+        except ValueError:
+            since = None
+
+    if (last is not None and ((now - last).total_seconds() > SIGNAL_CONFIRM_MAX_GAP
+                              or (now - last).total_seconds() < 0)):
+        state["pending_direction"] = None
+        state["pending_count"] = 0
+        state["pending_since"] = None
+        state["pending_last_at"] = None
+        last = since = None
+    if state.get("pending_direction") != candidate:
+        state["pending_direction"] = candidate
+        state["pending_count"] = 1
+        state["pending_since"] = now.isoformat()
+        state["pending_last_at"] = now.isoformat()
+        return
+
+    if last is None or (now - last).total_seconds() >= SIGNAL_CONFIRM_INTERVAL:
+        state["pending_count"] = int(state.get("pending_count", 0)) + 1
+        state["pending_last_at"] = now.isoformat()
+
+    elapsed = (now - since).total_seconds() if since else 0
+    if (state["pending_count"] >= SIGNAL_CONFIRM_READINGS
+            and elapsed >= SIGNAL_CONFIRM_INTERVAL * (SIGNAL_CONFIRM_READINGS - 1)):
+        state["active_direction"] = candidate
+        state["active_since"] = now
+        if state.get("first_direction") is None:
+            state["first_direction"] = candidate
+            state["first_signal_time"] = now
+            state["first_signal_seconds"] = seconds_left
+            state["first_signal_price"] = (get_yes_ask(market) if candidate == "UP"
+                                           else get_no_ask(market))
+        state["pending_direction"] = None
+        state["pending_count"] = 0
+        state["pending_since"] = None
+        state["pending_last_at"] = None
 
 
 def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left):
@@ -2941,7 +3024,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "continuous_history_ia_shadow_v7_active_market_discovery_recent_support_v1_candle_sources_v2_early_signal_v3_round_movement_ut_vote"
+BACKGROUND_DATA_REVISION = "continuous_history_ia_shadow_v7_active_market_discovery_recent_support_v1_candle_sources_v2_early_signal_v2_multi_indicator49_v1_official_3m"
 _BACKGROUND_PRICE_SOURCE = threading.local()
 
 def _background_get_btc_data():
@@ -3075,15 +3158,9 @@ def _background_history_loop(stop_event=None):
                 background_whale = get_coinbase_whale_flow(flow_state)
             except Exception:
                 background_whale = None
-            price_source = getattr(_BACKGROUND_PRICE_SOURCE, "value", None)
-            ut_price = live_price if price_source == "COINBASE" else None
-            if price_source == "KALSHI LIVE":
-                try:
-                    ut_price = get_btc_live_price()
-                except (requests.RequestException, ValueError):
-                    pass
-            sig = build_signal(btc_df, target, seconds_left, live_price, price_source,
-                               whale=background_whale, market=market, ut_live_price=ut_price)
+            sig = build_signal(btc_df, target, seconds_left, live_price,
+                               getattr(_BACKGROUND_PRICE_SOURCE, "value", None),
+                               whale=background_whale)
             if stop_event and stop_event.is_set():
                 break
             active_state = _background_update_state(active_state, sig, market, seconds_left)
@@ -3546,18 +3623,18 @@ def render_history_page():
 .panel{background:#06121a!important}
 
 </style>""", unsafe_allow_html=True)
-    stats=obsidian_stats()
+    df=load_history(2000); stats=history_stats(df)
     st.markdown(f"""
     <a class="settings-back" href="?page=signal" target="_self">← Señal</a>
     <div class="settings-title">⚙ Ajustes</div>
     <div class="settings-sub">Historial y rendimiento · registro automático por ronda</div>
     <div class="history-stats">
-      <div class="history-stat"><div class="history-label">Rondas</div><div class="history-value" style="color:#54c6f5">{ob_count(stats, "total")}</div></div>
-      <div class="history-stat"><div class="history-label">Ganadas</div><div class="history-value" style="color:#00dfb5">{ob_count(stats, "wins")}</div></div>
-      <div class="history-stat"><div class="history-label">Perdidas</div><div class="history-value" style="color:#e64b4b">{ob_count(stats, "losses")}</div></div>
-      <div class="history-stat"><div class="history-label">Acierto</div><div class="history-value" style="color:#f7bd4d">{ob_accuracy(stats)}</div></div>
+      <div class="history-stat"><div class="history-label">Rondas</div><div class="history-value" style="color:#54c6f5">{stats["total"]}</div></div>
+      <div class="history-stat"><div class="history-label">Ganadas</div><div class="history-value" style="color:#00dfb5">{stats["wins"]}</div></div>
+      <div class="history-stat"><div class="history-label">Perdidas</div><div class="history-value" style="color:#e64b4b">{stats["losses"]}</div></div>
+      <div class="history-stat"><div class="history-label">Acierto</div><div class="history-value" style="color:#f7bd4d">{f"{stats['win_rate']:.1f}%" if stats['decided'] else "—"}</div></div>
     </div>
-    <div class="history-note">Pendientes: {ob_count(stats, "pending")} · NO TRADE: {ob_count(stats, "no_trade")} · Desde el inicio de Obsidian · resultados oficiales verificados.</div>
+    <div class="history-note">Pendientes: {stats["pending"]} · NO TRADE: {stats["no_trade"]} · Acierto basado solo en resultados oficiales verificados.</div>
     """, unsafe_allow_html=True)
 
 
@@ -3715,7 +3792,7 @@ import html as _nh
 
 @st.cache_data(ttl=10, show_spinner=False)
 def _neon_chart_history(timeframe):
-    granularity = {"15m": 900, "1h": 3600, "4h": 3600}[timeframe]
+    granularity = {"15m": 900, "1h": 3600, "4h": 3600, "1D": 86400}[timeframe]
     response = requests.get(
         "https://api.exchange.coinbase.com/products/BTC-USD/candles",
         params={"granularity": granularity}, timeout=8,
@@ -3772,93 +3849,23 @@ def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
     return markers
 
 
-def _round_ut_direction(df, live_price, market):
-    market = market or {}
-    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
-    closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
-    if not market.get("open_time") and not pd.isna(closed):
-        opened = closed - pd.Timedelta(minutes=15)
-    now = pd.Timestamp.now(tz="UTC")
-    if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
-        return None
-    bucket = now.floor("min")
-    frame = (df.loc[df["time"] <= bucket, ["time", "close", "high", "low"]]
-             .sort_values("time").drop_duplicates("time").reset_index(drop=True))
-    if frame.empty:
-        return None
-    idx = frame.index[-1]
-    if live_price is not None and frame.at[idx, "time"] == bucket:
-        frame.at[idx, "close"] = live_price
-        frame.at[idx, "high"] = max(frame.at[idx, "high"], live_price)
-        frame.at[idx, "low"] = min(frame.at[idx, "low"], live_price)
-    # The latest UT direction carries across market rounds until the UT flips.
-    markers = _chart_ut_markers(frame)
-    return markers[-1]["direction"] if markers else None
-
-
-def _chart_last_trade_age(frame, now):
-    traded = frame.loc[pd.to_numeric(frame["volume"], errors="coerce").gt(0), "time"]
-    if traded.empty:
-        return None
-    latest = pd.to_datetime(traded, utc=True, errors="coerce").max()
-    return max(0.0, (now - latest).total_seconds()) if pd.notna(latest) else None
-
-
-@st.cache_data(ttl=15, show_spinner=False)
-def _neon_kraken_backup():
-    try:
-        return _fetch_btc_candle_source("KRAKEN", datetime.now(timezone.utc))
-    except Exception:
-        return None
-
-
-def _neon_minute_history(primary):
-    now = pd.Timestamp.now(tz="UTC")
-    age = _chart_last_trade_age(primary, now)
-    if (age is not None and age <= 120) or primary.attrs.get("candle_source") == "KRAKEN":
-        return primary
-    backup = _neon_kraken_backup()
-    if backup is not None:
-        backup_age = _chart_last_trade_age(backup, now)
-        if backup_age is not None and backup_age <= 120:
-            return backup
-    return primary
-
-
 def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
-    intervals = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240}
+    intervals = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1D": 1440}
+    minutes = intervals[timeframe]
+    frame = df.copy().sort_values("time").drop_duplicates("time")
+    frame["time"] = pd.to_datetime(frame["time"], utc=True)
+    if timeframe in ("3m", "5m", "4h"):
+        frame = frame.set_index("time").resample(f"{minutes}min").agg(
+            {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+        ).dropna().reset_index()
     now = pd.Timestamp.now(tz="UTC")
+    bucket = now.floor(f"{minutes}min")
     price = float(live_price) if live_price is not None else None
-    chart_trade_age = None
-    if timeframe == "30s":
-        snapshot, lock, _ = _chart_30s_feed()
-        with lock:
-            trades = snapshot["candles"]
-        frame = _observed_chart_frame(trades, CHART_INTERVAL_30S, now)
-        if trades:
-            chart_trade_age = max(0, now.timestamp() - trades[max(trades)]["last"][0])
-    else:
-        minutes = intervals[timeframe]
-        frame = df.copy().sort_values("time").drop_duplicates("time")
-        frame["time"] = pd.to_datetime(frame["time"], utc=True)
-        # Skip empty price buckets before calculating the chart-only indicators.
-        # A flat candle with trades is valid and stays in the series.
-        prices = frame[["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
-        volume = pd.to_numeric(frame["volume"], errors="coerce")
-        empty_bucket = volume.eq(0) & prices.eq(prices["close"], axis=0).all(axis=1)
-        frame = frame.loc[~empty_bucket].copy()
-        if timeframe in ("1m", "3m", "5m"):
-            chart_trade_age = _chart_last_trade_age(frame, now)
-        if timeframe in ("3m", "5m", "4h"):
-            frame = frame.set_index("time").resample(f"{minutes}min").agg(
-                {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
-            ).dropna().reset_index()
-        if (price is not None and df.attrs.get("candle_source", "COINBASE") == "COINBASE"
-                and len(frame) and frame.iloc[-1]["time"] == now.floor(f"{minutes}min")):
-            idx = frame.index[-1]
-            frame.loc[idx, "close"] = price
-            frame.loc[idx, "high"] = max(float(frame.loc[idx, "high"]), price)
-            frame.loc[idx, "low"] = min(float(frame.loc[idx, "low"]), price)
+    if price is not None and len(frame) and frame.iloc[-1]["time"] == bucket:
+        idx = frame.index[-1]
+        frame.loc[idx, "close"] = price
+        frame.loc[idx, "high"] = max(float(frame.loc[idx, "high"]), price)
+        frame.loc[idx, "low"] = min(float(frame.loc[idx, "low"]), price)
     reversal_markers = _chart_ut_markers(frame)
     close = frame["close"].astype(float)
     frame["ema9"] = close.ewm(span=9, adjust=False).mean()
@@ -3902,7 +3909,7 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
     if rows:
         reversal_markers = [mark for mark in reversal_markers if mark["time"] >= rows[0]["t"]]
     return {"rows": rows, "reversal_markers": reversal_markers,
-            "candle_source": "COINBASE" if timeframe == "30s" else df.attrs.get("candle_source", "COINBASE"), "timeframe": timeframe, "price": price or latest,
+            "candle_source": df.attrs.get("candle_source", "COINBASE"), "timeframe": timeframe, "price": price or latest,
             "target": float(target) if target is not None else None,
             "signal": active if active in ("UP", "DOWN") else "ESPERANDO",
             "up": float(sig.get("up_probability", 50)),
@@ -3914,8 +3921,7 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
                      "activity": activity, "threshold": threshold},
             "mom3": sig.get("mom3"), "mom5": sig.get("mom5"), "mom15": sig.get("mom15"),
             "updated": now.strftime("%H:%M:%S UTC"),
-            "age": (chart_trade_age if timeframe in ("30s", "1m", "3m", "5m")
-                    else max(0, stamp-rows[-1]["t"]) if rows else None)}
+            "age": max(0, stamp-rows[-1]["t"]) if rows else None}
 
 def render_neon_chart(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
     payload = _neon_payload(df, live_price, target, active, timeframe, sig, whale, market, round_df)
@@ -3923,7 +3929,7 @@ def render_neon_chart(df, live_price, target, active, timeframe, sig, whale, mar
 
 _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-*{box-sizing:border-box}body{margin:0;background:#0b1422;color:#e8edf6;font-family:Inter,system-ui,sans-serif}button,summary{-webkit-tap-highlight-color:transparent}button{font:inherit;cursor:pointer}.panel{box-shadow:0 0 18px #00dfb555,inset 0 0 16px #00dfb518;border:1px solid #00dfb5;border-radius:27px;overflow:hidden;background:radial-gradient(ellipse at 95% 0,rgba(0,100,85,.12),transparent 40%),#0b1422;box-shadow:inset 0 0 18px #7b3de31c,0 0 12px #9b54ff20;margin:4px 3px}.header{padding:24px 21px 17px;display:flex;align-items:start;justify-content:space-between;gap:8px}.header h2{margin:0;font-size:25px;letter-spacing:-.8px}.sub{color:#949bb6;font-size:11px;font-weight:700;letter-spacing:1px;margin-top:8px}.price{font-size:25px;letter-spacing:-1px;font-weight:900;color:#00dfb5;text-shadow:0 0 19px #00e4ba40}.live{font-size:10px;color:#00dfb5;text-align:right;margin-top:7px}.cards{padding:0 20px 20px;display:grid;grid-template-columns:1fr 1fr;gap:12px}.card{min-height:104px;padding:17px;border:1px solid #35324d;border-radius:19px;background:linear-gradient(130deg,#0c1421,#080a14)}.card .label{font-size:10px;letter-spacing:1.8px;font-weight:800;color:#7c879d}.card strong{font-size:24px;display:block;margin-top:10px;line-height:1.2}.card small{color:#7e8b9f;font-size:10px;display:block;margin-top:8px}.purple{color:#c080ff}.cyan{color:#54d5f7}.green{color:#00dfb5}.red{color:#e64b4b}.status{font-size:17px!important}.signal{border-color:#9e355b;background:linear-gradient(120deg,#21101e55,#0b0a15)}details{border-top:1px solid #26303c;border-bottom:1px solid #26303c;border-radius:20px;margin:0 0 12px;background:#070c14}summary{cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:22px 20px;font-size:14px;font-weight:850;letter-spacing:.5px}summary::-webkit-details-marker{display:none}summary small{font-size:9px;color:#758894;margin-left:auto;max-width:170px;letter-spacing:1px}summary:after{content:'+';color:#00dfb5;font-size:24px}details[open]>summary:after{content:'−'}.detail{padding:18px 20px 20px;border-top:1px solid #19232e}.detail h3{font-size:13px;margin:0 0 5px}.note{font-size:10px;color:#7e8b9f;line-height:1.7}.watch{font-size:14px;font-weight:800;color:#ffd057;padding:15px 0}.metrics{display:grid;grid-template-columns:1fr 1fr;gap:9px}.metric{border:1px solid #1c2733;background:#080d17;padding:15px;border-radius:13px}.metric small{display:block;color:#8692a9;font-size:10px;font-weight:750;letter-spacing:.4px}.metric b{display:block;font-size:20px;margin-top:9px}.bars{margin:20px 0}.bar{display:flex;gap:12px;align-items:center;font-size:10px;color:#8b96ac;margin:12px 0}.track{height:7px;background:#19202c;border-radius:8px;flex:1}.track i{height:100%;display:block;border-radius:8px}.bar b{width:65px;text-align:right}.count{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}.count .metric{display:flex;align-items:center;justify-content:space-between;gap:6px}.count b{font-size:29px}.difference{margin-top:10px;display:flex;justify-content:space-between;align-items:center}.difference b{font-size:24px}.tools{padding:0 20px}.tools h3{font-size:12px;color:#7f8ca6;letter-spacing:2px;margin:15px 0 12px}.toggles{display:flex;flex-wrap:wrap;gap:9px}.toggle{padding:11px 13px;border:1px solid #23685e;border-radius:30px;background:#130f24;color:#e3e3f5;font-size:11px;font-weight:750}.toggle:before{content:'●';color:var(--c);margin-right:8px;text-shadow:0 0 11px var(--c)}.toggle span{font-size:9px;color:#9390a7;margin-left:6px}.toggle.off{opacity:.4}.legend{font-size:10px;color:#99a4bd;margin:16px 0 10px;display:flex;gap:10px;flex-wrap:wrap;font-weight:700}.canvas{position:relative;width:100%;touch-action:none;cursor:grab}.canvas svg{display:block;width:100%;height:auto;user-select:none}.floatcounts{display:flex;gap:10px;padding:0 20px;margin-top:4px}.floatcounts div{flex:1;border:1px solid #00dfb5;border-radius:14px;padding:10px;color:#00dfb5;font-size:11px;font-weight:800}.floatcounts div:last-child{border-color:#e64b4b;color:#e64b4b}.floatcounts b{font-size:22px;margin-left:8px}.chartnav{display:flex;align-items:center;gap:8px;padding:10px 20px;border-top:1px solid #202738;flex-wrap:wrap}.chartnav button{border:1px solid #393254;border-radius:8px;color:#bec2d6;background:#0e1421;padding:6px 11px;font-size:11px}.chartnav span{font-size:10px;color:#7b879d;margin-left:auto}.tooltip{min-height:33px;padding:6px 20px;color:#aab6cc;font-size:10px;line-height:1.6}.footer{font-size:9px;line-height:1.6;color:#7c889e;padding:10px 20px 18px}.empty{padding:80px 20px;text-align:center;color:#95a0b6}@media(max-width:460px){.header{padding:20px 16px 16px}.header h2,.price{font-size:22px}.cards{grid-template-columns:1fr;padding:0 16px 18px}.card{min-height:106px}.card strong{font-size:25px}.tools,.detail{padding-left:16px;padding-right:16px}summary{padding:20px 16px;font-size:13px}summary small{max-width:135px;font-size:8px}.toggle{padding:10px 12px}.count .metric{padding:10px}.count small{font-size:8px}.count b{font-size:25px}.metric b{font-size:20px}}
+*{box-sizing:border-box}body{margin:0;background:#06121a;color:#e8edf6;font-family:Inter,system-ui,sans-serif}button,summary{-webkit-tap-highlight-color:transparent}button{font:inherit;cursor:pointer}.panel{box-shadow:0 0 18px #00dfb555,inset 0 0 16px #00dfb518;border:1px solid #00dfb5;border-radius:27px;overflow:hidden;background:radial-gradient(ellipse at 95% 0,rgba(0,100,85,.12),transparent 40%),#06121a;box-shadow:inset 0 0 18px #7b3de31c,0 0 12px #9b54ff20;margin:4px 3px}.header{padding:24px 21px 17px;display:flex;align-items:start;justify-content:space-between;gap:8px}.header h2{margin:0;font-size:25px;letter-spacing:-.8px}.sub{color:#949bb6;font-size:11px;font-weight:700;letter-spacing:1px;margin-top:8px}.price{font-size:25px;letter-spacing:-1px;font-weight:900;color:#00dfb5;text-shadow:0 0 19px #00e4ba40}.live{font-size:10px;color:#00dfb5;text-align:right;margin-top:7px}.cards{padding:0 20px 20px;display:grid;grid-template-columns:1fr 1fr;gap:12px}.card{min-height:104px;padding:17px;border:1px solid #35324d;border-radius:19px;background:linear-gradient(130deg,#0c1421,#080a14)}.card .label{font-size:10px;letter-spacing:1.8px;font-weight:800;color:#7c879d}.card strong{font-size:24px;display:block;margin-top:10px;line-height:1.2}.card small{color:#7e8b9f;font-size:10px;display:block;margin-top:8px}.purple{color:#c080ff}.cyan{color:#54d5f7}.green{color:#00dfb5}.red{color:#e64b4b}.status{font-size:17px!important}.signal{border-color:#9e355b;background:linear-gradient(120deg,#21101e55,#0b0a15)}details{border-top:1px solid #26303c;border-bottom:1px solid #26303c;border-radius:20px;margin:0 0 12px;background:#070c14}summary{cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:22px 20px;font-size:14px;font-weight:850;letter-spacing:.5px}summary::-webkit-details-marker{display:none}summary small{font-size:9px;color:#758894;margin-left:auto;max-width:170px;letter-spacing:1px}summary:after{content:'+';color:#00dfb5;font-size:24px}details[open]>summary:after{content:'−'}.detail{padding:18px 20px 20px;border-top:1px solid #19232e}.detail h3{font-size:13px;margin:0 0 5px}.note{font-size:10px;color:#7e8b9f;line-height:1.7}.watch{font-size:14px;font-weight:800;color:#ffd057;padding:15px 0}.metrics{display:grid;grid-template-columns:1fr 1fr;gap:9px}.metric{border:1px solid #1c2733;background:#080d17;padding:15px;border-radius:13px}.metric small{display:block;color:#8692a9;font-size:10px;font-weight:750;letter-spacing:.4px}.metric b{display:block;font-size:20px;margin-top:9px}.bars{margin:20px 0}.bar{display:flex;gap:12px;align-items:center;font-size:10px;color:#8b96ac;margin:12px 0}.track{height:7px;background:#19202c;border-radius:8px;flex:1}.track i{height:100%;display:block;border-radius:8px}.bar b{width:65px;text-align:right}.count{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}.count .metric{display:flex;align-items:center;justify-content:space-between;gap:6px}.count b{font-size:29px}.difference{margin-top:10px;display:flex;justify-content:space-between;align-items:center}.difference b{font-size:24px}.tools{padding:0 20px}.tools h3{font-size:12px;color:#7f8ca6;letter-spacing:2px;margin:15px 0 12px}.toggles{display:flex;flex-wrap:wrap;gap:9px}.toggle{padding:11px 13px;border:1px solid #23685e;border-radius:30px;background:#130f24;color:#e3e3f5;font-size:11px;font-weight:750}.toggle:before{content:'●';color:var(--c);margin-right:8px;text-shadow:0 0 11px var(--c)}.toggle span{font-size:9px;color:#9390a7;margin-left:6px}.toggle.off{opacity:.4}.legend{font-size:10px;color:#99a4bd;margin:16px 0 10px;display:flex;gap:10px;flex-wrap:wrap;font-weight:700}.canvas{position:relative;width:100%;touch-action:none;cursor:grab}.canvas svg{display:block;width:100%;height:auto;user-select:none}.floatcounts{display:flex;gap:10px;padding:0 20px;margin-top:4px}.floatcounts div{flex:1;border:1px solid #00dfb5;border-radius:14px;padding:10px;color:#00dfb5;font-size:11px;font-weight:800}.floatcounts div:last-child{border-color:#e64b4b;color:#e64b4b}.floatcounts b{font-size:22px;margin-left:8px}.chartnav{display:flex;align-items:center;gap:8px;padding:10px 20px;border-top:1px solid #202738;flex-wrap:wrap}.chartnav button{border:1px solid #393254;border-radius:8px;color:#bec2d6;background:#0e1421;padding:6px 11px;font-size:11px}.chartnav span{font-size:10px;color:#7b879d;margin-left:auto}.tooltip{min-height:33px;padding:6px 20px;color:#aab6cc;font-size:10px;line-height:1.6}.footer{font-size:9px;line-height:1.6;color:#7c889e;padding:10px 20px 18px}.empty{padding:80px 20px;text-align:center;color:#95a0b6}@media(max-width:460px){.header{padding:20px 16px 16px}.header h2,.price{font-size:22px}.cards{grid-template-columns:1fr;padding:0 16px 18px}.card{min-height:106px}.card strong{font-size:25px}.tools,.detail{padding-left:16px;padding-right:16px}summary{padding:20px 16px;font-size:13px}summary small{max-width:135px;font-size:8px}.toggle{padding:10px 12px}.count .metric{padding:10px}.count small{font-size:8px}.count b{font-size:25px}.metric b{font-size:20px}}
 
 /* Strong neon and readable labels across both visual surfaces. */
 .green{color:#00dfb5!important;text-shadow:0 0 5px #00dfb588,0 0 14px #00dfb555!important}
@@ -3952,7 +3958,7 @@ _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name
 
 
 /* Uniform turquoise presentation. Signal values and timing are unchanged. */
-.stApp,[data-testid="stAppViewContainer"]{background:#0b1422!important}
+.stApp,[data-testid="stAppViewContainer"]{background:#06121a!important}
 .refapp .rcard,.refapp .reader,.refapp .presignal,.refapp .finalclose,
 .refapp .finalcard,.refapp .analysisbox,.refapp .probbox,.refapp>section[style],
 .panel,.panel .card,.panel .metric,.panel details,.panel .floatcounts div{
@@ -3965,7 +3971,7 @@ _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name
 .stRadio label,[data-testid="stButton"] button,.panel .toggle,.panel .chartnav button{
  background:#0a151e!important;border-color:#23685e!important;color:#e3f0ee!important;
 }
-.panel{background:#0b1422!important}
+.panel{background:#06121a!important}
 
 
 /* JC ALPHA EDGE — champagne claro de referencia; solo CSS */
@@ -3998,53 +4004,26 @@ _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name
 #canvas canvas{touch-action:none!important}
 #rsi-pane{position:relative;overflow:hidden}
 @media(max-width:480px){#canvas{height:375px!important}}
-
-body,.panel{background:#0b1422!important;color:#e3efff!important}
-.panel{margin:0!important;padding:7px!important;border:1px solid #2a3c54!important;border-radius:12px!important;box-shadow:none!important}
-.panel .card,.panel .metric,.panel details,.panel .floatcounts div,.panel .toggle,.panel .chartnav button{background:#111d2d!important;border:1px solid #2a3c54!important;box-shadow:none!important;border-radius:8px!important}
-.panel .tools{padding:4px 3px!important}.panel .tools h3{font-size:11px!important;letter-spacing:.07em!important;color:#95aac5!important;margin:3px 0 6px!important}
-.panel .toggle{padding:6px 8px!important;font-size:10px!important;min-height:28px!important}.panel .toggle.on{border-color:#536d92!important}
-.panel .legend,.panel .tooltip{font-size:10px!important;color:#93aac7!important}
-.panel .floatcounts{margin:7px 2px!important;gap:6px!important}.panel .floatcounts div{padding:7px!important;font-size:10px!important}.panel .floatcounts b{font-size:17px!important}
-.panel .chartnav{border-color:#2a3c54!important;padding:7px 0!important}.panel .chartnav button{font-size:12px!important;padding:5px 9px!important;min-height:30px!important}
-.panel details{margin:7px 0!important}.panel summary{font-size:11px!important;padding:8px!important;color:#b5c8df!important}.panel summary:after{color:#7caceb!important}
-.panel .green,.panel .red,.panel .floatcounts div{ text-shadow:none!important}
-#canvas{height:420px!important;border:1px solid #25354a;border-radius:7px}
-@media(max-width:480px){#canvas{height:375px!important}}
-</style>
-<style>
-body{background:#090d15!important;color:#e8edf6!important}.panel{background:#10151f!important;border:1px solid #242d3e!important;box-shadow:none!important;margin:0!important;padding:10px!important;border-radius:12px!important}.tools{padding:0!important}.tools h3{display:none}.toggles{gap:4px!important}.toggle{border:1px solid #30394f!important;border-radius:4px!important;background:#171f30!important;padding:5px 7px!important;font-size:10px!important}.toggle span{display:none}.legend,.floatcounts,.tooltip,#whale,#momentum{display:none!important}.chartnav{padding:5px 0!important;border:0!important}.chartnav button{background:#151c29!important;border:1px solid #283349!important}.chartnav span{font-size:9px!important}.charttitle{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}.charttitle b{font-size:16px}.charttitle small{display:block;font-size:10px;color:#8491a8;margin-top:4px}.charttitle em{font-size:10px;color:#91b9db;font-style:normal}#canvas{height:350px!important;border:0!important;margin-top:8px!important}#rsi-pane{height:90px!important;border-color:#273143!important}.intelligence{margin:14px -10px -10px;padding:10px;background:#090d15;border-top:1px solid #273143}.intelhead{display:flex;align-items:center;justify-content:space-between;margin:2px 0 10px}.intelhead b{font-size:15px}.intelhead small,article header{font-size:9px;letter-spacing:1px;color:#8c9bb2}.intelgrid{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-bottom:7px}.intelligence article{min-width:0;background:linear-gradient(140deg,#182132,#101622);border:1px solid #293449;border-radius:8px;padding:10px}.intelligence header{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px}.intelligence header span{color:#7caddd;font-size:13px}.intelligence strong{font-size:21px;display:block;letter-spacing:-.5px}.positive{color:#32d8a6!important}.negative{color:#f0527c!important}.muted{color:#a3aec2!important}.mombars{display:flex;align-items:flex-end;gap:4px;height:35px;margin:4px 0}.mombars i{flex:1;border-radius:3px 3px 0 0;background:currentColor;opacity:.8}.intelligence article small{font-size:9px}.mtfrow{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #273044;font-size:10px;color:#9ba8bd}.mtfrow:last-child{border:0}.exchangebox{margin-bottom:7px}.feedgrid{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;text-align:center}.feed b{display:flex;align-items:center;justify-content:center;margin:0 auto 5px;width:28px;height:28px;border:1px solid currentColor;border-radius:7px;background:#202638;font-size:13px}.feed small{display:block;font-size:8px!important;color:#8491a8}.exchangebox footer{margin-top:8px;border-top:1px solid #293449;padding:7px 0 0;display:flex;justify-content:space-between;gap:4px;font-size:8px;color:#9ba8bd}.intelnote{font-size:9px;text-align:center;color:#8491a8}.rsi-label{font-size:10px;color:#9ba8bd;padding:5px 0 0;border-top:1px solid #273143;display:flex;justify-content:space-between}.rsi-label b{color:#d34ce9}
 </style>
 <section class="panel">
-<div class="charttitle"><div><b>Gráfica de Bitcoin</b><small>BTC/USD · <span id="obtf">1m</span></small></div><em>▥ Velas</em></div>
 <!-- Panel BTC/USD y tarjetas visuales retirados. Se conservan los nodos que usa el JavaScript para actualizar datos. -->
 <div style="display:none!important" aria-hidden="true"><span id="subtitle"></span><span id="price"></span><span id="live"></span><span id="signal"></span><span id="model"></span><span id="status"></span><span id="updated"></span></div>
-<div class="tools"><h3>INDICADORES</h3><div class="toggles" id="toggles"></div><div class="legend" id="legend"></div></div>
-<div class="floatcounts"><div>🐋 BUY WHALES <b id="floatbuy"></b></div><div>🐋 SELL WHALES <b id="floatsell"></b></div></div>
-<div class="tooltip" id="tooltip">Arrastra velas y escala de precios · pellizca para zoom · AHORA regresa al presente.</div><div class="canvas" id="canvas"></div><div class="rsi-label">RSI 14 <b id="ob-rsi">—</b></div><div id="rsi-pane" style="height:90px;display:none;background:#0b1422;border-top:1px solid #294c69"></div>
-<div class="chartnav"><button id="older" aria-label="Velas anteriores">←</button><button id="newer" aria-label="Velas siguientes">→</button><button id="zoomin" aria-label="Acercar">＋</button><button id="zoomout" aria-label="Alejar">−</button><button id="reset">AHORA</button><span id="viewtf"></span></div>
 <details id="whale"><summary>🐋 WHALE FLOW <small>EN VIVO · TOCA PARA ABRIR</small></summary><div class="detail"><h3>🐋 WHALE FLOW — LIVE</h3><div class="note">Operaciones observadas de Coinbase · últimos 30 s</div><div class="watch" id="watch"></div><div class="metrics"><div class="metric"><small>BUY FLOW</small><b class="green" id="buy"></b></div><div class="metric"><small>SELL FLOW</small><b class="red" id="sell"></b></div><div class="metric"><small>DIFERENCIA</small><b id="diff"></b></div><div class="metric"><small>ACTIVIDAD</small><b id="activity"></b></div><div class="metric"><small>FUERZA DEL DESEQUILIBRIO</small><b id="strength"></b></div></div><div class="bars"><div class="bar">BUY<div class="track"><i id="buybar" style="background:#00dfb5"></i></div><b id="buytotal"></b></div><div class="bar">SELL<div class="track"><i id="sellbar" style="background:#e64b4b"></i></div><b id="selltotal"></b></div></div><div class="count"><div class="metric"><small>🐋 BUY WHALES</small><b class="green" id="buys"></b></div><div class="metric"><small>🐋 SELL WHALES</small><b class="red" id="sells"></b></div></div><div class="metric difference"><small>DIFERENCIA DE OPERACIONES</small><b id="countdiff"></b></div><p class="note">«Whales»: operaciones individuales de al menos $10,000, no personas identificadas. Muestra recibida por la API; puede omitir operaciones entre consultas. Actividad: ritmo de los últimos 10 s frente a los 20 s anteriores. En el laboratorio, el flujo puede apoyar una candidatura solo con confirmación técnica; no decide por sí solo.</p></div></details>
 <details id="momentum"><summary>⚡ SHORT-TERM MOMENTUM <small>EN VIVO · TOCA PARA ABRIR</small></summary><div class="detail"><h3>MOVIMIENTO RECIENTE DE BTC</h3><div class="metrics" id="momrows"></div><p class="note">Cambio porcentual calculado por el motor en 3, 5 y 15 minutos. La temporalidad de la gráfica no cambia estos valores.</p></div></details>
-<div id="ob-intelligence"></div></section>
+<div class="tools"><h3>INDICADORES</h3><div class="toggles" id="toggles"></div><div class="legend" id="legend"></div></div>
+<div class="floatcounts"><div>🐋 BUY WHALES <b id="floatbuy"></b></div><div>🐋 SELL WHALES <b id="floatsell"></b></div></div>
+<div class="tooltip" id="tooltip">Arrastra velas y escala de precios · pellizca para zoom · AHORA regresa al presente.</div><div class="canvas" id="canvas"></div><div id="rsi-pane" style="height:110px;display:none;background:#06121a;border-top:1px solid #294c69"></div>
+<div class="chartnav"><button id="older" aria-label="Velas anteriores">←</button><button id="newer" aria-label="Velas siguientes">→</button><button id="zoomin" aria-label="Acercar">＋</button><button id="zoomout" aria-label="Alejar">−</button><button id="reset">AHORA</button><span id="viewtf"></span></div>
+</section>
 <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
 <script>
 let D=__PAYLOAD__; const $=id=>document.getElementById(id), fmt=(v,n=2)=>v==null?'—':Number(v).toLocaleString('en-US',{minimumFractionDigits:n,maximumFractionDigits:n}), usd=v=>v==null?'—':'$'+fmt(v), compact=v=>v==null?'—':v>=1e6?'$'+(v/1e6).toFixed(2)+'M':v>=1000?'$'+(v/1000).toFixed(0)+'K':'$'+fmt(v,0);
-let saved={};try{saved=JSON.parse(localStorage.getItem('btc-obsidian-panel-v2')||'{}')}catch(e){}
-let toggles=Object.assign({ema9:true,ema21:true,vwap:false,volume:true,rsi:true,},saved.toggles),visible=saved.visible||24,offset=saved.offset||0,pricePan=Number.isFinite(saved.pricePan)?saved.pricePan:0;
-function persist(){try{localStorage.setItem('btc-obsidian-panel-v2',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
+let saved={};try{saved=JSON.parse(localStorage.getItem('btc-neon-panel-v1')||'{}')}catch(e){}
+let toggles=Object.assign({ema9:true,ema21:true,vwap:true,volume:true,rsi:true,},saved.toggles),visible=saved.visible||32,offset=saved.offset||0,pricePan=Number.isFinite(saved.pricePan)?saved.pricePan:0;
+function persist(){try{localStorage.setItem('btc-neon-panel-v1',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
 for(const name of ['whale','momentum']){$(name).open=!!saved[name];$(name).addEventListener('toggle',persist)}
-let lastChartUpdate=performance.now();
-function refreshChartAge(){
- const maxAge={'30s':35,'1m':120,'3m':120,'5m':120}[D.timeframe];
- const elapsed=(performance.now()-lastChartUpdate)/1000;
- const chartState=!D.rows.length?'CARGANDO VELAS':
-   maxAge&&(D.age==null||D.age+elapsed>maxAge)?'VELAS ATRASADAS':'VELAS REALES';
- $('viewtf').textContent=D.timeframe+' · '+chartState+(D.candle_source==='KRAKEN'?' · KRAKEN':'');
-}
 function refreshLabels(){
-refreshChartAge();
-$("ob-intelligence").innerHTML=D.scanner_html||"";$("obtf").textContent=D.timeframe;const lastRow=D.rows?.[D.rows.length-1];$("ob-rsi").textContent=lastRow?.rsi==null?"—":fmt(lastRow.rsi,1);
-$('subtitle').textContent=D.timeframe.toUpperCase()+' · '+(D.candle_source||'COINBASE')+' · BTC SIGNAL';$('price').textContent=usd(D.price);$('live').textContent=D.price==null?'● SIN COTIZACIÓN':'● PRECIO RECIBIDO';$('model').textContent=fmt(D.signal==='UP'?D.up:D.signal==='DOWN'?D.down:Math.max(D.up,D.down),1)+'%';$('status').textContent=D.rows.length?'DATOS RECIBIDOS':'SIN VELAS';$('updated').textContent='Actualizado '+D.updated;
+$('subtitle').textContent=D.timeframe.toUpperCase()+' · '+(D.candle_source||'COINBASE')+' · BTC SIGNAL';$('price').textContent=usd(D.price);$('live').textContent=D.price==null?'● SIN COTIZACIÓN':'● PRECIO RECIBIDO';$('model').textContent=fmt(D.signal==='UP'?D.up:D.signal==='DOWN'?D.down:Math.max(D.up,D.down),1)+'%';$('status').textContent=D.rows.length?'DATOS RECIBIDOS':'SIN VELAS';$('updated').textContent='Actualizado '+D.updated;$('viewtf').textContent=D.timeframe+' · VELAS REALES';
 const F=D.flow,total=F.buy+F.sell,known=F.ok;
 $('watch').textContent=!known?'SIN DATOS DE FLUJO':total===0?'ESPERANDO OPERACIONES':F.direction==='NEUTRAL'?'FLUJO EQUILIBRADO':'WATCH '+F.direction;
 for(const [id,value] of [['buy',F.buy],['sell',F.sell],['buytotal',F.buy],['selltotal',F.sell]])$(id).textContent=known?compact(value):'—';
@@ -4055,52 +4034,12 @@ $('momrows').replaceChildren();
 for(const key of ['mom3','mom5','mom15']){const v=D[key],box=document.createElement('div');box.className='metric';box.innerHTML='<small>'+key.slice(3)+' MINUTOS</small><b class="'+(v>=0?'green':'red')+'">'+(v==null?'—':(v>0?'+':'')+fmt(v,2)+'%')+'</b>';$('momrows').append(box)}
 }
 refreshLabels();
-const colors={ema9:'#d34ce9',ema21:'#36d6e4',vwap:'#49b9bb',volume:'#39c6a8',rsi:'#d34ce9'};
+const colors={ema9:'#f000ff',ema21:'#00eaff',vwap:'#6261ff',volume:'#00d7b0',rsi:'#f000ff'};
 for(const [key,label] of Object.entries({ema9:'EMA9',ema21:'EMA21',vwap:'VWAP',volume:'VOLUME',rsi:'RSI'})){const b=document.createElement('button');b.style.setProperty('--c',colors[key]);b.dataset.key=key;b.onclick=()=>{toggles[key]=!toggles[key];persist();draw()};$('toggles').append(b);b.dataset.label=label}
 // The original custom SVG/pointer engine has been fully replaced by TradingView Lightweight Charts.
 // The surrounding cards, signals, toolbars, Python payload and market calculations remain unchanged.
 let lwChart=null, candleSeries=null, volumeSeries=null, overlays={}, levelLines=[], rsiChart=null, rsiSeries=null;
 let applyingData=false, syncing=false;
-let displayedCandles=[], displayedTail=null, candleFrame=0;
-const liveRightOffset=2;
-const candleFields=['open','high','low','close'];
-const sameCandle=(a,b)=>a.time===b.time&&candleFields.every(key=>a[key]===b[key]);
-
-function updateCandles(candles, preserve){
- const previous=displayedCandles;
- const last=candles[candles.length-1];
- const previousLast=previous[previous.length-1];
- const sameBar=preserve&&previousLast?.time===last.time;
- const appendOnly=preserve&&previous.length>0&&previous.length<=candles.length&&
-  previous.slice(0,-1).every((bar,index)=>sameCandle(bar,candles[index]))&&
-  previousLast.time===candles[previous.length-1].time;
- if(sameBar&&appendOnly&&sameCandle(previousLast,last))return;
- if(candleFrame)cancelAnimationFrame(candleFrame);
- candleFrame=0;
- const start=sameBar&&appendOnly?displayedTail:null;
- displayedCandles=candles;
- if(!appendOnly){
-  candleSeries.setData(candles);
- }else if(!sameBar){
-  for(const bar of candles.slice(previous.length-1))candleSeries.update(bar);
- }
- if(!start||sameCandle(start,last)||window.matchMedia('(prefers-reduced-motion: reduce)').matches){
-  if(sameBar&&appendOnly)candleSeries.update(last);
-  displayedTail=last;
-  return;
- }
- const started=performance.now();
- const animate=now=>{
-  const progress=Math.min(1,(now-started)/300);
-  const weight=progress*(2-progress);
-  const candle={time:last.time};
-  for(const key of candleFields)candle[key]=start[key]+(last[key]-start[key])*weight;
-  displayedTail=progress===1?last:candle;
-  candleSeries.update(displayedTail);
-  candleFrame=progress<1?requestAnimationFrame(animate):0;
- };
- candleFrame=requestAnimationFrame(animate);
-}
 const candleOptions={upColor:'#00dfb5',downColor:'#e64b4b',borderUpColor:'#00dfb5',borderDownColor:'#e64b4b',wickUpColor:'#00dfb5',wickDownColor:'#e64b4b'};
 function chartRows(data){return (data.rows||[]).filter(r=>Number.isFinite(r.t)&&[r.open,r.high,r.low,r.close].every(Number.isFinite))
  .map(r=>({time:r.t,open:r.open,high:r.high,low:r.low,close:r.close}));}
@@ -4117,24 +4056,24 @@ function initChart(){
  const L=window.LightweightCharts;
  lwChart=L.createChart($('canvas'),{
   width:$('canvas').clientWidth,height:$('canvas').clientHeight,
-  layout:{background:{type:L.ColorType.Solid,color:'#10151f'},textColor:'#b9c8d9',fontFamily:'Inter,system-ui,sans-serif',fontSize:11},
-  grid:{vertLines:{color:'#222b3a'},horzLines:{color:'#222b3a'}},
-  rightPriceScale:{borderColor:'#35475f',scaleMargins:{top:.12,bottom:.17}},
-  timeScale:{borderColor:'#35475f',rightOffset:liveRightOffset,barSpacing:11,minBarSpacing:3,timeVisible:true,secondsVisible:D.timeframe==='30s',fixLeftEdge:false,fixRightEdge:false,shiftVisibleRangeOnNewBar:false},
+  layout:{background:{type:L.ColorType.Solid,color:'#06121a'},textColor:'#b9c8d9',fontFamily:'Inter,system-ui,sans-serif',fontSize:11},
+  grid:{vertLines:{color:'#142b3a'},horzLines:{color:'#142b3a'}},
+  rightPriceScale:{borderColor:'#34546c',scaleMargins:{top:.12,bottom:.17}},
+  timeScale:{borderColor:'#34546c',rightOffset:2,barSpacing:11,minBarSpacing:3,timeVisible:true,secondsVisible:false,fixLeftEdge:false,fixRightEdge:false},
   crosshair:{mode:L.CrosshairMode.Normal,vertLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'},horzLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'}},
   kineticScroll:{touch:true,mouse:true},
   handleScroll:{mouseWheel:true,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:true},
   handleScale:{axisPressedMouseMove:{time:true,price:true},mouseWheel:true,pinch:true,axisDoubleClickReset:true}
  });
  candleSeries=lwChart.addCandlestickSeries({...candleOptions,priceFormat:{type:'price',precision:2,minMove:.01},lastValueVisible:true,priceLineVisible:true});
- for(const k of ['ema9','ema21','vwap'])overlays[k]=lwChart.addLineSeries({color:colors[k],lineWidth:2,visible:!!toggles[k],lastValueVisible:false,priceLineVisible:false,...(k==='vwap'?{lineStyle:L.LineStyle.Dashed,autoscaleInfoProvider:()=>null}:{})});
+ for(const k of ['ema9','ema21','vwap'])overlays[k]=lwChart.addLineSeries({color:colors[k],lineWidth:2,visible:!!toggles[k],lastValueVisible:false,priceLineVisible:false,...(k==='vwap'?{lineStyle:L.LineStyle.Dashed}:{})});
  volumeSeries=lwChart.addHistogramSeries({priceScaleId:'',visible:!!toggles.volume,priceLineVisible:false,lastValueVisible:false});
  volumeSeries.priceScale().applyOptions({scaleMargins:{top:.82,bottom:0}});
  rsiChart=L.createChart($('rsi-pane'),{
-  width:$('rsi-pane').clientWidth,height:90,
-  layout:{background:{type:L.ColorType.Solid,color:'#10151f'},textColor:'#b9c8d9',fontSize:10},
-  grid:{vertLines:{color:'#222b3a'},horzLines:{color:'#222b3a'}},
-  rightPriceScale:{borderColor:'#35475f'},timeScale:{visible:false,borderColor:'#35475f'},
+  width:$('rsi-pane').clientWidth,height:110,
+  layout:{background:{type:L.ColorType.Solid,color:'#06121a'},textColor:'#b9c8d9',fontSize:10},
+  grid:{vertLines:{color:'#142b3a'},horzLines:{color:'#142b3a'}},
+  rightPriceScale:{borderColor:'#34546c'},timeScale:{visible:false,borderColor:'#34546c'},
   handleScroll:false,handleScale:false,crosshair:{mode:L.CrosshairMode.Normal}
  });
  rsiSeries=rsiChart.addLineSeries({color:colors.rsi,lineWidth:2,priceLineVisible:false,lastValueVisible:true});
@@ -4150,7 +4089,7 @@ function initChart(){
   const date=new Date(Number(param.time)*1000).toLocaleString('en-US',{timeZone:'America/New_York'});
   $('tooltip').textContent=date+' · O '+fmt(r.open)+' H '+fmt(r.high)+' L '+fmt(r.low)+' C '+fmt(r.close);
  });
- const resize=()=>{if(!lwChart)return;lwChart.applyOptions({width:$('canvas').clientWidth,height:$('canvas').clientHeight});rsiChart.applyOptions({width:$('rsi-pane').clientWidth,height:90})};
+ const resize=()=>{if(!lwChart)return;lwChart.applyOptions({width:$('canvas').clientWidth,height:$('canvas').clientHeight});rsiChart.applyOptions({width:$('rsi-pane').clientWidth,height:110})};
  if(window.ResizeObserver){new ResizeObserver(resize).observe($('canvas'));new ResizeObserver(resize).observe($('rsi-pane'))}else window.addEventListener('resize',resize);
  return true;
 }
@@ -4163,22 +4102,10 @@ function persistView(){
 function redrawData(preserve=true){
  refreshToggles();if(!initChart())return;
  applyingData=true;
- const scale=lwChart.timeScale();
- const oldRange=preserve?scale.getVisibleLogicalRange():null;
- const oldCandles=displayedCandles;
+ let oldRange=preserve?lwChart.timeScale().getVisibleLogicalRange():null;
  const newC=chartRows(D),newN=newC.length;
- if(!newN){
-  if(candleFrame)cancelAnimationFrame(candleFrame);
-  candleFrame=0;displayedCandles=[];displayedTail=null;
-  candleSeries.setData([]);candleSeries.setMarkers([]);
-  for(const series of [...Object.values(overlays),volumeSeries,rsiSeries])series.setData([]);
-  for(const line of levelLines)candleSeries.removePriceLine(line);
-  levelLines=[];applyingData=false;
-  return;
- }
- const oldLast=oldCandles[oldCandles.length-1];
- const following=oldRange&&oldLast&&oldRange.to>=oldCandles.length-1-.75;
- updateCandles(newC,preserve);
+ if(!newN){applyingData=false;return;}
+ candleSeries.setData(newC);
  candleSeries.setMarkers((D.reversal_markers||[]).map(mark => {
   const up=mark.direction==='UP';
   return {time:mark.time,position:up?'belowBar':'aboveBar',
@@ -4187,36 +4114,23 @@ function redrawData(preserve=true){
  for(const k of ['ema9','ema21','vwap']){overlays[k].setData(seriesRows(k));overlays[k].applyOptions({visible:!!toggles[k]});}
  volumeSeries.setData((D.rows||[]).filter(r=>Number.isFinite(r.t)&&Number.isFinite(r.volume)).map(r=>({time:r.t,value:r.volume,color:r.close>=r.open?'#00dfb573':'#e64b4b73'})));
  volumeSeries.applyOptions({visible:!!toggles.volume});
- rsiSeries.setData((D.rows||[]).filter(r=>Number.isFinite(r.t)).map(r=>Number.isFinite(r.rsi)?{time:r.t,value:r.rsi}:{time:r.t}));
+ rsiSeries.setData(seriesRows('rsi'));
  $('rsi-pane').style.display=toggles.rsi?'block':'none';
  for(const l of levelLines)candleSeries.removePriceLine(l);levelLines=[];
- for(const [value,label,color] of [[D.target,'TARGET','#f1c46b'],[D.support,'SOPORTE','#00dfb5'],[D.resistance,'RESISTENCIA','#e64b4b']]){
+ for(const [value,label,color] of [[D.target,'TARGET','#f1c46b'],[D.support,'SUPPORT','#00dfb5'],[D.resistance,'RESISTANCE','#e64b4b']]){
   if(Number.isFinite(value))levelLines.push(candleSeries.createPriceLine({price:value,color,lineWidth:1,lineStyle:LightweightCharts.LineStyle.Dashed,axisLabelVisible:true,title:label}));
  }
  try{
   if(oldRange&&preserve){
-   let shift=0;
-   if(oldLast&&newC[newN-1].time>oldLast.time&&following){
-    scale.setVisibleLogicalRange(oldRange);
-    scale.scrollToPosition(liveRightOffset, !matchMedia('(prefers-reduced-motion: reduce)').matches);
-    applyingData=false;
-    return;
-   }else if(oldLast){
-    // When the oldest bar drops off, preserve visible timestamps in history.
-    const reference=oldCandles[Math.min(oldCandles.length-1,Math.max(0,Math.round(oldRange.from)))];
-    const newIndex=newC.findIndex(bar=>bar.time===reference.time);
-    if(newIndex>=0)shift=newIndex-oldCandles.indexOf(reference);
-    else if(!following&&newC[0].time>reference.time)shift=-oldRange.from;
-   }
-   const current=scale.getVisibleLogicalRange();
-   const from=oldRange.from+shift,to=oldRange.to+shift;
-   if(!current||Math.abs(current.from-from)>.001||Math.abs(current.to-to)>.001)
-    scale.setVisibleLogicalRange({from,to});
+   // Preserve the user's camera even when a new candle arrives.
+   // Move one logical bar if old range was already anchored to the live edge.
+   lwChart.timeScale().setVisibleLogicalRange(oldRange);
+  }else if(saved.visible){
+   lwChart.timeScale().setVisibleLogicalRange({from:Math.max(0,newN-saved.visible-saved.offset),to:newN-1-saved.offset});
   }else{
-   const savedOffset=Math.max(0,Number(offset)||0);
-   const count=Math.min(visible,newN);
-   const to=newN-1+(savedOffset?-savedOffset:liveRightOffset);
-   scale.setVisibleLogicalRange({from:to-count,to});
+   // Show recent candles at a readable size, with only two future candle spaces.
+   const count=Math.min(35,newN);
+   lwChart.timeScale().setVisibleLogicalRange({from:newN-count-0.5,to:newN+1.5});
   }
  }catch(_) {lwChart.timeScale().fitContent()}
  applyingData=false;
@@ -4234,18 +4148,13 @@ window.addEventListener('message',function(event){
  if(!next||!Array.isArray(next.rows))return;
  const previous=D;
  const sameTimeframe=previous.timeframe===next.timeframe;
- D=next;lastChartUpdate=performance.now();refreshLabels();
+ D=next;refreshLabels();
  if(!initChart())return;
- if(!sameTimeframe){
-  lwChart.timeScale().applyOptions({secondsVisible:next.timeframe==='30s'});
-  redrawData(false);
-  return;
- }
+ if(!sameTimeframe){redrawData(false);return;}
  // Native data update never rebuilds the canvas; gestures and scroll are preserved.
  redrawData(true);
 });
 draw();
-setInterval(refreshChartAge,1000);
 </script></html>'''
 
 
@@ -4373,8 +4282,7 @@ def live_dashboard():
 
     if btc_ok:
         sig = build_signal(
-            btc_df, target, seconds_left, live_btc_price, source, whale=whale,
-            market=market, ut_live_price=coinbase_live_price if coinbase_live_ok else None
+            btc_df, target, seconds_left, live_btc_price, source, whale=whale
         )
     else:
         _TRACE_CONTEXT.build_id = None
@@ -4430,15 +4338,6 @@ def live_dashboard():
         if state and btc_ok
         else None
     )
-
-    whale_alert = (whale or {}).get("alert") or {}
-    whale_event = None
-    if (active in ("UP", "DOWN") and state.get("ticker") == ticker
-            and seconds_left is not None and 0 < seconds_left <= 900
-            and whale_alert.get("direction") == active):
-        event_start = whale_alert.get("event_start")
-        if event_start is not None and event_start >= time.time() - (900 - seconds_left):
-            whale_event = f"{ticker}:{active}:{event_start}"
 
     # Read-only notices. These do not alter the official UP/DOWN or trading.
     # Render del panel de ballenas. Solo visual; no altera el motor v4.6.1.
@@ -4506,7 +4405,30 @@ def live_dashboard():
     # Etiqueta visual en español; el motor conserva internamente BULL/BEAR.
     ema_display = "ALCISTA" if sig.get("ema") == "BULL" else "BAJISTA" if sig.get("ema") == "BEAR" else sig.get("ema", "N/A")
 
+    # PRESEÑAL independiente: permanece visible toda la ronda y NO copia
+    # las probabilidades oficiales.
     ut = sig.get("ut_signal") or {}
+    pre = sig.get("presignal") or build_presignal(sig, seconds_left)
+    pre_direction = pre["direction"]
+    pre_percent = pre["percent"]
+
+    if pre_direction == "UP":
+        pre_color, pre_bg, pre_glow = "#00dfb5", "rgba(18,91,57,.26)", "rgba(0,223,181,.20)"
+        pre_label = "POSIBLE UP"
+    elif pre_direction == "DOWN":
+        pre_color, pre_bg, pre_glow = "#e64b4b", "rgba(104,25,37,.28)", "rgba(230,75,75,.20)"
+        pre_label = "POSIBLE DOWN"
+    else:
+        pre_color, pre_bg, pre_glow = "#38bdf8", "rgba(24,73,101,.24)", "rgba(56,189,248,.18)"
+        pre_label = "NEUTRAL"
+
+    pre_badge = "COINCIDE CON LA SEÑAL" if active in ("UP", "DOWN") and pre_direction == active else "DIFIERE DE LA SEÑAL" if active in ("UP", "DOWN") and pre_direction in ("UP", "DOWN") else "OBSERVANDO"
+
+    pre_html = f'''<section class="presignal" style="--precolor:{pre_color};--prebg:{pre_bg};--preglow:{pre_glow}">
+      <div class="prehead"><span class="pretitle">PRESEÑAL</span><span class="prebadge">{pre_badge}</span></div>
+      <div class="premain"><span class="predirection">{pre_label}</span><span class="prepercent">{pre_percent}%</span></div>
+      <div class="prebar"><b style="width:{pre_percent}%"></b></div>
+    </section>'''
 
     if active == "UP":
         hero_arrow, hero_word = "", "UP"
@@ -4620,15 +4542,6 @@ def live_dashboard():
 
 '''
 
-    ob_stats = obsidian_stats()
-    ob_price = f"{sig['price']:,.2f}" if btc_ok and sig.get("price") is not None else "—"
-    ob_target = f"{target:,.2f}" if target is not None else "—"
-    ob_distance = f"{distance:+,.2f}" if distance is not None else "—"
-    ob_active = active in ("UP","DOWN")
-    ob_support = f"{confidence}%" if ob_active else "—"
-    ob_percent = max(0,min(100,float(confidence))) if ob_active else 0
-    ob_status = "EN VIVO" if market_live and btc_ok else "SIN DATOS ACTUALES"
-    scanner_html = _ob_scanner_html(sig.get("market_scanner"))
     panel_html = f"""
 <style>
 /* app 31: conserve el encabezado dibujado en el fondo; solo un logo y titulo. */
@@ -4672,114 +4585,74 @@ def live_dashboard():
 .refapp .jcclose .finalnote {{display:none!important}}
 .refapp .jcclose .analysistext span {{display:none!important}}
 @media(max-width:380px){{.refapp .jcclose-main{{grid-template-columns:minmax(0,1fr) 80px}}.refapp .jcclose-dial{{width:78px;height:78px}}.refapp .jcclose-dial span{{font-size:19px}}.refapp .jcclose-signal{{height:72px}}}}
-
-#alpha-stable-panel .ob-header {{display:flex;justify-content:space-between;align-items:center;gap:9px;margin:3px 0 12px}}
-#alpha-stable-panel .ob-brand {{display:flex;align-items:center;gap:10px}}
-#alpha-stable-panel .ob-logo {{height:36px;width:36px;display:grid;place-items:center;flex:none;background:linear-gradient(140deg,#42e8ff,#1954cf);clip-path:polygon(22% 0,78% 0,100% 22%,100% 78%,78% 100%,22% 100%,0 78%,0 22%);color:#081423;font-size:17px;font-weight:900}}
-#alpha-stable-panel .ob-brand b {{font-size:19px;color:#e7f3ff;letter-spacing:-.05em;white-space:nowrap}}
-#alpha-stable-panel .ob-brand b span {{color:#3de2ff}}
-#alpha-stable-panel .ob-brand small {{display:block;font-size:9px;color:#92a8c8;letter-spacing:.15em}}
-#alpha-stable-panel .ob-live {{font-size:9px;color:#8fa5bd;text-align:right;line-height:1.5}}
-#alpha-stable-panel .ob-live strong {{display:block;color:var(--accent)}}
-#alpha-stable-panel .ob-gear {{font-size:23px;color:#9ecbff!important;text-decoration:none!important;padding:4px}}
-#alpha-stable-panel .ob-right {{display:flex;align-items:center;gap:4px}}
-#alpha-stable-panel .ob-hero {{background:radial-gradient(ellipse at 85% 48%,var(--soft),transparent 48%),radial-gradient(at 0% 0%,#254588,transparent 65%),linear-gradient(145deg,#101d35,#0b0d19);border:1px solid #344b71;border-radius:14px;padding:13px;overflow:hidden}}
-#alpha-stable-panel .ob-top {{display:flex;justify-content:space-between;align-items:center;color:#abbedb;font-size:11px;font-weight:800;letter-spacing:.07em}}
-#alpha-stable-panel .ob-btc {{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;background:#ffae3b;color:#101622;font-size:17px;margin-right:4px}}
-#alpha-stable-panel .ob-price {{color:#f2f7ff;font-size:clamp(28px,7vw,39px);font-weight:850;letter-spacing:-.055em;line-height:1.2;margin:7px 0 10px}}
-#alpha-stable-panel .ob-price small {{font-size:11px;color:#9badc6;letter-spacing:0}}
-#alpha-stable-panel .ob-hero .rhero {{display:flex;justify-content:space-between;align-items:center;gap:8px;text-align:left;margin:0!important;padding:12px 0!important;border-top:1px solid #344561;border-bottom:1px solid #344561;filter:none!important}}
-#alpha-stable-panel .ob-over {{font-size:10px;font-weight:750;letter-spacing:.075em;color:#a2b5cf}}
-#alpha-stable-panel .ob-hero .rsignal {{display:block!important;font-size:clamp(33px,8vw,53px)!important;line-height:1.15!important;letter-spacing:-.05em!important;color:var(--accent);text-shadow:0 0 17px var(--glow);white-space:nowrap}}
-#alpha-stable-panel .ob-hero .rhero.waiting .rsignal {{font-size:clamp(21px,5vw,29px)!important;white-space:normal}}
-#alpha-stable-panel .ob-reason {{font-size:11px;color:#adbdd3;overflow-wrap:anywhere}}
-#alpha-stable-panel .ob-ring {{width:94px;height:94px;flex:0 0 94px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(from 210deg,var(--accent) calc(var(--p)*1%),#29384d 0);box-shadow:0 0 18px var(--soft)}}
-#alpha-stable-panel .ob-ring div {{width:81px;height:81px;border-radius:50%;background:#101725;display:grid;place-content:center;text-align:center}}
-#alpha-stable-panel .ob-ring b {{font-size:27px;line-height:1.1;color:#f3f7ff;letter-spacing:-.05em}}
-#alpha-stable-panel .ob-ring small {{font-size:9px;color:#9aabc5}}
-#alpha-stable-panel .ob-targets {{display:grid;grid-template-columns:1.2fr .95fr .85fr;gap:7px;padding-top:12px}}
-#alpha-stable-panel .ob-targets small {{display:block;color:#92a7c3;font-size:9px;letter-spacing:.05em;white-space:nowrap}}
-#alpha-stable-panel .ob-targets b {{display:block;font-size:clamp(13px,3.6vw,21px);letter-spacing:-.035em;white-space:nowrap;margin-top:3px}}
-#alpha-stable-panel .ob-time {{height:3px;background:#34465d;border-radius:3px;overflow:hidden;margin-top:4px}}
-#alpha-stable-panel .ob-time i {{display:block;height:100%;background:#36d8f1}}
-#alpha-stable-panel .ob-support {{display:flex;justify-content:space-between;color:#a0b2cb;font-size:10px;margin:10px 0 4px}}
-#alpha-stable-panel .ob-supportbar {{display:flex;gap:2px;height:5px;border-radius:5px;overflow:hidden}}
-#alpha-stable-panel .ob-supportbar i {{display:block;height:100%}}
-#alpha-stable-panel .ob-stats {{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:9px 0 4px}}
-#alpha-stable-panel .ob-stat {{background:linear-gradient(155deg,#142139,#0b1422);border:1px solid #2a3c54;border-radius:10px;padding:10px 5px;text-align:center}}
-#alpha-stable-panel .ob-stat small {{display:block;font-size:10px;color:#9cafd0;font-weight:700}}
-#alpha-stable-panel .ob-stat b {{display:block;font-size:24px;line-height:1.2;font-weight:850;overflow-wrap:anywhere}}
-#alpha-stable-panel .ob-hist {{display:flex;justify-content:space-between;gap:6px;font-size:10px;color:#91a9c5!important;text-decoration:none!important;margin:0 2px 9px}}
-#alpha-stable-panel .presignal,#alpha-stable-panel .reader.jcclose,#alpha-stable-panel .finalcard,#alpha-stable-panel .finalclose,#alpha-stable-panel .analysisbox,#alpha-stable-panel .probbox,#alpha-stable-panel .tech {{background:#0e1929!important;background-image:none!important;border:1px solid #2a3e56!important;box-shadow:none!important}}
-#alpha-stable-panel .presignal::before,#alpha-stable-panel .finalcard::before,#alpha-stable-panel .finalclose::before,#alpha-stable-panel .analysisbox::before,#alpha-stable-panel .probbox::before,#alpha-stable-panel .tech::before {{display:none!important}}
-#alpha-stable-panel .ob-details {{background:#0b1422!important;border:1px solid #2b3b53!important;border-radius:9px;margin:7px 0;padding:0 9px!important;box-shadow:none!important}}
-#alpha-stable-panel .ob-details summary {{color:#b5c8df;font-size:12px;font-weight:750;padding:10px 1px;cursor:pointer}}
-#alpha-stable-panel .ob-details summary b {{float:right;color:var(--accent);font-size:11px}}
-#alpha-stable-panel .ob-charttitle {{display:flex;justify-content:space-between;margin:12px 2px 2px;color:#e3efff;font-size:15px;font-weight:750}}
-#alpha-stable-panel .ob-charttitle small {{font-size:10px;color:#88a4c4;font-weight:600}}
-@media(max-width:360px){{#alpha-stable-panel .ob-brand b{{font-size:16px}}#alpha-stable-panel .ob-ring{{width:80px;height:80px;flex-basis:80px}}#alpha-stable-panel .ob-ring div{{width:68px;height:68px}}#alpha-stable-panel .ob-ring b{{font-size:23px}}#alpha-stable-panel .ob-targets b{{font-size:13px}}}}
-
-#alpha-stable-panel .ob-scan {{background:#0b1422;border:1px solid #2a3c54;border-radius:12px;padding:11px;margin:10px 0;color:#dceaff}}
-#alpha-stable-panel .ob-scan-head,#alpha-stable-panel .ob-scan-strength {{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:12px}}
-#alpha-stable-panel .ob-scan-head {{margin-bottom:9px;color:#a8c7f0;font-size:13px;font-weight:800}}
-#alpha-stable-panel .ob-scan-strength {{color:#a6b6cd;font-size:10px}}
-#alpha-stable-panel .ob-scan-strength b {{font-size:20px;color:#eff6ff}}
-#alpha-stable-panel .ob-scan-track {{background:#233149;height:4px;border-radius:6px;overflow:hidden;margin:5px 0 10px}}
-#alpha-stable-panel .ob-scan-track i {{display:block;height:100%;background:linear-gradient(90deg,#5777d9,#49dafa)}}
-#alpha-stable-panel .ob-scan-grid {{display:grid;grid-template-columns:1fr 1fr;gap:6px}}
-#alpha-stable-panel .ob-scan-cell {{background:#111d2d;border:1px solid #25354a;border-radius:7px;padding:7px 5px;min-width:0}}
-#alpha-stable-panel .ob-scan-cell small {{display:block;font-size:9px;color:#8fa7c3;margin-bottom:3px}}
-#alpha-stable-panel .ob-scan-cell b {{font-size:11px;overflow-wrap:anywhere}}
-#alpha-stable-panel .ob-scan-votes {{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;text-align:center}}
-#alpha-stable-panel .ob-scan-votes.exchanges {{grid-template-columns:repeat(5,minmax(0,1fr))}}
-#alpha-stable-panel .ob-scan-label {{font-size:10px;font-weight:750;color:#9cb3d3;margin:11px 0 4px}}
-#alpha-stable-panel .ob-scan-note {{display:block;color:#8fa7c3;font-size:9px;margin-top:9px}}
-#alpha-stable-panel .refapp {{background:#090d15!important;padding:0!important;gap:6px!important}}
-#alpha-stable-panel .ob-hero,#alpha-stable-panel .ob-stat {{background:#111722!important;border:1px solid #283244!important;box-shadow:none!important;border-radius:9px!important}}
-#alpha-stable-panel .ob-header {{padding:5px 0!important;margin:0 0 6px!important}}
-#alpha-stable-panel .ob-hero {{padding:10px!important}}
-#alpha-stable-panel .rhero {{box-shadow:none!important;margin:5px 0!important;min-height:0!important;padding:8px!important}}
-#alpha-stable-panel .ob-stats {{margin:7px 0!important}}
-#alpha-stable-panel .ob-stat {{padding:8px!important}}
-#alpha-stable-panel .ob-logo {{background:#182132!important;border-color:#30394f!important}}
-.stApp,[data-testid="stAppViewContainer"] {{background:#090d15!important}}
 </style>
 <div class="refapp dir-{active.lower() if active in ("UP","DOWN") else "wait"}" style="--accent:{accent};--glow:{glow};--soft:{soft};">
-  <div class="ob-header">
-    <div class="ob-brand"><div class="ob-logo">JC</div><div><b>ALPHA<span>EDGE</span></b><small>BTC SIGNAL · OBSIDIAN</small></div></div>
-    <div class="ob-right"><div class="ob-live"><strong>● {ob_status}</strong>BTC 15 MIN</div><a class="ob-gear" href="?page=settings" target="_self" aria-label="Abrir ajustes e historial">⚙</a></div>
-  </div>
-  <section class="ob-hero">
-    <div class="ob-top"><span><b class="ob-btc">₿</b> BITCOIN / USD</span><span>15 MIN</span></div>
-    <div class="ob-price">{ob_price} <small>USD <span class="{'green' if sig['mom3']>=0 else 'red'}">{btc_delta}</span></small></div>
-    <section class="rhero {'waiting' if not ob_active else ''}" data-official-signal="{hero_word}">
-      <div><div class="ob-over">{'SEÑAL CONFIRMADA' if ob_active else 'ANÁLISIS DE RONDA'}</div><div class="rsignal">{'↑ ' if active=='UP' else '↓ ' if active=='DOWN' else ''}{hero_word}</div><div class="ob-reason">{html.escape(ema_display if ob_active else str(round_signal['signal']))}</div></div>
-      <div class="ob-ring" style="--p:{ob_percent}"><div><b>{ob_support}</b><small>APOYO MOTOR</small></div></div>
-    </section>
-    <div class="ob-targets">
-      <div><small>OBJETIVO</small><b style="color:#ffc66b">{ob_target}</b></div>
-      <div><small>DISTANCIA</small><b style="color:{distance_color}">{ob_distance}</b></div>
-      <div><small>CIERRE</small><b>{countdown}</b><div class="ob-time"><i style="width:{time_pct}%"></i></div></div>
-    </div>
-    <div class="ob-support"><span class="green">UP {up}%</span><span>APOYO CALCULADO</span><span class="red">DOWN {down}%</span></div>
-    <div class="ob-supportbar"><i style="width:{up}%;background:#00dfb5"></i><i style="width:{down}%;background:#e64b4b"></i></div>
-  </section>
-  {weakness_html}
-  <div class="ob-stats" aria-label="Resultados desde el inicio de Obsidian">
-    <div class="ob-stat"><small>GANADAS</small><b style="color:#00dfb5">{ob_count(ob_stats,'wins')}</b></div>
-    <div class="ob-stat"><small>PERDIDAS</small><b style="color:#ff6d7b">{ob_count(ob_stats,'losses')}</b></div>
-    <div class="ob-stat"><small>ACIERTO</small><b style="color:#ffc66b">{ob_accuracy(ob_stats)}</b></div>
-  </div>
-  <a class="ob-hist" href="?page=settings" target="_self"><span>1ª señal · Pendientes {ob_count(ob_stats,'pending')}</span><span>Historial ›</span></a>
-</div>
+  <!-- El fondo ya incluye logo, título, mercado y engranaje. -->
+  <header class="rhead jc-bg-header" aria-label="Encabezado JC Alpha Edge">
+    <a class="jc-bg-gear-hitbox" href="?page=settings" target="_self" aria-label="Abrir ajustes" title="Ajustes"></a>
+  </header>
 
+  <section class="rhero {'waiting' if active not in ('UP','DOWN') else ''}" data-official-signal="{hero_word}">
+    <div class="rsignal"><span class="cssarrow"></span><span>{hero_word}</span></div>
+    <div class="rconf">{'APOYO DEL MOTOR ' + str(confidence) + '%' if active in ('UP','DOWN') else round_signal["signal"]}</div>
+  </section>
+
+  {weakness_html}
+
+  {pre_html}
+
+  <div class="rgrid">
+    <div class="rcard keycard">
+      <div class="bigicon btcicon">₿</div>
+      <div><div class="rlabel">BTC</div><div class="rvalue">${sig["price"]:,.0f}</div>
+      <div class="rdelta {'green' if sig["mom3"] >= 0 else 'red'}">{btc_delta}</div></div>
+    </div>
+    <div class="rcard keycard">
+      <div class="bigicon targeticon"><svg viewBox="0 0 64 64" aria-label="Target dorado" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="tgGold" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff4b5"/><stop offset=".45" stop-color="#ffc84e"/><stop offset="1" stop-color="#9b5b12"/></linearGradient></defs><circle cx="29" cy="36" r="23" fill="none" stroke="url(#tgGold)" stroke-width="5"/><circle cx="29" cy="36" r="14" fill="none" stroke="url(#tgGold)" stroke-width="4"/><circle cx="29" cy="36" r="5" fill="#ffcf59"/><path d="M29 36L51 13M45 8l7 5 6-1-6 7-1 7-5-7" fill="none" stroke="#ffd36a" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/></svg></div>
+      <div><div class="rlabel">TARGET</div><div class="rvalue">{target_text}</div></div>
+    </div>
+    <div class="rcard keycard">
+      <div class="bars" style="--accent:{distance_color}"><b></b><b></b><b></b></div>
+      <div><div class="rlabel">DISTANCIA AL TARGET</div><div class="rvalue" style="color:{distance_color}">{distance_text}</div>
+      <div class="rdelta" style="color:{distance_color}">{distance_sub}</div></div>
+    </div>
+    <div class="rcard keycard">
+      <div class="clock"><svg viewBox="0 0 64 64" aria-label="Cronómetro dorado" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="clGold" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff4b5"/><stop offset=".5" stop-color="#ffca50"/><stop offset="1" stop-color="#99580e"/></linearGradient></defs><path d="M26 4h13v6H26zM44 14l6-6 6 6-6 6" fill="#f4b83c"/><circle cx="32" cy="37" r="23" fill="#14232c" stroke="url(#clGold)" stroke-width="5"/><path d="M32 19v18l-9 7" stroke="#ffd469" stroke-width="4" stroke-linecap="round" fill="none"/><circle cx="32" cy="37" r="4" fill="#ffe49b"/></svg></div>
+      <div class="timecontent"><div class="rlabel">TIEMPO RESTANTE</div><div class="rvalue">{countdown}</div>
+      <div class="timebar"><b style="width:{time_pct}%"></b></div></div>
+    </div>
+  </div>
+
+  <section class="rcard probs">
+    <div class="rlabel">APOYO CALCULADO · UP / DOWN</div>
+    <div class="pbar"><div class="pup" style="width:{up}%">{up}%</div><div class="pdown" style="width:{down}%">{down}%</div></div>
+    <div class="pleg"><span class="green">● &nbsp;UP&nbsp; {up}%</span><span class="red">● &nbsp;DOWN&nbsp; {down}%</span></div>
+  </section>
+
+  {reader_html}
+
+
+
+  <section class="rcard tech">
+    <div class="techhead"><span>DETALLES TÉCNICOS</span><span>⌃</span></div>
+    <div class="techrow">
+      <div><small>1ª SEÑAL</small><b style="color:{first_color}">{first_signal}</b><i>{first_time}</i></div>
+      <div><small>KALSHI · PRECIO</small><b>{f"{round_signal['entry_price'] * 100:.0f}¢" if round_signal['entry_price'] is not None else "—"}</b><i>{round_signal["entry_quality"]}</i></div>
+      <div><small>EMA</small><b class="{ema_class}">{ema_display}</b><i>9 / 21</i></div>
+      <div><small>RSI</small><b class="{rsi_class}">{sig["rsi"]:.0f}</b><i>14</i></div>
+      <div><small>MOMENTUM</small><b class="{mom_class}">{sig["mom3"]:+.2f}</b><i>3 MIN</i></div>
+    </div>
+  </section>
+
+  <footer><span>BTC SIGNAL v4.6.1 &nbsp; | &nbsp; DISEÑADO PARA TRADERS REALES</span><span>MENOS RUIDO. MÁS RESULTADOS.</span></footer>
+</div>
+<div class="ticker">{ticker} • SCORE {sig["final_score"]:+.2f}</div>
 """
     # Cambia solo texto y atributos, manteniendo nodos existentes.
     # La UI vive fuera del fragmento; este fragmento sigue calculando cada 2 s.
     panel_data = json.dumps(panel_html, ensure_ascii=False).replace("<", "\\u003c")
-    whale_data = json.dumps(whale_event).replace("<", "\\u003c")
     st.html(
-        "<script>window.__alphaUpdatePanel(" + panel_data + "," + whale_data + ");</script>",
+        "<script>window.__alphaUpdatePanel(" + panel_data + ");</script>",
         unsafe_allow_javascript=True,
     )
 
@@ -4853,33 +4726,28 @@ def live_dashboard():
             padding: 6px 0 !important;
           }
         }
-        .st-key-chart_timeframe button {background:#111d2d!important;background-image:none!important;border:1px solid #2a3c54!important;box-shadow:none!important;color:#aebfd8!important}
-        .st-key-chart_timeframe button[aria-pressed="true"],.st-key-chart_timeframe button[aria-checked="true"],.st-key-chart_timeframe button[data-state="active"] {background:#1c3558!important;background-image:none!important;border-color:#588dd4!important;color:#e7f3ff!important;box-shadow:none!important}
         </style>
         """, unsafe_allow_html=True)
-        if st.session_state.get("chart_timeframe") == "1D":
-            st.session_state["chart_timeframe"] = "1m"
         chart_timeframe = st.segmented_control(
             "Temporalidad del gráfico",
-            ["30s", "1m", "3m", "5m", "15m", "1h", "4h"],
+            ["1m", "3m", "5m", "15m", "1h", "4h", "1D"],
             default="1m", key="chart_timeframe", label_visibility="collapsed",
             selection_mode="single", width="stretch",
         )
         try:
-            if chart_timeframe == "30s":
-                chart_df = btc_df
-            elif chart_timeframe in ("1m", "3m", "5m"):
-                chart_df = _neon_minute_history(btc_df)
-            else:
-                chart_df = _neon_chart_history(chart_timeframe)
+            chart_df = btc_df if chart_timeframe in ("1m", "3m", "5m") else _neon_chart_history(chart_timeframe)
+            chart_html = render_neon_chart(
+                chart_df, coinbase_live_price if coinbase_live_ok else None,
+                target, active, chart_timeframe, sig, whale, market, btc_df,
+            )
+            # Keep the chart in its permanent host outside this 2-second fragment.
+            # Send only new JSON payload; never recreate the iframe on each refresh.
             chart_payload = _neon_payload(
                 chart_df, coinbase_live_price if coinbase_live_ok else None,
                 target, active, chart_timeframe, sig, whale, market, btc_df,
             )
-            chart_payload["scanner_html"] = scanner_html
-            # The iframe preserves its controls and receives the same payload as its initial render.
+            st.session_state["_alpha_chart_html_initial"] = chart_html
             payload_script = json.dumps(chart_payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
-            st.session_state["_alpha_chart_html_initial"] = _NEON_HTML.replace("__PAYLOAD__", payload_script)
             st.html(
                 "<script>window.__alphaNextChart=" + payload_script + ";"
                 "if(window.__alphaPushChart)window.__alphaPushChart(window.__alphaNextChart);</script>",
@@ -5120,214 +4988,11 @@ def _apply_ai_signal_gate(sig):
     return sig
 
 
-# OBSIDIAN: consenso independiente de cinco mercados spot.
-from concurrent.futures import ThreadPoolExecutor
-
-_OB_EXCHANGES = ("BINANCE", "COINBASE", "KRAKEN", "BITSTAMP", "BYBIT")
-
-def _ob_direction(close):
-    close = pd.Series(close, dtype=float)
-    if len(close) < 10:
-        return "SIN DATOS"
-    fast = close.ewm(span=9, adjust=False).mean().iloc[-1]
-    slow = close.ewm(span=21, adjust=False).mean().iloc[-1]
-    mom = close.iloc[-1] - close.iloc[-4]
-    return "UP" if fast > slow and mom > 0 else "DOWN" if fast < slow and mom < 0 else "MIXTO"
-
-def _ob_closed_bars(rows, minutes=1, minimum=30, now=None):
-    now = time.time() if now is None else now
-    step = minutes * 60
-    bars = sorted({int(t):float(p) for t,p in rows if int(t)%step==0 and int(t)+step<=now and math.isfinite(float(p)) and float(p)>0}.items())
-    if not bars or not 0 <= now-bars[-1][0]-step <= (step+120 if minutes>1 else 120):
-        raise ValueError("Última vela cerrada ausente o atrasada")
-    # Use only the latest uninterrupted segment; never invent missing candles.
-    start=len(bars)-1
-    while start>0 and bars[start][0]-bars[start-1][0]==step:
-        start-=1
-    bars=bars[start:][-60:]
-    if len(bars)<minimum:
-        raise ValueError("Historial consecutivo insuficiente")
-    return bars
-
-
-def _ob_get(url, params):
-    r=requests.get(url,params=params,timeout=6,headers={"User-Agent":"AlphaEdge-Obsidian/2","Cache-Control":"no-cache"})
-    r.raise_for_status()
-    return r.json()
-
-
-def _ob_exchange(name, minutes=1):
-    now=int(time.time())
-    step=minutes*60
-    if name == "COINBASE":
-        end=datetime.fromtimestamp(now//step*step,timezone.utc)
-        start=end-pd.Timedelta(seconds=step*110)
-        rows=_ob_get("https://api.exchange.coinbase.com/products/BTC-USD/candles",{"granularity":step,"start":start.isoformat(),"end":end.isoformat()})
-        rows=[(int(x[0]),float(x[4])) for x in rows]
-    elif name == "KRAKEN":
-        data=_ob_get("https://api.kraken.com/0/public/OHLC",{"pair":"XBTUSD","interval":minutes})
-        if data.get("error"): raise ValueError(str(data["error"]))
-        result=data["result"]
-        rows=[(int(x[0]),float(x[4])) for x in (result.get("XXBTZUSD") or result.get("XBTUSD") or [])]
-    elif name == "BINANCE":
-        rows=_ob_get("https://data-api.binance.vision/api/v3/klines",{"symbol":"BTCUSDT","interval":f"{minutes}m","limit":100})
-        rows=[(int(x[0])//1000,float(x[4])) for x in rows]
-    elif name == "BITSTAMP":
-        data=_ob_get("https://www.bitstamp.net/api/v2/ohlc/btcusd/",{"step":step,"limit":100})
-        rows=[(int(x["timestamp"]),float(x["close"])) for x in data["data"]["ohlc"]]
-    elif name == "BYBIT":
-        params={"category":"spot","symbol":"BTCUSDT","interval":str(minutes),"limit":100}
-        try:
-            data=_ob_get("https://api.bybit.com/v5/market/kline",params)
-        except requests.RequestException as exc:
-            status=getattr(getattr(exc,"response",None),"status_code",None)
-            # Do not bypass access restrictions or rate limits.
-            if status is not None and status<500: raise
-            data=_ob_get("https://api.bytick.com/v5/market/kline",params)
-        if data.get("retCode") != 0: raise ValueError(str(data.get("retMsg","Bybit")))
-        rows=[(int(x[0])//1000,float(x[4])) for x in data["result"]["list"]]
-    else:
-        raise ValueError(name)
-    bars=_ob_closed_bars(rows,minutes,minimum=10 if minutes>1 else 30)
-    return {"direction":_ob_direction([p for t,p in bars]),"price":bars[-1][1],"closed_at":bars[-1][0]+step,"source":name}
-
-@st.cache_resource
-def _ob_feed_worker():
-    state={"feeds":{},"lock":threading.Lock(),"errors":{}}
-    jobs=[(n,1) for n in _OB_EXCHANGES]+[(n,15) for n in ("COINBASE","KRAKEN","BINANCE")]
-    def loop():
-        with ThreadPoolExecutor(max_workers=len(jobs)) as executor:
-            while True:
-                start=time.monotonic()
-                futures={(n,m):executor.submit(_ob_exchange,n,m) for n,m in jobs}
-                fresh={}; errors={}
-                for (n,m),f in futures.items():
-                    key=n if m==1 else n+"_15M"
-                    try: fresh[key]=f.result()
-                    except Exception as exc: errors[key]=str(exc)
-                with state["lock"]:
-                    # Keep a successful observation only until its original timestamp expires.
-                    state["feeds"].update(fresh)
-                    state["feeds"]={k:v for k,v in state["feeds"].items() if 0<=time.time()-v["closed_at"]<=(1020 if k.endswith("_15M") else 120)}
-                    state["errors"]=errors
-                time.sleep(max(2,20-(time.monotonic()-start)))
-    threading.Thread(target=loop,name="obsidian-market-scanner",daemon=True).start()
-    return state
-
-
-def _ob_feed_snapshot():
-    state=_ob_feed_worker()
-    with state["lock"]:
-        return dict(state["feeds"])
-
-def _ob_scan(df, target, price, feeds, now=None):
-    now = time.time() if now is None else now
-    all_feeds=feeds
-    feeds = {n:f for n,f in all_feeds.items() if n in _OB_EXCHANGES and 0<=now-f["closed_at"]<=120}
-    x=df.copy()
-    x["time"]=pd.to_datetime(x["time"],utc=True)
-    x=x.sort_values("time").drop_duplicates("time")
-    x=x[x["time"]+pd.Timedelta(minutes=1)<=pd.Timestamp(now,unit="s",tz="UTC")]
-    # Reuse the original validated chart feed if its own scanner request failed.
-    source=str(df.attrs.get("candle_source", "")).upper()
-    if source in ("COINBASE","KRAKEN") and source not in feeds:
-        try:
-            bars=_ob_closed_bars([(t.timestamp(),p) for t,p in zip(x["time"],x["close"])],now=now)
-            feeds[source]={"direction":_ob_direction([p for t,p in bars]),"price":bars[-1][1],"closed_at":bars[-1][0]+60,"source":source}
-        except (ValueError,TypeError): pass
-    mtf={}
-    for minutes in (1,5,15):
-        g=x.set_index("time")["close"].resample(f"{minutes}min").agg(["last","count"])
-        g=g[(g["count"]==minutes)&(g.index+pd.Timedelta(minutes=minutes)<=pd.Timestamp(now,unit="s",tz="UTC"))]
-        # Una vela de 5m cerrada sigue siendo la última válida durante los
-        # siguientes 5 minutos. Medir su edad desde el CIERRE, no desde la
-        # apertura, y tolerar hasta 120 s de retraso en la siguiente vela.
-        # El comportamiento preexistente de 1m y 15m se conserva.
-        last_closed_at = g.index[-1] + pd.Timedelta(minutes=minutes) if len(g) else None
-        max_closed_age = minutes*60+120 if minutes == 5 else 120
-        closed_age = (pd.Timestamp(now,unit="s",tz="UTC")-last_closed_at).total_seconds() if last_closed_at is not None else None
-        mtf[str(minutes)] = _ob_direction(g["last"].tolist()) if closed_age is not None and 0 <= closed_age <= max_closed_age else "SIN DATOS"
-    if mtf["15"]=="SIN DATOS":
-        # Independent real 15m candles; prefer the same venue as the chart.
-        for venue in dict.fromkeys((source,"COINBASE","KRAKEN","BINANCE")):
-            f=all_feeds.get(venue+"_15M",{})
-            if f.get("source")==venue and 0<=now-f.get("closed_at",0)<=1020 and f.get("direction") in ("UP","DOWN","MIXTO"):
-                mtf["15"]=f["direction"]
-                break
-    out={"feeds":{n:feeds.get(n,{}).get("direction","SIN DATOS") for n in _OB_EXCHANGES},"mtf":mtf,"available":len(feeds),"direction":None,"strength":"SIN DATOS","score":None,"setup":"—","momentum":None,"acceleration":"—","spread":None,"pressure":None,"location":"—","zone":"—","volatility":"—"}
-    if len(x)<64 or (now-x["time"].iloc[-1].timestamp()-60)>120:
-        return out
-    i=add_indicators(x)
-    last=i.iloc[-1]; prev=i.iloc[-2]
-    mom=float(last["mom3"]); accel=mom-float(prev["mom3"])
-    direction="UP" if mom>0 else "DOWN" if mom<0 else "MIXTO"
-    out["momentum"]=mom
-    out["momentum_history"]=[float(v) for v in i["mom3"].tail(8) if math.isfinite(float(v))]
-    out["acceleration"]=direction+" · "+("ACELERANDO" if mom*accel>0 else "DESACELERANDO" if mom*accel<0 else "ESTABLE")
-    atr=float(last["atr"]); avg=float(i["atr"].tail(50).mean())
-    technical={"UP":sum((last["ema9"]>last["ema21"],last["rsi"]>=55,last["macd_hist"]>0,mom>0)),
-               "DOWN":sum((last["ema9"]<last["ema21"],last["rsi"]<=45,last["macd_hist"]<0,mom<0))}
-    m={d:list(mtf.values()).count(d) for d in ("UP","DOWN")}
-    e={d:sum(f["direction"]==d for f in feeds.values()) for d in ("UP","DOWN")}
-    scores={d:int(10*technical[d]+10*m[d]+6*e[d]) for d in ("UP","DOWN")}
-    ready=len(feeds)>=3 and all(math.isfinite(v) for v in (atr,avg,mom,float(last["macd_hist"]),float(last["rsi"]))) and atr>0 and avg>0
-    if ready:
-        winner=max(scores,key=scores.get); other="DOWN" if winner=="UP" else "UP"
-        score=scores[winner]
-        valid=score>=65 and score-scores[other]>=15 and technical[winner]>=2 and m[winner]>=2 and e[winner]>=3
-        out.update(direction=winner if valid else None,score=score,strength="ALTA" if score>=85 else "MODERADA" if score>=65 else "BAJA",setup=("A" if score>=85 else "B") if valid else ("C" if score>=50 else "D"))
-    out.update(scores=scores,technical={d:int(v) for d,v in technical.items()},mtf_count=m,exchange_count=e)
-    p=[f["price"] for f in feeds.values()]
-    if len(p)>=2: out["spread"]=100*(max(p)-min(p))/(sum(p)/len(p))
-    if price is not None and target is not None and atr>0:
-        out["pressure"]=(float(price)-float(target))/atr
-    lo=float(x["low"].iloc[-51:-1].min()); hi=float(x["high"].iloc[-51:-1].max())
-    v=float(last["close"]); w=(hi-lo)*.12
-    if hi>lo:
-        out["location"]="SOBRE CENTRO" if v>=(hi+lo)/2 else "BAJO CENTRO"
-        out["zone"]="RUPTURA UP" if v>hi else "RUPTURA DOWN" if v<lo else "RESISTENCIA" if v>=hi-w else "SOPORTE" if v<=lo+w else "NORMAL"
-    if avg>0: out["volatility"]="ALTA" if atr/avg>1.3 else "BAJA" if atr/avg<.75 else "NORMAL"
-    return out
-
-def _ob_scanner_html(scan):
-    s=scan or {}
-    def esc(v): return html.escape(str(v))
-    def num(v, fmt=".2f", suffix=""):
-        return "—" if v is None else format(v,fmt)+suffix
-    def cls(v):
-        return "positive" if v=="UP" else "negative" if v=="DOWN" else "muted"
-    def side(v): return "↑ UP" if v=="UP" else "↓ DOWN" if v=="DOWN" else "— MIXTO" if v in ("MIXTO","NEUTRAL","MIXED") else esc(v)
-    feeds=s.get("feeds",{}); mtf=s.get("mtf",{}); score=s.get("score")
-    mom=s.get("momentum"); mc="positive" if mom is not None and mom>0 else "negative" if mom is not None and mom<0 else "muted"
-    mrows="".join(f'<div class="mtfrow"><span>{n}m</span><b class="{cls(mtf.get(n))}">{side(mtf.get(n,"SIN DATOS"))}</b></div>' for n in ("1","5","15"))
-    tiles="".join(f'<div class="feed"><b class="{cls(feeds.get(n))}">{esc(n[0].upper())}</b><small>{esc(n.title())}</small></div>' for n in _OB_EXCHANGES)
-    counts=s.get("exchange_count",{}); ups=counts.get("UP",0); downs=counts.get("DOWN",0); available=s.get("available",0)
-    history=s.get("momentum_history",[])
-    maximum=max([abs(v) for v in history]+[.001])
-    bars="".join(f'<i class="{"positive" if v>=0 else "negative"}" style="height:{max(3,round(abs(v)/maximum*30))}px"></i>' for v in history)
-    pressure=s.get("pressure"); pc="positive" if pressure is not None and pressure>0 else "negative" if pressure is not None and pressure<0 else "muted"
-    return f'''<div class="intelligence"><div class="intelhead"><b>⌁ Inteligencia de mercado</b><small>ANÁLISIS 15M</small></div>
-    <div class="intelgrid"><article><header>MOMENTUM <span>ϟ</span></header><strong class="{mc}">{num(mom,"+.2f","%")}</strong><div class="mombars">{bars}</div><small class="{mc}">{esc(s.get("acceleration","—"))}</small></article>
-    <article><header>TEMPORALIDADES <span>▱</span></header>{mrows}</article></div>
-    <article class="exchangebox"><header>CONSENSO ENTRE EXCHANGES <span class="{cls('UP' if ups>downs else 'DOWN' if downs>ups else '')}">{max(ups,downs)}/5</span></header><div class="feedgrid">{tiles}</div><footer>{ups} alcistas · {downs} bajistas · {available-ups-downs} mixtos · {5-available} sin datos <span>Spread {num(s.get("spread"),".2f","%")}</span></footer></article>
-    <div class="intelgrid"><article><header>PRESIÓN TARGET</header><strong class="{pc}">{num(pressure,"+.2f"," ATR")}</strong></article><article><header>VOLATILIDAD</header><strong class="positive">{esc(s.get("volatility","—")).title()}</strong></article></div>
-    <div class="intelgrid"><article><header>FUERZA TÉCNICA</header><strong>{num(score,".0f","%")}</strong><small>{esc(s.get("strength","—"))}</small></article><article><header>SETUP</header><strong>{esc(s.get("setup","—"))}</strong><small>{esc(s.get("location","—"))} · {esc(s.get("zone","—"))}</small></article></div><p class="intelnote">Velas cerradas · consenso técnico, no probabilidad de ganar.</p></div>'''
-
-
-def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None,
-                 *, market=None, ut_live_price=None):
+def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None):
     _TRACE_CONTEXT.build_id = None
     _TRACE_CONTEXT.build_payload = None
-    ut_direction = _round_ut_direction(df, ut_live_price, market)
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale,
-                                       ut_direction=ut_direction)
+    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale)
     sig["price_source"] = price_source
-    try:
-        sig["market_scanner"] = _ob_scan(df, target, sig.get("price"), _ob_feed_snapshot())
-    except Exception:
-        sig["market_scanner"] = {}
-    sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(price_source)
-                                if live_price is not None else None)
     try:
         candles = [[row.time.isoformat(), float(row.open), float(row.high), float(row.low), float(row.close), float(row.volume)] for row in df.itertuples()]
         payload = {"candles":candles, "candle_metadata":dict(df.attrs), "target":target, "seconds_left":seconds_left, "live_price":live_price, "signal":sig}
@@ -5340,13 +5005,13 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
 
 def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=None):
     before = dict(state)
-    if state.get("signal_engine_revision") != "unified_evidence_v13_obsidian_scanner":
+    if state.get("signal_engine_revision") != "unified_evidence_v7_3m":
         # Migrate state without deleting the already confirmed direction.
-        state["signal_engine_revision"] = "unified_evidence_v13_obsidian_scanner"
+        state["signal_engine_revision"] = "unified_evidence_v7_3m"
         state.update(pending_direction=None, pending_count=0,
                      pending_since=None, pending_last_at=None,
                      pending_price_source=None)
-        state.pop("opening_live_tape", None)
+        state.setdefault("opening_live_tapes", {})
         _reset_withdrawal(state)
     result = _confirmation_without_trace(state, candidate, market, seconds_left, now, signal)
     # Solo seguimiento: el resultado de confirmación y su primera señal no cambian.
@@ -5473,7 +5138,7 @@ _ALPHA_STABLE_PANEL = r"""
     if (current.nodeType !== 1) return;
     // Preservar nodos existentes evita que Safari pierda altura y posición.
     for (const attr of Array.from(current.attributes))
-      if (!fresh.hasAttribute(attr.name) && !(current.tagName === 'DETAILS' && attr.name === 'open')) current.removeAttribute(attr.name);
+      if (!fresh.hasAttribute(attr.name)) current.removeAttribute(attr.name);
     for (const attr of Array.from(fresh.attributes))
       if (current.getAttribute(attr.name) !== attr.value)
         current.setAttribute(attr.name, attr.value);
@@ -5498,82 +5163,7 @@ _ALPHA_STABLE_PANEL = r"""
     }
   }
   window.__alphaSyncOfficialSignal = syncOfficialSignal;
-  const seenWhaleEvents = new Set();
-  let audioContext, swimmingWhale;
-  function resumeWhaleAudio() {
-    const Audio = window.AudioContext || window.webkitAudioContext;
-    if (!Audio) return;
-    audioContext ??= new Audio();
-    if (audioContext.state !== 'running') return audioContext.resume();
-  }
-  function primeWhaleAudio() {
-    try {
-      Promise.resolve(resumeWhaleAudio()).catch(() => {});
-    } catch {
-      // Algunos navegadores restringen el audio antes de un gesto.
-    }
-  }
-  document.addEventListener('pointerup', primeWhaleAudio, {passive: true});
-  document.addEventListener('keydown', primeWhaleAudio);
-
-  async function whaleCall(whale) {
-    const started = performance.now();
-    try {
-      await resumeWhaleAudio();
-    } catch {
-      return;
-    }
-    if (audioContext?.state !== 'running' || !whale.isConnected
-        || performance.now() - started > 700) return;
-    const start = audioContext.currentTime;
-    const voice = audioContext.createOscillator();
-    const gain = audioContext.createGain();
-    voice.type = 'triangle';
-    voice.frequency.setValueAtTime(230, start);
-    voice.frequency.exponentialRampToValueAtTime(355, start + .32);
-    voice.frequency.exponentialRampToValueAtTime(125, start + 1.2);
-    gain.gain.setValueAtTime(.001, start);
-    gain.gain.exponentialRampToValueAtTime(.09, start + .18);
-    gain.gain.exponentialRampToValueAtTime(.001, start + 1.25);
-    voice.connect(gain).connect(audioContext.destination);
-    voice.start(start);
-    voice.stop(start + 1.26);
-  }
-  function showWhale(event) {
-    if (!event) {
-      swimmingWhale?.remove();
-      return;
-    }
-    if (seenWhaleEvents.has(event)) return;
-    seenWhaleEvents.add(event);
-    swimmingWhale?.remove();
-    const whale = document.createElement('div');
-    swimmingWhale = whale;
-    whale.textContent = '🐋';
-    whale.setAttribute('role', 'status');
-    whale.setAttribute('aria-label', event.includes(':UP:') ? 'Ballenazo comprador' : 'Ballenazo vendedor');
-    Object.assign(whale.style, {
-      position:'fixed', top:'0', left:'0', zIndex:'2147483640', pointerEvents:'none',
-      fontSize:'36px', lineHeight:'44px', width:'44px', textAlign:'center',
-      filter:'drop-shadow(0 0 9px #38bdf8)'
-    });
-    const bounds = root.getBoundingClientRect();
-    const left = Math.max(8, bounds.left + 8);
-    const right = Math.max(left, Math.min(innerWidth, bounds.right) - 52);
-    const top = Math.max(8, Math.min(innerHeight - 52, bounds.top + 8));
-    const bottom = Math.max(top, Math.min(innerHeight, bounds.bottom) - 52);
-    document.body.appendChild(whale);
-    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const points = reduced ? [[right, top], [right, top]] :
-      [[left, top], [right, top], [right, bottom], [left, bottom], [left, top]];
-    const animation = whale.animate(points.map(([x, y], index) => ({
-      transform: `translate(${x}px, ${y}px) scaleX(${index < 2 ? -1 : 1})`,
-      opacity: index === points.length - 1 ? 0 : 1
-    })), {duration: reduced ? 1800 : 5200, easing:'linear'});
-    animation.onfinish = () => whale.remove();
-    whaleCall(whale);
-  }
-  window.__alphaUpdatePanel = function(html, whaleEvent) {
+  window.__alphaUpdatePanel = function(html) {
     const template = document.createElement('template');
     template.innerHTML = html;
     const incoming = template.content;
@@ -5586,7 +5176,6 @@ _ALPHA_STABLE_PANEL = r"""
     while (root.childNodes.length > incoming.childNodes.length)
       root.lastChild.remove();
     syncOfficialSignal();
-    showWhale(whaleEvent);
   };
 })();
 </script>
@@ -5841,11 +5430,6 @@ _RECENT_ALERTS_HOST = r'''
 '''
 
 
-try:
-    obsidian_epoch()
-except (OSError,sqlite3.Error):
-    pass
-
 # Inicia una sola vez el registrador autónomo continuo.
 start_continuous_history_worker()
 start_history_verifier()
@@ -5871,7 +5455,7 @@ else:
             'let frame=host.querySelector("iframe");'
             'if(!frame){frame=document.createElement("iframe");'
             'frame.setAttribute("title","Gráfica BTC interactiva");'
-            'frame.style.cssText="width:100%;height:780px;border:0;display:block;background:#090d15";'
+            'frame.style.cssText="width:100%;height:1830px;border:0;display:block;background:#06121a";'
             'frame.setAttribute("scrolling","yes");'
             'frame.srcdoc=' + safe_html + ';host.appendChild(frame);}'
             'window.__alphaPushChart=function(payload){'
@@ -5894,3 +5478,6 @@ else:
             '})();</script>',
             unsafe_allow_javascript=True,
         )
+
+    st.markdown(_RECENT_ALERTS_HOST, unsafe_allow_html=True)
+    recent_alerts_panel()
