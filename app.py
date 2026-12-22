@@ -1315,7 +1315,9 @@ def _entry_route_checks(sig, seconds_left):
             ]),
         ]
         flow = sig.get("flow_context_internal") or {}
-        flow_ok = flow.get("direction")==side and flow.get("valid",False)
+        context = sig.get("shadow_market_context") or {}
+        absorbed = context.get("absorption") == ("POSIBLE ABSORCIÓN DE COMPRAS" if up else "POSIBLE ABSORCIÓN DE VENTAS")
+        flow_ok = flow.get("direction")==side and flow.get("valid",False) and not absorbed
         routes.append(("FLUJO + IMPULSO", [
             ("Flujo agresor significativo a favor", flow_ok),
             ("RSI, MACD y precio actuales a favor", (r1>=50 if up else r1<=50) and m1*sign>0 and live_ema*sign>0),
@@ -1588,6 +1590,8 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         "price_ema9_atr":(price-float(l1["ema9"]))/atr,
         "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
         "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
+    context = shadow_market_context(df, {"adx3": adx3, "atr": atr}, whale)
+    route_input["shadow_market_context"] = context
     route_view = _entry_route_checks(route_input, seconds_left)
     eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
                 for side in ("UP","DOWN")}
@@ -1640,13 +1644,20 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
             candidate, quality = turn, "RECUPERACIÓN ACTUAL"
         else:
             turn = None
+    # Context contributes to direction selection, not just diagnostics.
+    context_edge = _market_context_edge(context, mom3, target_atr, seconds_left)
+    evidence += context_edge
+    if candidate is None and len(choices) == 2 and abs(context_edge) >= .55:
+        candidate = "UP" if context_edge > 0 else "DOWN"
+        quality = "CONTEXTO + " + eligible[candidate][0]["name"]
+    # Absorbed aggressive flow cannot alone justify continuation; other routes remain valid.
     # Closing support adapts continuously; it is NOT a calibrated win probability.
     if seconds_left is not None and 0 < seconds_left <= 180 and distance is not None:
         weight = .35 + .35 * (180 - seconds_left) / 180
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
     momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
-    return {"turn204":turn,"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    return {"shadow_market_context":context,"context_edge":context_edge,"turn204":turn,"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
 
 def build_presignal(sig, seconds_left):
@@ -3587,8 +3598,8 @@ def _trace_event(kind, payload, ticker=None):
 # Learns only from official Kalshi settlements. It can BLOCK a
 # weak UP/DOWN proposal, but it never invents or reverses a signal.
 # =========================================================
-AI_GATE_MIN_ROWS = 80
-AI_GATE_MIN_HOLDOUT = 15
+AI_GATE_MIN_ROWS = 15
+AI_GATE_MIN_HOLDOUT = 5
 AI_GATE_MIN_BRIER_GAIN = 0.02
 AI_GATE_BLOCK_BELOW = 0.45
 _AI_GATE_CACHE = {"at": 0.0, "model": None, "status": "sin datos oficiales"}
@@ -3625,7 +3636,7 @@ def _ai_fit_logistic(X, y, epochs=900, lr=0.035):
     for _ in range(epochs):
         p = _ai_sigmoid(Z @ weights)
         grad = (Z.T @ (p - y)) / len(y)
-        grad[1:] += 0.01 * weights[1:]
+        grad[1:] += 0.15 * weights[1:]
         weights -= lr * grad
     return {"means": means, "scales": scales, "weights": weights}
 
@@ -3692,7 +3703,7 @@ def _ai_gate_model(force=False):
     y = np.asarray([r[1] for r in rows], dtype=float)
     split = max(int(len(rows) * 0.8), len(rows) - AI_GATE_MIN_HOLDOUT)
     split = min(split, len(rows) - AI_GATE_MIN_HOLDOUT)
-    if split < 30 or len(np.unique(y[:split])) < 2 or len(np.unique(y[split:])) < 2:
+    if split < 10 or len(np.unique(y[:split])) < 2 or len(np.unique(y[split:])) < 2:
         status = "IA sin filtro: faltan resultados variados para validar"
         _AI_GATE_CACHE.update(model=None, status=status)
         return None, status
@@ -3746,11 +3757,61 @@ def _apply_ai_signal_gate(sig):
     return sig
 
 
+def shadow_market_context(df, sig, whale):
+    """Estimate regime and possible absorption from existing market data."""
+    out = {"regime": "SIN DATOS", "absorption": None, "ready": False}
+    try:
+        closes = np.asarray(df["close"].tail(16), dtype=float)
+        if len(closes) >= 16 and np.isfinite(closes).all():
+            changes = np.diff(closes)
+            travel = float(np.abs(changes).sum())
+            efficiency = abs(float(closes[-1]-closes[0])) / travel if travel else 0.0
+            adx = float(sig.get("adx3") or 0)
+            out["efficiency"] = round(efficiency, 3)
+            out["regime"] = ("LATERAL" if efficiency <= .25 and adx < 25 else
+                ("ALCISTA" if closes[-1] > closes[0] else "BAJISTA")
+                if efficiency >= .55 and adx >= 20 else "TRANSICIÓN")
+        w = whale or {}
+        path = np.asarray(w.get("trade_price_path", []), dtype=float)
+        b, v = float(w.get("live_buy") or 0), float(w.get("live_sell") or 0)
+        b30, v30 = float(w.get("buy30") or 0), float(w.get("sell30") or 0)
+        atr = float(sig.get("atr") or 0)
+        if len(path) < 7 or not np.isfinite(path).all() or atr <= 0 or b+v < 750000 or b30+v30 < 1750000:
+            return out
+        i10, i30 = (b-v)/(b+v), (b30-v30)/(b30+v30)
+        move = float(np.median(path[-3:])-np.median(path[:3]))
+        out.update(ready=True, imbalance10=round(i10,3), imbalance30=round(i30,3), move_atr=round(move/atr,3))
+        if abs(i10) >= .28 and abs(i30) >= .18 and i10*i30 > 0:
+            direction = 1 if i10 > 0 else -1
+            if direction*move <= .05*atr and float(np.ptp(path)) <= .65*atr:
+                out["absorption"] = "POSIBLE ABSORCIÓN DE COMPRAS" if direction > 0 else "POSIBLE ABSORCIÓN DE VENTAS"
+    except (TypeError, ValueError, KeyError, IndexError, OverflowError):
+        pass
+    return out
+
+
+def _market_context_edge(context, mom3, target_atr, seconds_left):
+    regime = context.get("regime")
+    edge = 0.0
+    if regime in ("ALCISTA", "BAJISTA"):
+        direction = 1 if regime == "ALCISTA" else -1
+        if direction * mom3 > 0:
+            edge += direction * .65 * float(context.get("efficiency", 0))
+    elif regime == "LATERAL":
+        edge += .25 * float(np.clip(target_atr, -1, 1))
+    absorption = context.get("absorption")
+    if context.get("ready") and absorption:
+        direction = -1 if absorption == "POSIBLE ABSORCIÓN DE COMPRAS" else 1
+        edge += direction * (.85 if direction * mom3 > 0 else .35)
+    return float(np.clip(edge, -1.25, 1.25))
+
+
 def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None):
     _TRACE_CONTEXT.build_id = None
     _TRACE_CONTEXT.build_payload = None
     sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale)
     sig["price_source"] = price_source
+    sig = _apply_ai_signal_gate(sig)
     sig["observed202"]=getattr(_PRICE_OBSERVATIONS,"values",{}).get(price_source) if live_price is not None else None
     sig["panel_flow202"]=_flow202(whale)
     try:
