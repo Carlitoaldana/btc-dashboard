@@ -38,6 +38,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 # Caducidad operativa: una pausa >10s reinicia las lecturas pendientes.
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
+JC_IMPROVED_REVISION = "original_brain_plus_reversal_alerts_v5"
 _PRICE_OBSERVATIONS = threading.local()
 
 def _valid_live_observation(price, observed_at, source):
@@ -54,9 +55,9 @@ def _valid_live_observation(price, observed_at, source):
     return value
 
 
+# Legacy score gates (no longer used by entry routes; kept for reference only).
 UP_THRESHOLD = 4.0
 DOWN_THRESHOLD = -4.0
-
 FLIP_UP_THRESHOLD = 4.75
 FLIP_DOWN_THRESHOLD = -4.75
 FLIP_CONFIRMATIONS = 2
@@ -2154,30 +2155,63 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
     reversal = False
     reversal_text = ""
 
-    # Aviso informativo solamente; nunca bloquea ni congela la señal.
+    # Aviso informativo solamente; nunca bloquea ni congela la señal oficial.
+    # Usa ATR, flujo agresivo ya calculado y tiempo restante. No altera candidate.
+    atr_now = _plan_number(sig.get("atr")) or 0.0
+    move_threshold = max(atr_now * 0.12, 3.0) if atr_now > 0 else 8.0
+    flow_ctx = sig.get("flow_context_internal") if isinstance(sig.get("flow_context_internal"), dict) else {}
+    flow_dir = flow_ctx.get("direction") if flow_ctx.get("valid") else None
+    flow_support = sig.get("flow_support_internal") if isinstance(sig.get("flow_support_internal"), dict) else {}
+    if flow_dir not in ("UP", "DOWN"):
+        flow_dir = flow_support.get("direction")
+    late_round = seconds_left is not None and 0 < seconds_left <= 120
+    needed = 1 if late_round else 2
+
     if active == "UP":
         weakness_points = 0
-        if sig.get("impulse_internal", {}).get("exhaust_up"): weakness_points += 1
-        if score < 0: weakness_points += 1
-        if score_change <= -1.25: weakness_points += 1
-        if sig.get("mom3",0) < -0.02: weakness_points += 1
-        if sig.get("mom5",0) < 0: weakness_points += 1
-        if price_change < -8: weakness_points += 1
-        if weakness_points >= 2:
+        reasons = []
+        if sig.get("impulse_internal", {}).get("exhaust_up"):
+            weakness_points += 1; reasons.append("agotamiento")
+        if score < 0:
+            weakness_points += 1; reasons.append("score en contra")
+        if score_change <= -1.25:
+            weakness_points += 1; reasons.append("score cayendo")
+        if sig.get("mom3", 0) < -0.02:
+            weakness_points += 1; reasons.append("mom3 bajista")
+        if sig.get("mom5", 0) < 0:
+            weakness_points += 1; reasons.append("mom5 bajista")
+        if price_change < -move_threshold:
+            weakness_points += 1; reasons.append("precio vs ATR")
+        if flow_dir == "DOWN":
+            weakness_points += 1; reasons.append("flujo agresivo vendedor")
+        if weakness_points >= needed:
             reversal = True
-            reversal_text = "UP PERDIENDO FUERZA • PRESIÓN CONTRARIA DETECTADA"
+            detail = " · ".join(reasons[:3]) if reasons else "presión contraria"
+            reversal_text = (("UP PERDIENDO FUERZA • FINAL DE RONDA • " if late_round
+                              else "UP PERDIENDO FUERZA • ") + detail)
 
     elif active == "DOWN":
         weakness_points = 0
-        if sig.get("impulse_internal", {}).get("exhaust_down"): weakness_points += 1
-        if score > 0: weakness_points += 1
-        if score_change >= 1.25: weakness_points += 1
-        if sig.get("mom3",0) > 0.02: weakness_points += 1
-        if sig.get("mom5",0) > 0: weakness_points += 1
-        if price_change > 8: weakness_points += 1
-        if weakness_points >= 2:
+        reasons = []
+        if sig.get("impulse_internal", {}).get("exhaust_down"):
+            weakness_points += 1; reasons.append("agotamiento")
+        if score > 0:
+            weakness_points += 1; reasons.append("score en contra")
+        if score_change >= 1.25:
+            weakness_points += 1; reasons.append("score subiendo")
+        if sig.get("mom3", 0) > 0.02:
+            weakness_points += 1; reasons.append("mom3 alcista")
+        if sig.get("mom5", 0) > 0:
+            weakness_points += 1; reasons.append("mom5 alcista")
+        if price_change > move_threshold:
+            weakness_points += 1; reasons.append("precio vs ATR")
+        if flow_dir == "UP":
+            weakness_points += 1; reasons.append("flujo agresivo comprador")
+        if weakness_points >= needed:
             reversal = True
-            reversal_text = "DOWN PERDIENDO FUERZA • PRESIÓN CONTRARIA DETECTADA"
+            detail = " · ".join(reasons[:3]) if reasons else "presión contraria"
+            reversal_text = (("DOWN PERDIENDO FUERZA • FINAL DE RONDA • " if late_round
+                              else "DOWN PERDIENDO FUERZA • ") + detail)
 
     if active and state.get("retention_warning"):
         reversal = True
