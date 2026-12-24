@@ -861,44 +861,7 @@ def get_coinbase_whale_flow(flow_state=None):
 
     now = pd.Timestamp.now(tz="UTC").timestamp()
     flow_state = st.session_state if flow_state is None else flow_state
-    ut_tape = flow_state.setdefault("ut30_trade_tape", {})
-    # Backfill gaps between snapshots using Coinbase cursor pagination.
-    ut_rows = list(rows)
-    previous_ids = set(ut_tape)
-    cursor = response.headers.get("CB-AFTER")
-    try:
-        for _ in range(8):
-            if not cursor or any(int(r["trade_id"]) in previous_ids for r in ut_rows):
-                break
-            if not previous_ids and now-pd.Timestamp(ut_rows[-1]["time"]).timestamp() >= 420:
-                break
-            older = requests.get("https://api.exchange.coinbase.com/products/BTC-USD/trades",
-                                 params={"limit":100,"after":cursor},
-                                 headers={"User-Agent":"MacalyAlphaBot/4.6.1"},timeout=3)
-            older.raise_for_status()
-            batch = older.json()
-            if not isinstance(batch,list) or not batch:
-                break
-            ut_rows = ut_rows + batch
-            next_cursor = older.headers.get("CB-AFTER")
-            if next_cursor == cursor:
-                break
-            cursor = next_cursor
-    except (requests.RequestException, ValueError, KeyError, TypeError):
-        pass
-    for row in ut_rows:
-        try:
-            ident = int(row["trade_id"])
-            stamp = pd.Timestamp(row["time"]).timestamp()
-            price, size = float(row["price"]), float(row["size"])
-            if 0 <= now-stamp <= 1800 and np.isfinite(price) and np.isfinite(size) and min(price,size)>0:
-                ut_tape[ident] = (stamp, price, size)
-        except (KeyError, ValueError, TypeError, OverflowError):
-            continue
-    for ident in list(ut_tape):
-        if now-ut_tape[ident][0]>1800:
-            del ut_tape[ident]
-    ut30 = _ut30_from_trades(ut_tape, now)
+    ut30 = _shared_ut30(rows, response.headers.get("CB-AFTER"))
     tape = flow_state.setdefault("whale_flow_tape", [])
     seen = flow_state.setdefault("whale_seen_ids", {})
 
@@ -2990,22 +2953,71 @@ def _ut_direction(frame):
     return markers[-1]["direction"] if markers else None
 
 
+@st.cache_resource
+def _ut30_resource():
+    return {"tape": {}, "lock": threading.Lock(), "last_fetch": 0.0}
+
+
+def _shared_ut30(rows, cursor):
+    # Shared by UI and background worker; no reset on session or round changes.
+    resource = _ut30_resource()
+    with resource["lock"]:
+        tape = resource["tape"]
+        def merge(batch):
+            for row in batch:
+                try:
+                    stamp = pd.Timestamp(row["time"]).timestamp()
+                    price, size = float(row["price"]), float(row["size"])
+                    if np.isfinite(price) and np.isfinite(size) and min(price,size)>0:
+                        tape[int(row["trade_id"])] = (stamp, price, size)
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    continue
+        merge(rows)
+        now = time.time()
+        # Larger pages and bounded recovery; keep already collected real trades.
+        if now-resource["last_fetch"] >= 5:
+            resource["last_fetch"] = now
+            try:
+                for _ in range(12):
+                    if not cursor or _ut30_from_trades(tape, time.time()) is not None:
+                        break
+                    older = requests.get("https://api.exchange.coinbase.com/products/BTC-USD/trades",
+                        params={"limit": 1000, "after": cursor},
+                        headers={"User-Agent":"MacalyAlphaBot/4.6.1"}, timeout=3)
+                    older.raise_for_status()
+                    batch = older.json()
+                    if not isinstance(batch,list) or not batch:
+                        break
+                    merge(batch)
+                    next_cursor = older.headers.get("CB-AFTER")
+                    if next_cursor == cursor:
+                        break
+                    cursor = next_cursor
+            except (requests.RequestException, ValueError, TypeError):
+                pass
+        now = time.time()
+        for ident in list(tape):
+            if now-tape[ident][0]>1800:
+                del tape[ident]
+        return _ut30_from_trades(tape, now)
+
+
 def _ut30_from_trades(tape, now):
-    # Only contiguous actual Coinbase trades; never split a 1m candle artificially.
+    # Actual Coinbase trades; never split a 1m candle artificially.
     ids = sorted(tape)
     if not ids or now-tape[ids[-1]][0]>15:
         return None
-    start = len(ids)-1
-    while start>0 and ids[start]-ids[start-1]==1:
-        start -= 1
-    rows = [tape[i] for i in ids[start:]]
+    rows = [tape[i] for i in ids]
     frame = pd.DataFrame(rows, columns=["stamp","price","size"])
     frame["time"] = pd.to_datetime(frame.stamp, unit="s", utc=True)
     frame = frame.sort_values("time", kind="stable").set_index("time")
     bars = frame.price.resample("30s").ohlc()
     bars["volume"] = frame["size"].resample("30s").sum()
     bars = bars.iloc[1:].dropna().reset_index()
-    if len(bars)<12 or not bars.time.diff().iloc[1:].eq(pd.Timedelta(seconds=30)).all():
+    gaps = bars.time.diff().ne(pd.Timedelta(seconds=30))
+    if len(bars):
+        bars = bars.iloc[np.flatnonzero(gaps.to_numpy())[-1]:]
+    if len(bars)<12:
         return None
     return _ut_direction(bars)
 
