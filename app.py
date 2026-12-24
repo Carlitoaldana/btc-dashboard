@@ -861,6 +861,20 @@ def get_coinbase_whale_flow(flow_state=None):
 
     now = pd.Timestamp.now(tz="UTC").timestamp()
     flow_state = st.session_state if flow_state is None else flow_state
+    ut_tape = flow_state.setdefault("ut30_trade_tape", {})
+    for row in rows:
+        try:
+            ident = int(row["trade_id"])
+            stamp = pd.Timestamp(row["time"]).timestamp()
+            price, size = float(row["price"]), float(row["size"])
+            if 0 <= now-stamp <= 1800 and np.isfinite(price) and np.isfinite(size) and min(price,size)>0:
+                ut_tape[ident] = (stamp, price, size)
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+    for ident in list(ut_tape):
+        if now-ut_tape[ident][0]>1800:
+            del ut_tape[ident]
+    ut30 = _ut30_from_trades(ut_tape, now)
     tape = flow_state.setdefault("whale_flow_tape", [])
     seen = flow_state.setdefault("whale_seen_ids", {})
 
@@ -941,6 +955,7 @@ def get_coinbase_whale_flow(flow_state=None):
     price_path = [price for _, price in sorted(recent_prices.values())]
 
     return {
+        "ut30_direction": ut30,
         "trade_price_move": move,
         "trade_price_path": price_path,
         "detected": alert is not None, "alert": alert,
@@ -1937,152 +1952,23 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     """One confirmation path for foreground and background. Neutral readings
     cancel pending candidates, never erase a confirmed active direction.
     """
-    consensus=None if state.get('first_direction') else _consensus202(signal,market,state,now)
-    if consensus:
-        candidate=consensus
-        state['opening_conflict']=None
-    else:
-        # A candidate is not a confirmation when the available directional
-        # evidence contradicts it. Keep the active signal while reassessing.
-        recovering = (not state.get("first_direction") and signal
-                      and signal.get("turn204")==candidate and signal.get("candidate")==candidate)
-        if candidate in ("UP", "DOWN") and not recovering and not _direction_consistent(candidate, signal, state.get("active_direction")):
-            candidate = None
-        level_gate = ((signal or {}).get("structure_internal") or {}).get("opening_level_gate") or {}
-        level_wait = level_gate.get("first_signal_blocked", {}).get(candidate)
-        candidate = _round_opening_crosscheck(state, candidate, signal, now)
-        # Opening-only veto. Once the round has a confirmed first direction,
-        # subsequent retention/reversal is governed by its separate checks.
-        if state.get("first_direction") not in ("UP", "DOWN"):
-            if level_wait:
-                state["opening_conflict"] = level_wait
-                candidate = None
-            elif candidate in level_gate.get("blocked", ["UP", "DOWN"]):
-                candidate = None
-
-    if (not state.get("first_direction") and candidate in ("UP","DOWN")
-            and not _fresh_observation205(signal,market,state,now)):
-        candidate = None
-
-    # Recalcular el cierre aquí: las consultas de red pueden agotar el contador.
-    closed = seconds_left is not None and seconds_left <= 0
-    close_time = (market or {}).get("close_time")
-    if close_time:
-        end = pd.to_datetime(close_time, utc=True, errors="coerce")
-        if pd.isna(end):
-            candidate = None
-        else:
-            actual_left = (end - pd.Timestamp(now)).total_seconds()
-            seconds_left = actual_left if seconds_left is None else min(seconds_left, actual_left)
-            closed = seconds_left <= 0
-    if closed:
-        _reset_withdrawal(state)
-        for key in ("pending_direction", "pending_since", "pending_last_at", "pending_price_source",
-                    "active_direction", "active_since"):
-            state[key] = None
-        state["pending_count"] = 0
+    state.update(pending_direction=None, pending_count=0, pending_since=None, pending_last_at=None)
+    if not signal or signal.get("data_valid") is False:
         return
-    # La primera señal puede confirmarse desde la apertura con datos en vivo
-    # y un reloj de ronda válido.
-    if state.get("first_direction") is None and seconds_left is None:
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
-        state["pending_price_source"] = None
-        state["opening_conflict"] = "Esperando el reloj de la ronda"
+    if seconds_left is None or seconds_left <= 0 or not _fresh_observation205(signal, market, state, now):
         return
-    if signal is not None and signal.get("data_valid") is False:
-        _reset_withdrawal(state)
-        # Una interrupción no demuestra neutralidad ni permite confirmar.
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
-        if seconds_left is not None and seconds_left <= 0:
-            state["active_direction"] = None
-            state["active_since"] = None
-        return
-    source = signal.get("price_source") if signal else None
-    if source in ("KALSHI LIVE", "COINBASE", "COINBASE CANDLE"):
-        if state.get("pending_count", 0) and state.get("pending_price_source") != source:
-            # Tres lecturas deben pertenecer a una misma referencia de precio.
-            state["pending_direction"] = None
-            state["pending_count"] = 0
-            state["pending_since"] = None
-            state["pending_last_at"] = None
-        state["pending_price_source"] = source
+    candidate = signal.get("candidate")
     if candidate not in ("UP", "DOWN"):
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
-        _review_active_retention(state, signal, seconds_left, now)
         return
-
-    _review_active_retention(state, signal, seconds_left, now)
-    if not state.get("first_direction"):
-        mode="consensus" if consensus else "technical"
-        if state.get("pending_mode202")!=mode:
-            state.update(pending_mode202=mode,pending_count=0,pending_direction=None,
-                         pending_since=None,pending_last_at=None)
-        stamp = float(signal["observed202"])
-        if state.get("pending_direction")==candidate and stamp<=state.get("stamp202",0):
-            return
-        state["stamp202"]=stamp
-    if candidate == state.get("active_direction"):
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
-        return
-
-    last = state.get("pending_last_at")
-    if isinstance(last, str):
-        try:
-            last = datetime.fromisoformat(last)
-        except ValueError:
-            last = None
-    since = state.get("pending_since")
-    if isinstance(since, str):
-        try:
-            since = datetime.fromisoformat(since)
-        except ValueError:
-            since = None
-
-    if (last is not None and ((now - last).total_seconds() > SIGNAL_CONFIRM_MAX_GAP
-                              or (now - last).total_seconds() < 0)):
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
-        last = since = None
-    if state.get("pending_direction") != candidate:
-        state["pending_direction"] = candidate
-        state["pending_count"] = 1
-        state["pending_since"] = now.isoformat()
-        state["pending_last_at"] = now.isoformat()
-        return
-
-    if last is None or (now - last).total_seconds() >= SIGNAL_CONFIRM_INTERVAL:
-        state["pending_count"] = int(state.get("pending_count", 0)) + 1
-        state["pending_last_at"] = now.isoformat()
-
-    elapsed = (now - since).total_seconds() if since else 0
-    if (state["pending_count"] >= SIGNAL_CONFIRM_READINGS
-            and elapsed >= SIGNAL_CONFIRM_INTERVAL * (SIGNAL_CONFIRM_READINGS - 1)):
+    state["opening_conflict"] = None
+    if state.get("active_direction") != candidate:
         state["active_direction"] = candidate
         state["active_since"] = now
-        if state.get("first_direction") is None:
-            state["first_direction"] = candidate
-            state["first_signal_time"] = now
-            state["first_signal_seconds"] = seconds_left
-            state["first_signal_price"] = (get_yes_ask(market) if candidate == "UP"
-                                           else get_no_ask(market))
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
+    if state.get("first_direction") is None:
+        state["first_direction"] = candidate
+        state["first_signal_time"] = now
+        state["first_signal_seconds"] = seconds_left
+        state["first_signal_price"] = get_yes_ask(market) if candidate == "UP" else get_no_ask(market)
 
 
 def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left):
@@ -2251,7 +2137,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "kalshi_reference_only_jc205_recovery_continuous_history_ia_shadow_v7_active_market_discovery_recent_support_v1_candle_sources_v2_early_signal_v2_multi_indicator49_v1_official_3m"
+BACKGROUND_DATA_REVISION = "kalshi_reference_only_jc205_recovery_continuous_history_ia_shadow_v7_active_market_discovery_recent_support_v1_candle_sources_v2_early_signal_v2_multi_indicator49_v1_official_3m_ut_only_v1"
 _BACKGROUND_PRICE_SOURCE = threading.local()
 
 def _background_get_btc_data():
@@ -3073,6 +2959,51 @@ def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
     return markers
 
 
+def _ut_direction(frame):
+    if len(frame) < 12:
+        return None
+    markers = _chart_ut_markers(frame, atr_period=10, sensitivity=1.0)
+    return markers[-1]["direction"] if markers else None
+
+
+def _ut30_from_trades(tape, now):
+    # Only contiguous actual Coinbase trades; never split a 1m candle artificially.
+    ids = sorted(tape)
+    if not ids or now-tape[ids[-1]][0]>15:
+        return None
+    start = len(ids)-1
+    while start>0 and ids[start]-ids[start-1]==1:
+        start -= 1
+    rows = [tape[i] for i in ids[start:]]
+    frame = pd.DataFrame(rows, columns=["stamp","price","size"])
+    frame["time"] = pd.to_datetime(frame.stamp, unit="s", utc=True)
+    frame = frame.sort_values("time", kind="stable").set_index("time")
+    bars = frame.price.resample("30s").ohlc()
+    bars["volume"] = frame["size"].resample("30s").sum()
+    bars = bars.iloc[1:].dropna().reset_index()
+    if len(bars)<12 or not bars.time.diff().iloc[1:].eq(pd.Timedelta(seconds=30)).all():
+        return None
+    return _ut_direction(bars)
+
+
+def _apply_ut_only(sig, df, whale):
+    frame = df.sort_values("time").copy()
+    frame["time"] = pd.to_datetime(frame.time, utc=True)
+    five = frame.set_index("time").resample("5min").agg(
+        {"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna().reset_index()
+    votes = {"30s": (whale or {}).get("ut30_direction"),
+             "1m": _ut_direction(frame), "5m": _ut_direction(five)}
+    up = sum(v=="UP" for v in votes.values())
+    down = sum(v=="DOWN" for v in votes.values())
+    candidate = "UP" if up>=2 else "DOWN" if down>=2 else None
+    support = round(100*up/(up+down)) if up+down else 50
+    sig.update(ut_votes=votes, candidate=candidate, candidate_raw=candidate,
+               quality="UT 30s / 1m / 5m", up_probability=support,
+               down_probability=100-support, final_score=up-down,
+               technical_score=up-down)
+    return sig
+
+
 def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
     intervals = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1D": 1440}
     minutes = intervals[timeframe]
@@ -3776,6 +3707,7 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
     if price_source != "KALSHI LIVE" or live_price is None:
         return {"data_valid": False, "data_error": "Sin referencia vigente de Kalshi", "price": None, "distance": None, "candidate": None, "price_source": price_source, "up_probability": 50, "down_probability": 50}
     sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale)
+    sig = _apply_ut_only(sig, df, whale)
     sig["price_source"] = price_source
     sig["observed202"]=getattr(_PRICE_OBSERVATIONS,"values",{}).get(price_source) if live_price is not None else None
     sig["panel_flow202"]=_flow202(whale)
@@ -3791,9 +3723,9 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
 
 def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=None):
     before = dict(state)
-    if state.get("signal_engine_revision") != "recovery_205":
+    if state.get("signal_engine_revision") != "ut_only_30s_1m_5m_v1":
         # Migrate state without deleting the already confirmed direction.
-        state["signal_engine_revision"] = "recovery_205"
+        state["signal_engine_revision"] = "ut_only_30s_1m_5m_v1"
         state.update(pending_direction=None, pending_count=0,
                      pending_since=None, pending_last_at=None,
                      pending_price_source=None)
