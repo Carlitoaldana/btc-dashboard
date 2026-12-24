@@ -2251,7 +2251,7 @@ def _process_round_signal_without_coordinator(ticker, sig, market, seconds_left)
 
 BACKGROUND_RUN_SECONDS = 12 * 60 * 60
 BACKGROUND_POLL_SECONDS = 2
-BACKGROUND_DATA_REVISION = "jc205_recovery_continuous_history_ia_shadow_v7_active_market_discovery_recent_support_v1_candle_sources_v2_early_signal_v2_multi_indicator49_v1_official_3m"
+BACKGROUND_DATA_REVISION = "kalshi_reference_only_jc205_recovery_continuous_history_ia_shadow_v7_active_market_discovery_recent_support_v1_candle_sources_v2_early_signal_v2_multi_indicator49_v1_official_3m"
 _BACKGROUND_PRICE_SOURCE = threading.local()
 
 def _background_get_btc_data():
@@ -2270,17 +2270,7 @@ def _background_get_live_price(market):
             return float(price)
     except Exception:
         pass
-    response = requests.get(
-        "https://api.exchange.coinbase.com/products/BTC-USD/ticker",
-        headers={"User-Agent": "MacalyAlphaBot/4.6.1", "Cache-Control": "no-cache"},
-        params={"_": int(datetime.now(timezone.utc).timestamp())},
-        timeout=6,
-    )
-    response.raise_for_status()
-    data = response.json()
-    price = _valid_live_observation(data.get("price"), data.get("time"), "COINBASE")
-    _BACKGROUND_PRICE_SOURCE.value = "COINBASE"
-    return price
+    return None
 
 # =========================================================
 # ALPHA AI SHADOW — observational only; NEVER alters UP/DOWN
@@ -2341,6 +2331,10 @@ def _shadow_capture(ticker, sig, state, seconds_left):
 
 def _background_update_state_without_coordinator(state, sig, market, seconds_left):
     now = datetime.now(timezone.utc)
+    if sig.get("data_valid") is False:
+        confirm_round_candidate(state, None, market, seconds_left, now, sig)
+        save_round_state(state)
+        return state
     price = float(sig.get("price", 0.0))
     target = get_target_from_market(market)
     if target is not None:
@@ -3488,12 +3482,8 @@ def live_dashboard():
         live_btc_price = kalshi_live_price
         source = "KALSHI LIVE"
     else:
-        live_btc_price = coinbase_live_price
-        source = (
-            "COINBASE"
-            if coinbase_live_ok else
-            "COINBASE CANDLE" if live_btc_price is not None else "SIN DATOS"
-        )
+        live_btc_price = None
+        source = "SIN DATOS KALSHI"
 
     if market:
         ticker = market.get("ticker", "--")
@@ -3548,9 +3538,9 @@ def live_dashboard():
     # La cinta de precios y las métricas continúan actualizándose durante toda la ronda.
     reader_active = seconds_left is not None and 0 < seconds_left <= 90
     reader = closing_reader(sig, round_signal, seconds_left, micro)
-    if not btc_ok:
+    if not btc_ok or sig.get("data_valid") is False:
         reader = {**reader, "percent":0, "headline":"SIN DATOS ACTUALES",
-                  "note":"No se puede validar la señal hasta recuperar las velas."}
+                  "note":"No se puede validar la señal sin datos vigentes de Kalshi y velas."}
     reader_percent_label = f"{reader['percent']}%" if reader.get("direction") and btc_ok else "—"
     if seconds_left is not None and seconds_left <= 0:
         # El reloj y el precio instantáneo no prueban la liquidación oficial.
@@ -3783,6 +3773,8 @@ def _apply_ai_signal_gate(sig):
 def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None):
     _TRACE_CONTEXT.build_id = None
     _TRACE_CONTEXT.build_payload = None
+    if price_source != "KALSHI LIVE" or live_price is None:
+        return {"data_valid": False, "data_error": "Sin referencia vigente de Kalshi", "price": None, "distance": None, "candidate": None, "price_source": price_source, "up_probability": 50, "down_probability": 50}
     sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale)
     sig["price_source"] = price_source
     sig["observed202"]=getattr(_PRICE_OBSERVATIONS,"values",{}).get(price_source) if live_price is not None else None
@@ -4290,7 +4282,7 @@ def _view190(df,market,sig,state,seconds,target,live,spot,source,whale,reader,mi
                chart={},moves=[],flow={},reader=reader.get('headline'),note=reader.get('note'),
                pace=[_plan_number(micro.get('change_'+str(n)+'s')) for n in (30,10,5)],
                time=now.astimezone(ZoneInfo('America/New_York')).strftime('%I:%M:%S %p').lstrip('0'),
-               error='Sin velas actuales' if not ok else 'Esperando ronda de Kalshi' if not market else '')
+               error=(sig.get("data_error") or "Sin velas actuales") if not ok else 'Esperando ronda de Kalshi' if not market else '')
     if not ok:
         return out
     c=df.close.to_numpy(dtype=float)
