@@ -953,15 +953,6 @@ section.main .block-container > * {
     transform: none !important;
   }
 }
-
-/* OBSIDIAN: nuevo exterior, sin imagen de fondo ni franjas doradas. */
-html,body,.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],section.main{background:#060911!important}
-[data-testid="stMain"] .block-container,section.main .block-container{
- background:#060911!important;background-image:none!important;
- width:100%!important;max-width:520px!important;padding:10px 11px 20px!important}
-[data-testid="stMain"] .block-container::before,section.main .block-container::before{display:none!important;content:none!important;background:none!important}
-@media(min-width:601px) and (max-width:1199px){
- [data-testid="stMain"] .block-container,section.main .block-container{max-width:760px!important;padding:12px 16px 24px!important}}
 </style>
 """,
     unsafe_allow_html=True,
@@ -1665,52 +1656,6 @@ def history_stats(df):
                 no_trade=int((df['Estado']=='NO TRADE').sum()),
                 pending=int((df['Estado']=='PENDIENTE').sum()),decided=decided,
                 win_rate=wins/decided*100 if decided else 0.0)
-
-
-# Obsidian starts a new DISPLAY epoch without deleting old official history.
-OBSIDIAN_STATS_DB = "btc_obsidian_stats_epoch_v1.db"
-
-@st.cache_resource
-def obsidian_epoch():
-    conn = sqlite3.connect(OBSIDIAN_STATS_DB, timeout=2)
-    try:
-        with conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS stats_epoch (id INTEGER PRIMARY KEY CHECK(id=1), started_at TEXT NOT NULL)")
-            conn.execute("INSERT OR IGNORE INTO stats_epoch VALUES (1,?)", (datetime.now(timezone.utc).isoformat(),))
-            return conn.execute("SELECT started_at FROM stats_epoch WHERE id=1").fetchone()[0]
-    finally:
-        conn.close()
-
-@st.cache_data(ttl=8, show_spinner=False)
-def obsidian_history_stats(started_at):
-    conn = None
-    try:
-        conn = sqlite3.connect("file:" + HISTORY_DB + "?mode=ro", uri=True, timeout=0.2)
-        rows = conn.execute("""
-        SELECT CASE
-            WHEN first_signal IS NULL OR first_signal NOT IN ('UP','DOWN') THEN 'NO TRADE'
-            WHEN verification_status IS NULL OR verification_status != 'official' THEN 'PENDIENTE'
-            WHEN official_result IS NULL OR official_result NOT IN ('yes','no') THEN 'PENDIENTE'
-            WHEN first_signal = CASE official_result WHEN 'yes' THEN 'UP' WHEN 'no' THEN 'DOWN' END THEN 'GANADA'
-            ELSE 'PERDIDA' END
-        FROM round_history
-        WHERE julianday(COALESCE(NULLIF(first_signal_time,''),closed_at)) >= julianday(?)
-        """, (started_at,)).fetchall()
-        return history_stats(pd.DataFrame(rows,columns=['Estado']))
-    except (OSError,sqlite3.Error):
-        return None
-    finally:
-        if conn is not None: conn.close()
-
-def obsidian_stats():
-    try: return obsidian_history_stats(obsidian_epoch())
-    except (OSError,sqlite3.Error): return None
-
-def ob_count(stats,key):
-    return str(stats[key]) if stats is not None else "—"
-
-def ob_accuracy(stats):
-    return f"{stats['win_rate']:.1f}%" if stats and stats['decided'] else "—"
 
 
 # =========================================================
@@ -2734,11 +2679,6 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     if candidate in ("UP", "DOWN") and not _direction_consistent(candidate, signal):
         candidate = None
     candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
-    if candidate in ("UP", "DOWN") and candidate != state.get("active_direction"):
-        scanner = (signal or {}).get("market_scanner") or {}
-        if scanner.get("direction") != candidate:
-            state["opening_conflict"] = "Scanner: falta concordancia de mercados y temporalidades"
-            candidate = None
 
     # Recalcular el cierre aquí: las consultas de red pueden agotar el contador.
     closed = seconds_left is not None and seconds_left <= 0
@@ -3546,18 +3486,18 @@ def render_history_page():
 .panel{background:#06121a!important}
 
 </style>""", unsafe_allow_html=True)
-    stats=obsidian_stats()
+    df=load_history(2000); stats=history_stats(df)
     st.markdown(f"""
     <a class="settings-back" href="?page=signal" target="_self">← Señal</a>
     <div class="settings-title">⚙ Ajustes</div>
     <div class="settings-sub">Historial y rendimiento · registro automático por ronda</div>
     <div class="history-stats">
-      <div class="history-stat"><div class="history-label">Rondas</div><div class="history-value" style="color:#54c6f5">{ob_count(stats, "total")}</div></div>
-      <div class="history-stat"><div class="history-label">Ganadas</div><div class="history-value" style="color:#00dfb5">{ob_count(stats, "wins")}</div></div>
-      <div class="history-stat"><div class="history-label">Perdidas</div><div class="history-value" style="color:#e64b4b">{ob_count(stats, "losses")}</div></div>
-      <div class="history-stat"><div class="history-label">Acierto</div><div class="history-value" style="color:#f7bd4d">{ob_accuracy(stats)}</div></div>
+      <div class="history-stat"><div class="history-label">Rondas</div><div class="history-value" style="color:#54c6f5">{stats["total"]}</div></div>
+      <div class="history-stat"><div class="history-label">Ganadas</div><div class="history-value" style="color:#00dfb5">{stats["wins"]}</div></div>
+      <div class="history-stat"><div class="history-label">Perdidas</div><div class="history-value" style="color:#e64b4b">{stats["losses"]}</div></div>
+      <div class="history-stat"><div class="history-label">Acierto</div><div class="history-value" style="color:#f7bd4d">{f"{stats['win_rate']:.1f}%" if stats['decided'] else "—"}</div></div>
     </div>
-    <div class="history-note">Pendientes: {ob_count(stats, "pending")} · NO TRADE: {ob_count(stats, "no_trade")} · Desde el inicio de Obsidian · resultados oficiales verificados.</div>
+    <div class="history-note">Pendientes: {stats["pending"]} · NO TRADE: {stats["no_trade"]} · Acierto basado solo en resultados oficiales verificados.</div>
     """, unsafe_allow_html=True)
 
 
@@ -3923,7 +3863,7 @@ def render_neon_chart(df, live_price, target, active, timeframe, sig, whale, mar
 
 _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-*{box-sizing:border-box}body{margin:0;background:#0b1422;color:#e8edf6;font-family:Inter,system-ui,sans-serif}button,summary{-webkit-tap-highlight-color:transparent}button{font:inherit;cursor:pointer}.panel{box-shadow:0 0 18px #00dfb555,inset 0 0 16px #00dfb518;border:1px solid #00dfb5;border-radius:27px;overflow:hidden;background:radial-gradient(ellipse at 95% 0,rgba(0,100,85,.12),transparent 40%),#0b1422;box-shadow:inset 0 0 18px #7b3de31c,0 0 12px #9b54ff20;margin:4px 3px}.header{padding:24px 21px 17px;display:flex;align-items:start;justify-content:space-between;gap:8px}.header h2{margin:0;font-size:25px;letter-spacing:-.8px}.sub{color:#949bb6;font-size:11px;font-weight:700;letter-spacing:1px;margin-top:8px}.price{font-size:25px;letter-spacing:-1px;font-weight:900;color:#00dfb5;text-shadow:0 0 19px #00e4ba40}.live{font-size:10px;color:#00dfb5;text-align:right;margin-top:7px}.cards{padding:0 20px 20px;display:grid;grid-template-columns:1fr 1fr;gap:12px}.card{min-height:104px;padding:17px;border:1px solid #35324d;border-radius:19px;background:linear-gradient(130deg,#0c1421,#080a14)}.card .label{font-size:10px;letter-spacing:1.8px;font-weight:800;color:#7c879d}.card strong{font-size:24px;display:block;margin-top:10px;line-height:1.2}.card small{color:#7e8b9f;font-size:10px;display:block;margin-top:8px}.purple{color:#c080ff}.cyan{color:#54d5f7}.green{color:#00dfb5}.red{color:#e64b4b}.status{font-size:17px!important}.signal{border-color:#9e355b;background:linear-gradient(120deg,#21101e55,#0b0a15)}details{border-top:1px solid #26303c;border-bottom:1px solid #26303c;border-radius:20px;margin:0 0 12px;background:#070c14}summary{cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:22px 20px;font-size:14px;font-weight:850;letter-spacing:.5px}summary::-webkit-details-marker{display:none}summary small{font-size:9px;color:#758894;margin-left:auto;max-width:170px;letter-spacing:1px}summary:after{content:'+';color:#00dfb5;font-size:24px}details[open]>summary:after{content:'−'}.detail{padding:18px 20px 20px;border-top:1px solid #19232e}.detail h3{font-size:13px;margin:0 0 5px}.note{font-size:10px;color:#7e8b9f;line-height:1.7}.watch{font-size:14px;font-weight:800;color:#ffd057;padding:15px 0}.metrics{display:grid;grid-template-columns:1fr 1fr;gap:9px}.metric{border:1px solid #1c2733;background:#080d17;padding:15px;border-radius:13px}.metric small{display:block;color:#8692a9;font-size:10px;font-weight:750;letter-spacing:.4px}.metric b{display:block;font-size:20px;margin-top:9px}.bars{margin:20px 0}.bar{display:flex;gap:12px;align-items:center;font-size:10px;color:#8b96ac;margin:12px 0}.track{height:7px;background:#19202c;border-radius:8px;flex:1}.track i{height:100%;display:block;border-radius:8px}.bar b{width:65px;text-align:right}.count{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}.count .metric{display:flex;align-items:center;justify-content:space-between;gap:6px}.count b{font-size:29px}.difference{margin-top:10px;display:flex;justify-content:space-between;align-items:center}.difference b{font-size:24px}.tools{padding:0 20px}.tools h3{font-size:12px;color:#7f8ca6;letter-spacing:2px;margin:15px 0 12px}.toggles{display:flex;flex-wrap:wrap;gap:9px}.toggle{padding:11px 13px;border:1px solid #23685e;border-radius:30px;background:#130f24;color:#e3e3f5;font-size:11px;font-weight:750}.toggle:before{content:'●';color:var(--c);margin-right:8px;text-shadow:0 0 11px var(--c)}.toggle span{font-size:9px;color:#9390a7;margin-left:6px}.toggle.off{opacity:.4}.legend{font-size:10px;color:#99a4bd;margin:16px 0 10px;display:flex;gap:10px;flex-wrap:wrap;font-weight:700}.canvas{position:relative;width:100%;touch-action:none;cursor:grab}.canvas svg{display:block;width:100%;height:auto;user-select:none}.floatcounts{display:flex;gap:10px;padding:0 20px;margin-top:4px}.floatcounts div{flex:1;border:1px solid #00dfb5;border-radius:14px;padding:10px;color:#00dfb5;font-size:11px;font-weight:800}.floatcounts div:last-child{border-color:#e64b4b;color:#e64b4b}.floatcounts b{font-size:22px;margin-left:8px}.chartnav{display:flex;align-items:center;gap:8px;padding:10px 20px;border-top:1px solid #202738;flex-wrap:wrap}.chartnav button{border:1px solid #393254;border-radius:8px;color:#bec2d6;background:#0e1421;padding:6px 11px;font-size:11px}.chartnav span{font-size:10px;color:#7b879d;margin-left:auto}.tooltip{min-height:33px;padding:6px 20px;color:#aab6cc;font-size:10px;line-height:1.6}.footer{font-size:9px;line-height:1.6;color:#7c889e;padding:10px 20px 18px}.empty{padding:80px 20px;text-align:center;color:#95a0b6}@media(max-width:460px){.header{padding:20px 16px 16px}.header h2,.price{font-size:22px}.cards{grid-template-columns:1fr;padding:0 16px 18px}.card{min-height:106px}.card strong{font-size:25px}.tools,.detail{padding-left:16px;padding-right:16px}summary{padding:20px 16px;font-size:13px}summary small{max-width:135px;font-size:8px}.toggle{padding:10px 12px}.count .metric{padding:10px}.count small{font-size:8px}.count b{font-size:25px}.metric b{font-size:20px}}
+*{box-sizing:border-box}body{margin:0;background:#06121a;color:#e8edf6;font-family:Inter,system-ui,sans-serif}button,summary{-webkit-tap-highlight-color:transparent}button{font:inherit;cursor:pointer}.panel{box-shadow:0 0 18px #00dfb555,inset 0 0 16px #00dfb518;border:1px solid #00dfb5;border-radius:27px;overflow:hidden;background:radial-gradient(ellipse at 95% 0,rgba(0,100,85,.12),transparent 40%),#06121a;box-shadow:inset 0 0 18px #7b3de31c,0 0 12px #9b54ff20;margin:4px 3px}.header{padding:24px 21px 17px;display:flex;align-items:start;justify-content:space-between;gap:8px}.header h2{margin:0;font-size:25px;letter-spacing:-.8px}.sub{color:#949bb6;font-size:11px;font-weight:700;letter-spacing:1px;margin-top:8px}.price{font-size:25px;letter-spacing:-1px;font-weight:900;color:#00dfb5;text-shadow:0 0 19px #00e4ba40}.live{font-size:10px;color:#00dfb5;text-align:right;margin-top:7px}.cards{padding:0 20px 20px;display:grid;grid-template-columns:1fr 1fr;gap:12px}.card{min-height:104px;padding:17px;border:1px solid #35324d;border-radius:19px;background:linear-gradient(130deg,#0c1421,#080a14)}.card .label{font-size:10px;letter-spacing:1.8px;font-weight:800;color:#7c879d}.card strong{font-size:24px;display:block;margin-top:10px;line-height:1.2}.card small{color:#7e8b9f;font-size:10px;display:block;margin-top:8px}.purple{color:#c080ff}.cyan{color:#54d5f7}.green{color:#00dfb5}.red{color:#e64b4b}.status{font-size:17px!important}.signal{border-color:#9e355b;background:linear-gradient(120deg,#21101e55,#0b0a15)}details{border-top:1px solid #26303c;border-bottom:1px solid #26303c;border-radius:20px;margin:0 0 12px;background:#070c14}summary{cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:22px 20px;font-size:14px;font-weight:850;letter-spacing:.5px}summary::-webkit-details-marker{display:none}summary small{font-size:9px;color:#758894;margin-left:auto;max-width:170px;letter-spacing:1px}summary:after{content:'+';color:#00dfb5;font-size:24px}details[open]>summary:after{content:'−'}.detail{padding:18px 20px 20px;border-top:1px solid #19232e}.detail h3{font-size:13px;margin:0 0 5px}.note{font-size:10px;color:#7e8b9f;line-height:1.7}.watch{font-size:14px;font-weight:800;color:#ffd057;padding:15px 0}.metrics{display:grid;grid-template-columns:1fr 1fr;gap:9px}.metric{border:1px solid #1c2733;background:#080d17;padding:15px;border-radius:13px}.metric small{display:block;color:#8692a9;font-size:10px;font-weight:750;letter-spacing:.4px}.metric b{display:block;font-size:20px;margin-top:9px}.bars{margin:20px 0}.bar{display:flex;gap:12px;align-items:center;font-size:10px;color:#8b96ac;margin:12px 0}.track{height:7px;background:#19202c;border-radius:8px;flex:1}.track i{height:100%;display:block;border-radius:8px}.bar b{width:65px;text-align:right}.count{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}.count .metric{display:flex;align-items:center;justify-content:space-between;gap:6px}.count b{font-size:29px}.difference{margin-top:10px;display:flex;justify-content:space-between;align-items:center}.difference b{font-size:24px}.tools{padding:0 20px}.tools h3{font-size:12px;color:#7f8ca6;letter-spacing:2px;margin:15px 0 12px}.toggles{display:flex;flex-wrap:wrap;gap:9px}.toggle{padding:11px 13px;border:1px solid #23685e;border-radius:30px;background:#130f24;color:#e3e3f5;font-size:11px;font-weight:750}.toggle:before{content:'●';color:var(--c);margin-right:8px;text-shadow:0 0 11px var(--c)}.toggle span{font-size:9px;color:#9390a7;margin-left:6px}.toggle.off{opacity:.4}.legend{font-size:10px;color:#99a4bd;margin:16px 0 10px;display:flex;gap:10px;flex-wrap:wrap;font-weight:700}.canvas{position:relative;width:100%;touch-action:none;cursor:grab}.canvas svg{display:block;width:100%;height:auto;user-select:none}.floatcounts{display:flex;gap:10px;padding:0 20px;margin-top:4px}.floatcounts div{flex:1;border:1px solid #00dfb5;border-radius:14px;padding:10px;color:#00dfb5;font-size:11px;font-weight:800}.floatcounts div:last-child{border-color:#e64b4b;color:#e64b4b}.floatcounts b{font-size:22px;margin-left:8px}.chartnav{display:flex;align-items:center;gap:8px;padding:10px 20px;border-top:1px solid #202738;flex-wrap:wrap}.chartnav button{border:1px solid #393254;border-radius:8px;color:#bec2d6;background:#0e1421;padding:6px 11px;font-size:11px}.chartnav span{font-size:10px;color:#7b879d;margin-left:auto}.tooltip{min-height:33px;padding:6px 20px;color:#aab6cc;font-size:10px;line-height:1.6}.footer{font-size:9px;line-height:1.6;color:#7c889e;padding:10px 20px 18px}.empty{padding:80px 20px;text-align:center;color:#95a0b6}@media(max-width:460px){.header{padding:20px 16px 16px}.header h2,.price{font-size:22px}.cards{grid-template-columns:1fr;padding:0 16px 18px}.card{min-height:106px}.card strong{font-size:25px}.tools,.detail{padding-left:16px;padding-right:16px}summary{padding:20px 16px;font-size:13px}summary small{max-width:135px;font-size:8px}.toggle{padding:10px 12px}.count .metric{padding:10px}.count small{font-size:8px}.count b{font-size:25px}.metric b{font-size:20px}}
 
 /* Strong neon and readable labels across both visual surfaces. */
 .green{color:#00dfb5!important;text-shadow:0 0 5px #00dfb588,0 0 14px #00dfb555!important}
@@ -3952,7 +3892,7 @@ _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name
 
 
 /* Uniform turquoise presentation. Signal values and timing are unchanged. */
-.stApp,[data-testid="stAppViewContainer"]{background:#0b1422!important}
+.stApp,[data-testid="stAppViewContainer"]{background:#06121a!important}
 .refapp .rcard,.refapp .reader,.refapp .presignal,.refapp .finalclose,
 .refapp .finalcard,.refapp .analysisbox,.refapp .probbox,.refapp>section[style],
 .panel,.panel .card,.panel .metric,.panel details,.panel .floatcounts div{
@@ -3965,7 +3905,7 @@ _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name
 .stRadio label,[data-testid="stButton"] button,.panel .toggle,.panel .chartnav button{
  background:#0a151e!important;border-color:#23685e!important;color:#e3f0ee!important;
 }
-.panel{background:#0b1422!important}
+.panel{background:#06121a!important}
 
 
 /* JC ALPHA EDGE — champagne claro de referencia; solo CSS */
@@ -3998,40 +3938,23 @@ _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name
 #canvas canvas{touch-action:none!important}
 #rsi-pane{position:relative;overflow:hidden}
 @media(max-width:480px){#canvas{height:375px!important}}
-
-body,.panel{background:#0b1422!important;color:#e3efff!important}
-.panel{margin:0!important;padding:7px!important;border:1px solid #2a3c54!important;border-radius:12px!important;box-shadow:none!important}
-.panel .card,.panel .metric,.panel details,.panel .floatcounts div,.panel .toggle,.panel .chartnav button{background:#111d2d!important;border:1px solid #2a3c54!important;box-shadow:none!important;border-radius:8px!important}
-.panel .tools{padding:4px 3px!important}.panel .tools h3{font-size:11px!important;letter-spacing:.07em!important;color:#95aac5!important;margin:3px 0 6px!important}
-.panel .toggle{padding:6px 8px!important;font-size:10px!important;min-height:28px!important}.panel .toggle.on{border-color:#536d92!important}
-.panel .legend,.panel .tooltip{font-size:10px!important;color:#93aac7!important}
-.panel .floatcounts{margin:7px 2px!important;gap:6px!important}.panel .floatcounts div{padding:7px!important;font-size:10px!important}.panel .floatcounts b{font-size:17px!important}
-.panel .chartnav{border-color:#2a3c54!important;padding:7px 0!important}.panel .chartnav button{font-size:12px!important;padding:5px 9px!important;min-height:30px!important}
-.panel details{margin:7px 0!important}.panel summary{font-size:11px!important;padding:8px!important;color:#b5c8df!important}.panel summary:after{color:#7caceb!important}
-.panel .green,.panel .red,.panel .floatcounts div{ text-shadow:none!important}
-#canvas{height:420px!important;border:1px solid #25354a;border-radius:7px}
-@media(max-width:480px){#canvas{height:375px!important}}
-</style>
-<style>
-body{background:#090d15!important;color:#e8edf6!important}.panel{background:#10151f!important;border:1px solid #242d3e!important;box-shadow:none!important;margin:0!important;padding:10px!important;border-radius:12px!important}.tools{padding:0!important}.tools h3{display:none}.toggles{gap:4px!important}.toggle{border:1px solid #30394f!important;border-radius:4px!important;background:#171f30!important;padding:5px 7px!important;font-size:10px!important}.toggle span{display:none}.legend,.floatcounts,.tooltip,#whale,#momentum{display:none!important}.chartnav{padding:5px 0!important;border:0!important}.chartnav button{background:#151c29!important;border:1px solid #283349!important}.chartnav span{font-size:9px!important}.charttitle{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}.charttitle b{font-size:16px}.charttitle small{display:block;font-size:10px;color:#8491a8;margin-top:4px}.charttitle em{font-size:10px;color:#91b9db;font-style:normal}#canvas{height:350px!important;border:0!important;margin-top:8px!important}#rsi-pane{height:90px!important;border-color:#273143!important}.intelligence{margin:14px -10px -10px;padding:10px;background:#090d15;border-top:1px solid #273143}.intelhead{display:flex;align-items:center;justify-content:space-between;margin:2px 0 10px}.intelhead b{font-size:15px}.intelhead small,article header{font-size:9px;letter-spacing:1px;color:#8c9bb2}.intelgrid{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-bottom:7px}.intelligence article{min-width:0;background:linear-gradient(140deg,#182132,#101622);border:1px solid #293449;border-radius:8px;padding:10px}.intelligence header{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px}.intelligence header span{color:#7caddd;font-size:13px}.intelligence strong{font-size:21px;display:block;letter-spacing:-.5px}.positive{color:#32d8a6!important}.negative{color:#f0527c!important}.muted{color:#a3aec2!important}.mombars{display:flex;align-items:flex-end;gap:4px;height:35px;margin:4px 0}.mombars i{flex:1;border-radius:3px 3px 0 0;background:currentColor;opacity:.8}.intelligence article small{font-size:9px}.mtfrow{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #273044;font-size:10px;color:#9ba8bd}.mtfrow:last-child{border:0}.exchangebox{margin-bottom:7px}.feedgrid{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;text-align:center}.feed b{display:flex;align-items:center;justify-content:center;margin:0 auto 5px;width:28px;height:28px;border:1px solid currentColor;border-radius:7px;background:#202638;font-size:13px}.feed small{display:block;font-size:8px!important;color:#8491a8}.exchangebox footer{margin-top:8px;border-top:1px solid #293449;padding:7px 0 0;display:flex;justify-content:space-between;gap:4px;font-size:8px;color:#9ba8bd}.intelnote{font-size:9px;text-align:center;color:#8491a8}.rsi-label{font-size:10px;color:#9ba8bd;padding:5px 0 0;border-top:1px solid #273143;display:flex;justify-content:space-between}.rsi-label b{color:#d34ce9}
 </style>
 <section class="panel">
-<div class="charttitle"><div><b>Gráfica de Bitcoin</b><small>BTC/USD · <span id="obtf">1m</span></small></div><em>▥ Velas</em></div>
 <!-- Panel BTC/USD y tarjetas visuales retirados. Se conservan los nodos que usa el JavaScript para actualizar datos. -->
 <div style="display:none!important" aria-hidden="true"><span id="subtitle"></span><span id="price"></span><span id="live"></span><span id="signal"></span><span id="model"></span><span id="status"></span><span id="updated"></span></div>
-<div class="tools"><h3>INDICADORES</h3><div class="toggles" id="toggles"></div><div class="legend" id="legend"></div></div>
-<div class="floatcounts"><div>🐋 BUY WHALES <b id="floatbuy"></b></div><div>🐋 SELL WHALES <b id="floatsell"></b></div></div>
-<div class="tooltip" id="tooltip">Arrastra velas y escala de precios · pellizca para zoom · AHORA regresa al presente.</div><div class="canvas" id="canvas"></div><div class="rsi-label">RSI 14 <b id="ob-rsi">—</b></div><div id="rsi-pane" style="height:90px;display:none;background:#0b1422;border-top:1px solid #294c69"></div>
-<div class="chartnav"><button id="older" aria-label="Velas anteriores">←</button><button id="newer" aria-label="Velas siguientes">→</button><button id="zoomin" aria-label="Acercar">＋</button><button id="zoomout" aria-label="Alejar">−</button><button id="reset">AHORA</button><span id="viewtf"></span></div>
 <details id="whale"><summary>🐋 WHALE FLOW <small>EN VIVO · TOCA PARA ABRIR</small></summary><div class="detail"><h3>🐋 WHALE FLOW — LIVE</h3><div class="note">Operaciones observadas de Coinbase · últimos 30 s</div><div class="watch" id="watch"></div><div class="metrics"><div class="metric"><small>BUY FLOW</small><b class="green" id="buy"></b></div><div class="metric"><small>SELL FLOW</small><b class="red" id="sell"></b></div><div class="metric"><small>DIFERENCIA</small><b id="diff"></b></div><div class="metric"><small>ACTIVIDAD</small><b id="activity"></b></div><div class="metric"><small>FUERZA DEL DESEQUILIBRIO</small><b id="strength"></b></div></div><div class="bars"><div class="bar">BUY<div class="track"><i id="buybar" style="background:#00dfb5"></i></div><b id="buytotal"></b></div><div class="bar">SELL<div class="track"><i id="sellbar" style="background:#e64b4b"></i></div><b id="selltotal"></b></div></div><div class="count"><div class="metric"><small>🐋 BUY WHALES</small><b class="green" id="buys"></b></div><div class="metric"><small>🐋 SELL WHALES</small><b class="red" id="sells"></b></div></div><div class="metric difference"><small>DIFERENCIA DE OPERACIONES</small><b id="countdiff"></b></div><p class="note">«Whales»: operaciones individuales de al menos $10,000, no personas identificadas. Muestra recibida por la API; puede omitir operaciones entre consultas. Actividad: ritmo de los últimos 10 s frente a los 20 s anteriores. En el laboratorio, el flujo puede apoyar una candidatura solo con confirmación técnica; no decide por sí solo.</p></div></details>
 <details id="momentum"><summary>⚡ SHORT-TERM MOMENTUM <small>EN VIVO · TOCA PARA ABRIR</small></summary><div class="detail"><h3>MOVIMIENTO RECIENTE DE BTC</h3><div class="metrics" id="momrows"></div><p class="note">Cambio porcentual calculado por el motor en 3, 5 y 15 minutos. La temporalidad de la gráfica no cambia estos valores.</p></div></details>
-<div id="ob-intelligence"></div></section>
+<div class="tools"><h3>INDICADORES</h3><div class="toggles" id="toggles"></div><div class="legend" id="legend"></div></div>
+<div class="floatcounts"><div>🐋 BUY WHALES <b id="floatbuy"></b></div><div>🐋 SELL WHALES <b id="floatsell"></b></div></div>
+<div class="tooltip" id="tooltip">Arrastra velas y escala de precios · pellizca para zoom · AHORA regresa al presente.</div><div class="canvas" id="canvas"></div><div id="rsi-pane" style="height:110px;display:none;background:#06121a;border-top:1px solid #294c69"></div>
+<div class="chartnav"><button id="older" aria-label="Velas anteriores">←</button><button id="newer" aria-label="Velas siguientes">→</button><button id="zoomin" aria-label="Acercar">＋</button><button id="zoomout" aria-label="Alejar">−</button><button id="reset">AHORA</button><span id="viewtf"></span></div>
+</section>
 <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
 <script>
 let D=__PAYLOAD__; const $=id=>document.getElementById(id), fmt=(v,n=2)=>v==null?'—':Number(v).toLocaleString('en-US',{minimumFractionDigits:n,maximumFractionDigits:n}), usd=v=>v==null?'—':'$'+fmt(v), compact=v=>v==null?'—':v>=1e6?'$'+(v/1e6).toFixed(2)+'M':v>=1000?'$'+(v/1000).toFixed(0)+'K':'$'+fmt(v,0);
-let saved={};try{saved=JSON.parse(localStorage.getItem('btc-obsidian-panel-v2')||'{}')}catch(e){}
-let toggles=Object.assign({ema9:true,ema21:true,vwap:false,volume:true,rsi:true,},saved.toggles),visible=saved.visible||24,offset=saved.offset||0,pricePan=Number.isFinite(saved.pricePan)?saved.pricePan:0;
-function persist(){try{localStorage.setItem('btc-obsidian-panel-v2',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
+let saved={};try{saved=JSON.parse(localStorage.getItem('btc-neon-panel-v1')||'{}')}catch(e){}
+let toggles=Object.assign({ema9:true,ema21:true,vwap:true,volume:true,rsi:true,},saved.toggles),visible=saved.visible||32,offset=saved.offset||0,pricePan=Number.isFinite(saved.pricePan)?saved.pricePan:0;
+function persist(){try{localStorage.setItem('btc-neon-panel-v1',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
 for(const name of ['whale','momentum']){$(name).open=!!saved[name];$(name).addEventListener('toggle',persist)}
 let lastChartUpdate=performance.now();
 function refreshChartAge(){
@@ -4043,7 +3966,6 @@ function refreshChartAge(){
 }
 function refreshLabels(){
 refreshChartAge();
-$("ob-intelligence").innerHTML=D.scanner_html||"";$("obtf").textContent=D.timeframe;const lastRow=D.rows?.[D.rows.length-1];$("ob-rsi").textContent=lastRow?.rsi==null?"—":fmt(lastRow.rsi,1);
 $('subtitle').textContent=D.timeframe.toUpperCase()+' · '+(D.candle_source||'COINBASE')+' · BTC SIGNAL';$('price').textContent=usd(D.price);$('live').textContent=D.price==null?'● SIN COTIZACIÓN':'● PRECIO RECIBIDO';$('model').textContent=fmt(D.signal==='UP'?D.up:D.signal==='DOWN'?D.down:Math.max(D.up,D.down),1)+'%';$('status').textContent=D.rows.length?'DATOS RECIBIDOS':'SIN VELAS';$('updated').textContent='Actualizado '+D.updated;
 const F=D.flow,total=F.buy+F.sell,known=F.ok;
 $('watch').textContent=!known?'SIN DATOS DE FLUJO':total===0?'ESPERANDO OPERACIONES':F.direction==='NEUTRAL'?'FLUJO EQUILIBRADO':'WATCH '+F.direction;
@@ -4055,7 +3977,7 @@ $('momrows').replaceChildren();
 for(const key of ['mom3','mom5','mom15']){const v=D[key],box=document.createElement('div');box.className='metric';box.innerHTML='<small>'+key.slice(3)+' MINUTOS</small><b class="'+(v>=0?'green':'red')+'">'+(v==null?'—':(v>0?'+':'')+fmt(v,2)+'%')+'</b>';$('momrows').append(box)}
 }
 refreshLabels();
-const colors={ema9:'#d34ce9',ema21:'#36d6e4',vwap:'#49b9bb',volume:'#39c6a8',rsi:'#d34ce9'};
+const colors={ema9:'#f000ff',ema21:'#00eaff',vwap:'#6261ff',volume:'#00d7b0',rsi:'#f000ff'};
 for(const [key,label] of Object.entries({ema9:'EMA9',ema21:'EMA21',vwap:'VWAP',volume:'VOLUME',rsi:'RSI'})){const b=document.createElement('button');b.style.setProperty('--c',colors[key]);b.dataset.key=key;b.onclick=()=>{toggles[key]=!toggles[key];persist();draw()};$('toggles').append(b);b.dataset.label=label}
 // The original custom SVG/pointer engine has been fully replaced by TradingView Lightweight Charts.
 // The surrounding cards, signals, toolbars, Python payload and market calculations remain unchanged.
@@ -4117,24 +4039,24 @@ function initChart(){
  const L=window.LightweightCharts;
  lwChart=L.createChart($('canvas'),{
   width:$('canvas').clientWidth,height:$('canvas').clientHeight,
-  layout:{background:{type:L.ColorType.Solid,color:'#10151f'},textColor:'#b9c8d9',fontFamily:'Inter,system-ui,sans-serif',fontSize:11},
-  grid:{vertLines:{color:'#222b3a'},horzLines:{color:'#222b3a'}},
-  rightPriceScale:{borderColor:'#35475f',scaleMargins:{top:.12,bottom:.17}},
-  timeScale:{borderColor:'#35475f',rightOffset:liveRightOffset,barSpacing:11,minBarSpacing:3,timeVisible:true,secondsVisible:D.timeframe==='30s',fixLeftEdge:false,fixRightEdge:false,shiftVisibleRangeOnNewBar:false},
+  layout:{background:{type:L.ColorType.Solid,color:'#06121a'},textColor:'#b9c8d9',fontFamily:'Inter,system-ui,sans-serif',fontSize:11},
+  grid:{vertLines:{color:'#142b3a'},horzLines:{color:'#142b3a'}},
+  rightPriceScale:{borderColor:'#34546c',scaleMargins:{top:.12,bottom:.17}},
+  timeScale:{borderColor:'#34546c',rightOffset:liveRightOffset,barSpacing:11,minBarSpacing:3,timeVisible:true,secondsVisible:D.timeframe==='30s',fixLeftEdge:false,fixRightEdge:false,shiftVisibleRangeOnNewBar:false},
   crosshair:{mode:L.CrosshairMode.Normal,vertLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'},horzLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'}},
   kineticScroll:{touch:true,mouse:true},
   handleScroll:{mouseWheel:true,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:true},
   handleScale:{axisPressedMouseMove:{time:true,price:true},mouseWheel:true,pinch:true,axisDoubleClickReset:true}
  });
  candleSeries=lwChart.addCandlestickSeries({...candleOptions,priceFormat:{type:'price',precision:2,minMove:.01},lastValueVisible:true,priceLineVisible:true});
- for(const k of ['ema9','ema21','vwap'])overlays[k]=lwChart.addLineSeries({color:colors[k],lineWidth:2,visible:!!toggles[k],lastValueVisible:false,priceLineVisible:false,...(k==='vwap'?{lineStyle:L.LineStyle.Dashed,autoscaleInfoProvider:()=>null}:{})});
+ for(const k of ['ema9','ema21','vwap'])overlays[k]=lwChart.addLineSeries({color:colors[k],lineWidth:2,visible:!!toggles[k],lastValueVisible:false,priceLineVisible:false,...(k==='vwap'?{lineStyle:L.LineStyle.Dashed}:{})});
  volumeSeries=lwChart.addHistogramSeries({priceScaleId:'',visible:!!toggles.volume,priceLineVisible:false,lastValueVisible:false});
  volumeSeries.priceScale().applyOptions({scaleMargins:{top:.82,bottom:0}});
  rsiChart=L.createChart($('rsi-pane'),{
-  width:$('rsi-pane').clientWidth,height:90,
-  layout:{background:{type:L.ColorType.Solid,color:'#10151f'},textColor:'#b9c8d9',fontSize:10},
-  grid:{vertLines:{color:'#222b3a'},horzLines:{color:'#222b3a'}},
-  rightPriceScale:{borderColor:'#35475f'},timeScale:{visible:false,borderColor:'#35475f'},
+  width:$('rsi-pane').clientWidth,height:110,
+  layout:{background:{type:L.ColorType.Solid,color:'#06121a'},textColor:'#b9c8d9',fontSize:10},
+  grid:{vertLines:{color:'#142b3a'},horzLines:{color:'#142b3a'}},
+  rightPriceScale:{borderColor:'#34546c'},timeScale:{visible:false,borderColor:'#34546c'},
   handleScroll:false,handleScale:false,crosshair:{mode:L.CrosshairMode.Normal}
  });
  rsiSeries=rsiChart.addLineSeries({color:colors.rsi,lineWidth:2,priceLineVisible:false,lastValueVisible:true});
@@ -4150,7 +4072,7 @@ function initChart(){
   const date=new Date(Number(param.time)*1000).toLocaleString('en-US',{timeZone:'America/New_York'});
   $('tooltip').textContent=date+' · O '+fmt(r.open)+' H '+fmt(r.high)+' L '+fmt(r.low)+' C '+fmt(r.close);
  });
- const resize=()=>{if(!lwChart)return;lwChart.applyOptions({width:$('canvas').clientWidth,height:$('canvas').clientHeight});rsiChart.applyOptions({width:$('rsi-pane').clientWidth,height:90})};
+ const resize=()=>{if(!lwChart)return;lwChart.applyOptions({width:$('canvas').clientWidth,height:$('canvas').clientHeight});rsiChart.applyOptions({width:$('rsi-pane').clientWidth,height:110})};
  if(window.ResizeObserver){new ResizeObserver(resize).observe($('canvas'));new ResizeObserver(resize).observe($('rsi-pane'))}else window.addEventListener('resize',resize);
  return true;
 }
@@ -4187,10 +4109,10 @@ function redrawData(preserve=true){
  for(const k of ['ema9','ema21','vwap']){overlays[k].setData(seriesRows(k));overlays[k].applyOptions({visible:!!toggles[k]});}
  volumeSeries.setData((D.rows||[]).filter(r=>Number.isFinite(r.t)&&Number.isFinite(r.volume)).map(r=>({time:r.t,value:r.volume,color:r.close>=r.open?'#00dfb573':'#e64b4b73'})));
  volumeSeries.applyOptions({visible:!!toggles.volume});
- rsiSeries.setData((D.rows||[]).filter(r=>Number.isFinite(r.t)).map(r=>Number.isFinite(r.rsi)?{time:r.t,value:r.rsi}:{time:r.t}));
+ rsiSeries.setData(seriesRows('rsi'));
  $('rsi-pane').style.display=toggles.rsi?'block':'none';
  for(const l of levelLines)candleSeries.removePriceLine(l);levelLines=[];
- for(const [value,label,color] of [[D.target,'TARGET','#f1c46b'],[D.support,'SOPORTE','#00dfb5'],[D.resistance,'RESISTENCIA','#e64b4b']]){
+ for(const [value,label,color] of [[D.target,'TARGET','#f1c46b'],[D.support,'SUPPORT','#00dfb5'],[D.resistance,'RESISTANCE','#e64b4b']]){
   if(Number.isFinite(value))levelLines.push(candleSeries.createPriceLine({price:value,color,lineWidth:1,lineStyle:LightweightCharts.LineStyle.Dashed,axisLabelVisible:true,title:label}));
  }
  try{
@@ -4506,7 +4428,30 @@ def live_dashboard():
     # Etiqueta visual en español; el motor conserva internamente BULL/BEAR.
     ema_display = "ALCISTA" if sig.get("ema") == "BULL" else "BAJISTA" if sig.get("ema") == "BEAR" else sig.get("ema", "N/A")
 
+    # PRESEÑAL independiente: permanece visible toda la ronda y NO copia
+    # las probabilidades oficiales.
     ut = sig.get("ut_signal") or {}
+    pre = sig.get("presignal") or build_presignal(sig, seconds_left)
+    pre_direction = pre["direction"]
+    pre_percent = pre["percent"]
+
+    if pre_direction == "UP":
+        pre_color, pre_bg, pre_glow = "#00dfb5", "rgba(18,91,57,.26)", "rgba(0,223,181,.20)"
+        pre_label = "POSIBLE UP"
+    elif pre_direction == "DOWN":
+        pre_color, pre_bg, pre_glow = "#e64b4b", "rgba(104,25,37,.28)", "rgba(230,75,75,.20)"
+        pre_label = "POSIBLE DOWN"
+    else:
+        pre_color, pre_bg, pre_glow = "#38bdf8", "rgba(24,73,101,.24)", "rgba(56,189,248,.18)"
+        pre_label = "NEUTRAL"
+
+    pre_badge = "COINCIDE CON LA SEÑAL" if active in ("UP", "DOWN") and pre_direction == active else "DIFIERE DE LA SEÑAL" if active in ("UP", "DOWN") and pre_direction in ("UP", "DOWN") else "OBSERVANDO"
+
+    pre_html = f'''<section class="presignal" style="--precolor:{pre_color};--prebg:{pre_bg};--preglow:{pre_glow}">
+      <div class="prehead"><span class="pretitle">PRESEÑAL</span><span class="prebadge">{pre_badge}</span></div>
+      <div class="premain"><span class="predirection">{pre_label}</span><span class="prepercent">{pre_percent}%</span></div>
+      <div class="prebar"><b style="width:{pre_percent}%"></b></div>
+    </section>'''
 
     if active == "UP":
         hero_arrow, hero_word = "", "UP"
@@ -4620,15 +4565,6 @@ def live_dashboard():
 
 '''
 
-    ob_stats = obsidian_stats()
-    ob_price = f"{sig['price']:,.2f}" if btc_ok and sig.get("price") is not None else "—"
-    ob_target = f"{target:,.2f}" if target is not None else "—"
-    ob_distance = f"{distance:+,.2f}" if distance is not None else "—"
-    ob_active = active in ("UP","DOWN")
-    ob_support = f"{confidence}%" if ob_active else "—"
-    ob_percent = max(0,min(100,float(confidence))) if ob_active else 0
-    ob_status = "EN VIVO" if market_live and btc_ok else "SIN DATOS ACTUALES"
-    scanner_html = _ob_scanner_html(sig.get("market_scanner"))
     panel_html = f"""
 <style>
 /* app 31: conserve el encabezado dibujado en el fondo; solo un logo y titulo. */
@@ -4672,107 +4608,68 @@ def live_dashboard():
 .refapp .jcclose .finalnote {{display:none!important}}
 .refapp .jcclose .analysistext span {{display:none!important}}
 @media(max-width:380px){{.refapp .jcclose-main{{grid-template-columns:minmax(0,1fr) 80px}}.refapp .jcclose-dial{{width:78px;height:78px}}.refapp .jcclose-dial span{{font-size:19px}}.refapp .jcclose-signal{{height:72px}}}}
-
-#alpha-stable-panel .ob-header {{display:flex;justify-content:space-between;align-items:center;gap:9px;margin:3px 0 12px}}
-#alpha-stable-panel .ob-brand {{display:flex;align-items:center;gap:10px}}
-#alpha-stable-panel .ob-logo {{height:36px;width:36px;display:grid;place-items:center;flex:none;background:linear-gradient(140deg,#42e8ff,#1954cf);clip-path:polygon(22% 0,78% 0,100% 22%,100% 78%,78% 100%,22% 100%,0 78%,0 22%);color:#081423;font-size:17px;font-weight:900}}
-#alpha-stable-panel .ob-brand b {{font-size:19px;color:#e7f3ff;letter-spacing:-.05em;white-space:nowrap}}
-#alpha-stable-panel .ob-brand b span {{color:#3de2ff}}
-#alpha-stable-panel .ob-brand small {{display:block;font-size:9px;color:#92a8c8;letter-spacing:.15em}}
-#alpha-stable-panel .ob-live {{font-size:9px;color:#8fa5bd;text-align:right;line-height:1.5}}
-#alpha-stable-panel .ob-live strong {{display:block;color:var(--accent)}}
-#alpha-stable-panel .ob-gear {{font-size:23px;color:#9ecbff!important;text-decoration:none!important;padding:4px}}
-#alpha-stable-panel .ob-right {{display:flex;align-items:center;gap:4px}}
-#alpha-stable-panel .ob-hero {{background:radial-gradient(ellipse at 85% 48%,var(--soft),transparent 48%),radial-gradient(at 0% 0%,#254588,transparent 65%),linear-gradient(145deg,#101d35,#0b0d19);border:1px solid #344b71;border-radius:14px;padding:13px;overflow:hidden}}
-#alpha-stable-panel .ob-top {{display:flex;justify-content:space-between;align-items:center;color:#abbedb;font-size:11px;font-weight:800;letter-spacing:.07em}}
-#alpha-stable-panel .ob-btc {{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;background:#ffae3b;color:#101622;font-size:17px;margin-right:4px}}
-#alpha-stable-panel .ob-price {{color:#f2f7ff;font-size:clamp(28px,7vw,39px);font-weight:850;letter-spacing:-.055em;line-height:1.2;margin:7px 0 10px}}
-#alpha-stable-panel .ob-price small {{font-size:11px;color:#9badc6;letter-spacing:0}}
-#alpha-stable-panel .ob-hero .rhero {{display:flex;justify-content:space-between;align-items:center;gap:8px;text-align:left;margin:0!important;padding:12px 0!important;border-top:1px solid #344561;border-bottom:1px solid #344561;filter:none!important}}
-#alpha-stable-panel .ob-over {{font-size:10px;font-weight:750;letter-spacing:.075em;color:#a2b5cf}}
-#alpha-stable-panel .ob-hero .rsignal {{display:block!important;font-size:clamp(33px,8vw,53px)!important;line-height:1.15!important;letter-spacing:-.05em!important;color:var(--accent);text-shadow:0 0 17px var(--glow);white-space:nowrap}}
-#alpha-stable-panel .ob-hero .rhero.waiting .rsignal {{font-size:clamp(21px,5vw,29px)!important;white-space:normal}}
-#alpha-stable-panel .ob-reason {{font-size:11px;color:#adbdd3;overflow-wrap:anywhere}}
-#alpha-stable-panel .ob-ring {{width:94px;height:94px;flex:0 0 94px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(from 210deg,var(--accent) calc(var(--p)*1%),#29384d 0);box-shadow:0 0 18px var(--soft)}}
-#alpha-stable-panel .ob-ring div {{width:81px;height:81px;border-radius:50%;background:#101725;display:grid;place-content:center;text-align:center}}
-#alpha-stable-panel .ob-ring b {{font-size:27px;line-height:1.1;color:#f3f7ff;letter-spacing:-.05em}}
-#alpha-stable-panel .ob-ring small {{font-size:9px;color:#9aabc5}}
-#alpha-stable-panel .ob-targets {{display:grid;grid-template-columns:1.2fr .95fr .85fr;gap:7px;padding-top:12px}}
-#alpha-stable-panel .ob-targets small {{display:block;color:#92a7c3;font-size:9px;letter-spacing:.05em;white-space:nowrap}}
-#alpha-stable-panel .ob-targets b {{display:block;font-size:clamp(13px,3.6vw,21px);letter-spacing:-.035em;white-space:nowrap;margin-top:3px}}
-#alpha-stable-panel .ob-time {{height:3px;background:#34465d;border-radius:3px;overflow:hidden;margin-top:4px}}
-#alpha-stable-panel .ob-time i {{display:block;height:100%;background:#36d8f1}}
-#alpha-stable-panel .ob-support {{display:flex;justify-content:space-between;color:#a0b2cb;font-size:10px;margin:10px 0 4px}}
-#alpha-stable-panel .ob-supportbar {{display:flex;gap:2px;height:5px;border-radius:5px;overflow:hidden}}
-#alpha-stable-panel .ob-supportbar i {{display:block;height:100%}}
-#alpha-stable-panel .ob-stats {{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:9px 0 4px}}
-#alpha-stable-panel .ob-stat {{background:linear-gradient(155deg,#142139,#0b1422);border:1px solid #2a3c54;border-radius:10px;padding:10px 5px;text-align:center}}
-#alpha-stable-panel .ob-stat small {{display:block;font-size:10px;color:#9cafd0;font-weight:700}}
-#alpha-stable-panel .ob-stat b {{display:block;font-size:24px;line-height:1.2;font-weight:850;overflow-wrap:anywhere}}
-#alpha-stable-panel .ob-hist {{display:flex;justify-content:space-between;gap:6px;font-size:10px;color:#91a9c5!important;text-decoration:none!important;margin:0 2px 9px}}
-#alpha-stable-panel .presignal,#alpha-stable-panel .reader.jcclose,#alpha-stable-panel .finalcard,#alpha-stable-panel .finalclose,#alpha-stable-panel .analysisbox,#alpha-stable-panel .probbox,#alpha-stable-panel .tech {{background:#0e1929!important;background-image:none!important;border:1px solid #2a3e56!important;box-shadow:none!important}}
-#alpha-stable-panel .presignal::before,#alpha-stable-panel .finalcard::before,#alpha-stable-panel .finalclose::before,#alpha-stable-panel .analysisbox::before,#alpha-stable-panel .probbox::before,#alpha-stable-panel .tech::before {{display:none!important}}
-#alpha-stable-panel .ob-details {{background:#0b1422!important;border:1px solid #2b3b53!important;border-radius:9px;margin:7px 0;padding:0 9px!important;box-shadow:none!important}}
-#alpha-stable-panel .ob-details summary {{color:#b5c8df;font-size:12px;font-weight:750;padding:10px 1px;cursor:pointer}}
-#alpha-stable-panel .ob-details summary b {{float:right;color:var(--accent);font-size:11px}}
-#alpha-stable-panel .ob-charttitle {{display:flex;justify-content:space-between;margin:12px 2px 2px;color:#e3efff;font-size:15px;font-weight:750}}
-#alpha-stable-panel .ob-charttitle small {{font-size:10px;color:#88a4c4;font-weight:600}}
-@media(max-width:360px){{#alpha-stable-panel .ob-brand b{{font-size:16px}}#alpha-stable-panel .ob-ring{{width:80px;height:80px;flex-basis:80px}}#alpha-stable-panel .ob-ring div{{width:68px;height:68px}}#alpha-stable-panel .ob-ring b{{font-size:23px}}#alpha-stable-panel .ob-targets b{{font-size:13px}}}}
-
-#alpha-stable-panel .ob-scan {{background:#0b1422;border:1px solid #2a3c54;border-radius:12px;padding:11px;margin:10px 0;color:#dceaff}}
-#alpha-stable-panel .ob-scan-head,#alpha-stable-panel .ob-scan-strength {{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:12px}}
-#alpha-stable-panel .ob-scan-head {{margin-bottom:9px;color:#a8c7f0;font-size:13px;font-weight:800}}
-#alpha-stable-panel .ob-scan-strength {{color:#a6b6cd;font-size:10px}}
-#alpha-stable-panel .ob-scan-strength b {{font-size:20px;color:#eff6ff}}
-#alpha-stable-panel .ob-scan-track {{background:#233149;height:4px;border-radius:6px;overflow:hidden;margin:5px 0 10px}}
-#alpha-stable-panel .ob-scan-track i {{display:block;height:100%;background:linear-gradient(90deg,#5777d9,#49dafa)}}
-#alpha-stable-panel .ob-scan-grid {{display:grid;grid-template-columns:1fr 1fr;gap:6px}}
-#alpha-stable-panel .ob-scan-cell {{background:#111d2d;border:1px solid #25354a;border-radius:7px;padding:7px 5px;min-width:0}}
-#alpha-stable-panel .ob-scan-cell small {{display:block;font-size:9px;color:#8fa7c3;margin-bottom:3px}}
-#alpha-stable-panel .ob-scan-cell b {{font-size:11px;overflow-wrap:anywhere}}
-#alpha-stable-panel .ob-scan-votes {{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;text-align:center}}
-#alpha-stable-panel .ob-scan-votes.exchanges {{grid-template-columns:repeat(5,minmax(0,1fr))}}
-#alpha-stable-panel .ob-scan-label {{font-size:10px;font-weight:750;color:#9cb3d3;margin:11px 0 4px}}
-#alpha-stable-panel .ob-scan-note {{display:block;color:#8fa7c3;font-size:9px;margin-top:9px}}
-#alpha-stable-panel .refapp {{background:#090d15!important;padding:0!important;gap:6px!important}}
-#alpha-stable-panel .ob-hero,#alpha-stable-panel .ob-stat {{background:#111722!important;border:1px solid #283244!important;box-shadow:none!important;border-radius:9px!important}}
-#alpha-stable-panel .ob-header {{padding:5px 0!important;margin:0 0 6px!important}}
-#alpha-stable-panel .ob-hero {{padding:10px!important}}
-#alpha-stable-panel .rhero {{box-shadow:none!important;margin:5px 0!important;min-height:0!important;padding:8px!important}}
-#alpha-stable-panel .ob-stats {{margin:7px 0!important}}
-#alpha-stable-panel .ob-stat {{padding:8px!important}}
-#alpha-stable-panel .ob-logo {{background:#182132!important;border-color:#30394f!important}}
-.stApp,[data-testid="stAppViewContainer"] {{background:#090d15!important}}
 </style>
 <div class="refapp dir-{active.lower() if active in ("UP","DOWN") else "wait"}" style="--accent:{accent};--glow:{glow};--soft:{soft};">
-  <div class="ob-header">
-    <div class="ob-brand"><div class="ob-logo">JC</div><div><b>ALPHA<span>EDGE</span></b><small>BTC SIGNAL · OBSIDIAN</small></div></div>
-    <div class="ob-right"><div class="ob-live"><strong>● {ob_status}</strong>BTC 15 MIN</div><a class="ob-gear" href="?page=settings" target="_self" aria-label="Abrir ajustes e historial">⚙</a></div>
-  </div>
-  <section class="ob-hero">
-    <div class="ob-top"><span><b class="ob-btc">₿</b> BITCOIN / USD</span><span>15 MIN</span></div>
-    <div class="ob-price">{ob_price} <small>USD <span class="{'green' if sig['mom3']>=0 else 'red'}">{btc_delta}</span></small></div>
-    <section class="rhero {'waiting' if not ob_active else ''}" data-official-signal="{hero_word}">
-      <div><div class="ob-over">{'SEÑAL CONFIRMADA' if ob_active else 'ANÁLISIS DE RONDA'}</div><div class="rsignal">{'↑ ' if active=='UP' else '↓ ' if active=='DOWN' else ''}{hero_word}</div><div class="ob-reason">{html.escape(ema_display if ob_active else str(round_signal['signal']))}</div></div>
-      <div class="ob-ring" style="--p:{ob_percent}"><div><b>{ob_support}</b><small>APOYO MOTOR</small></div></div>
-    </section>
-    <div class="ob-targets">
-      <div><small>OBJETIVO</small><b style="color:#ffc66b">{ob_target}</b></div>
-      <div><small>DISTANCIA</small><b style="color:{distance_color}">{ob_distance}</b></div>
-      <div><small>CIERRE</small><b>{countdown}</b><div class="ob-time"><i style="width:{time_pct}%"></i></div></div>
-    </div>
-    <div class="ob-support"><span class="green">UP {up}%</span><span>APOYO CALCULADO</span><span class="red">DOWN {down}%</span></div>
-    <div class="ob-supportbar"><i style="width:{up}%;background:#00dfb5"></i><i style="width:{down}%;background:#e64b4b"></i></div>
-  </section>
-  {weakness_html}
-  <div class="ob-stats" aria-label="Resultados desde el inicio de Obsidian">
-    <div class="ob-stat"><small>GANADAS</small><b style="color:#00dfb5">{ob_count(ob_stats,'wins')}</b></div>
-    <div class="ob-stat"><small>PERDIDAS</small><b style="color:#ff6d7b">{ob_count(ob_stats,'losses')}</b></div>
-    <div class="ob-stat"><small>ACIERTO</small><b style="color:#ffc66b">{ob_accuracy(ob_stats)}</b></div>
-  </div>
-  <a class="ob-hist" href="?page=settings" target="_self"><span>1ª señal · Pendientes {ob_count(ob_stats,'pending')}</span><span>Historial ›</span></a>
-</div>
+  <!-- El fondo ya incluye logo, título, mercado y engranaje. -->
+  <header class="rhead jc-bg-header" aria-label="Encabezado JC Alpha Edge">
+    <a class="jc-bg-gear-hitbox" href="?page=settings" target="_self" aria-label="Abrir ajustes" title="Ajustes"></a>
+  </header>
 
+  <section class="rhero {'waiting' if active not in ('UP','DOWN') else ''}" data-official-signal="{hero_word}">
+    <div class="rsignal"><span class="cssarrow"></span><span>{hero_word}</span></div>
+    <div class="rconf">{'APOYO DEL MOTOR ' + str(confidence) + '%' if active in ('UP','DOWN') else round_signal["signal"]}</div>
+  </section>
+
+  {weakness_html}
+
+  {pre_html}
+
+  <div class="rgrid">
+    <div class="rcard keycard">
+      <div class="bigicon btcicon">₿</div>
+      <div><div class="rlabel">BTC</div><div class="rvalue">${sig["price"]:,.0f}</div>
+      <div class="rdelta {'green' if sig["mom3"] >= 0 else 'red'}">{btc_delta}</div></div>
+    </div>
+    <div class="rcard keycard">
+      <div class="bigicon targeticon"><svg viewBox="0 0 64 64" aria-label="Target dorado" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="tgGold" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff4b5"/><stop offset=".45" stop-color="#ffc84e"/><stop offset="1" stop-color="#9b5b12"/></linearGradient></defs><circle cx="29" cy="36" r="23" fill="none" stroke="url(#tgGold)" stroke-width="5"/><circle cx="29" cy="36" r="14" fill="none" stroke="url(#tgGold)" stroke-width="4"/><circle cx="29" cy="36" r="5" fill="#ffcf59"/><path d="M29 36L51 13M45 8l7 5 6-1-6 7-1 7-5-7" fill="none" stroke="#ffd36a" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/></svg></div>
+      <div><div class="rlabel">TARGET</div><div class="rvalue">{target_text}</div></div>
+    </div>
+    <div class="rcard keycard">
+      <div class="bars" style="--accent:{distance_color}"><b></b><b></b><b></b></div>
+      <div><div class="rlabel">DISTANCIA AL TARGET</div><div class="rvalue" style="color:{distance_color}">{distance_text}</div>
+      <div class="rdelta" style="color:{distance_color}">{distance_sub}</div></div>
+    </div>
+    <div class="rcard keycard">
+      <div class="clock"><svg viewBox="0 0 64 64" aria-label="Cronómetro dorado" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="clGold" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff4b5"/><stop offset=".5" stop-color="#ffca50"/><stop offset="1" stop-color="#99580e"/></linearGradient></defs><path d="M26 4h13v6H26zM44 14l6-6 6 6-6 6" fill="#f4b83c"/><circle cx="32" cy="37" r="23" fill="#14232c" stroke="url(#clGold)" stroke-width="5"/><path d="M32 19v18l-9 7" stroke="#ffd469" stroke-width="4" stroke-linecap="round" fill="none"/><circle cx="32" cy="37" r="4" fill="#ffe49b"/></svg></div>
+      <div class="timecontent"><div class="rlabel">TIEMPO RESTANTE</div><div class="rvalue">{countdown}</div>
+      <div class="timebar"><b style="width:{time_pct}%"></b></div></div>
+    </div>
+  </div>
+
+  <section class="rcard probs">
+    <div class="rlabel">APOYO CALCULADO · UP / DOWN</div>
+    <div class="pbar"><div class="pup" style="width:{up}%">{up}%</div><div class="pdown" style="width:{down}%">{down}%</div></div>
+    <div class="pleg"><span class="green">● &nbsp;UP&nbsp; {up}%</span><span class="red">● &nbsp;DOWN&nbsp; {down}%</span></div>
+  </section>
+
+  {reader_html}
+
+
+
+  <section class="rcard tech">
+    <div class="techhead"><span>DETALLES TÉCNICOS</span><span>⌃</span></div>
+    <div class="techrow">
+      <div><small>1ª SEÑAL</small><b style="color:{first_color}">{first_signal}</b><i>{first_time}</i></div>
+      <div><small>KALSHI · PRECIO</small><b>{f"{round_signal['entry_price'] * 100:.0f}¢" if round_signal['entry_price'] is not None else "—"}</b><i>{round_signal["entry_quality"]}</i></div>
+      <div><small>EMA</small><b class="{ema_class}">{ema_display}</b><i>9 / 21</i></div>
+      <div><small>RSI</small><b class="{rsi_class}">{sig["rsi"]:.0f}</b><i>14</i></div>
+      <div><small>MOMENTUM</small><b class="{mom_class}">{sig["mom3"]:+.2f}</b><i>3 MIN</i></div>
+    </div>
+  </section>
+
+  <footer><span>BTC SIGNAL v4.6.1 &nbsp; | &nbsp; DISEÑADO PARA TRADERS REALES</span><span>MENOS RUIDO. MÁS RESULTADOS.</span></footer>
+</div>
+<div class="ticker">{ticker} • SCORE {sig["final_score"]:+.2f}</div>
 """
     # Cambia solo texto y atributos, manteniendo nodos existentes.
     # La UI vive fuera del fragmento; este fragmento sigue calculando cada 2 s.
@@ -4853,8 +4750,6 @@ def live_dashboard():
             padding: 6px 0 !important;
           }
         }
-        .st-key-chart_timeframe button {background:#111d2d!important;background-image:none!important;border:1px solid #2a3c54!important;box-shadow:none!important;color:#aebfd8!important}
-        .st-key-chart_timeframe button[aria-pressed="true"],.st-key-chart_timeframe button[aria-checked="true"],.st-key-chart_timeframe button[data-state="active"] {background:#1c3558!important;background-image:none!important;border-color:#588dd4!important;color:#e7f3ff!important;box-shadow:none!important}
         </style>
         """, unsafe_allow_html=True)
         if st.session_state.get("chart_timeframe") == "1D":
@@ -4876,7 +4771,6 @@ def live_dashboard():
                 chart_df, coinbase_live_price if coinbase_live_ok else None,
                 target, active, chart_timeframe, sig, whale, market, btc_df,
             )
-            chart_payload["scanner_html"] = scanner_html
             # The iframe preserves its controls and receives the same payload as its initial render.
             payload_script = json.dumps(chart_payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
             st.session_state["_alpha_chart_html_initial"] = _NEON_HTML.replace("__PAYLOAD__", payload_script)
@@ -5120,200 +5014,6 @@ def _apply_ai_signal_gate(sig):
     return sig
 
 
-# OBSIDIAN: consenso independiente de cinco mercados spot.
-from concurrent.futures import ThreadPoolExecutor
-
-_OB_EXCHANGES = ("BINANCE", "COINBASE", "KRAKEN", "BITSTAMP", "BYBIT")
-
-def _ob_direction(close):
-    close = pd.Series(close, dtype=float)
-    if len(close) < 10:
-        return "SIN DATOS"
-    fast = close.ewm(span=9, adjust=False).mean().iloc[-1]
-    slow = close.ewm(span=21, adjust=False).mean().iloc[-1]
-    mom = close.iloc[-1] - close.iloc[-4]
-    return "UP" if fast > slow and mom > 0 else "DOWN" if fast < slow and mom < 0 else "MIXTO"
-
-def _ob_closed_bars(rows, minutes=1, minimum=30, now=None):
-    now = time.time() if now is None else now
-    step = minutes * 60
-    bars = sorted({int(t):float(p) for t,p in rows if int(t)%step==0 and int(t)+step<=now and math.isfinite(float(p)) and float(p)>0}.items())
-    if not bars or not 0 <= now-bars[-1][0]-step <= (step+120 if minutes>1 else 120):
-        raise ValueError("Última vela cerrada ausente o atrasada")
-    # Use only the latest uninterrupted segment; never invent missing candles.
-    start=len(bars)-1
-    while start>0 and bars[start][0]-bars[start-1][0]==step:
-        start-=1
-    bars=bars[start:][-60:]
-    if len(bars)<minimum:
-        raise ValueError("Historial consecutivo insuficiente")
-    return bars
-
-
-def _ob_get(url, params):
-    r=requests.get(url,params=params,timeout=6,headers={"User-Agent":"AlphaEdge-Obsidian/2","Cache-Control":"no-cache"})
-    r.raise_for_status()
-    return r.json()
-
-
-def _ob_exchange(name, minutes=1):
-    now=int(time.time())
-    step=minutes*60
-    if name == "COINBASE":
-        end=datetime.fromtimestamp(now//step*step,timezone.utc)
-        start=end-pd.Timedelta(seconds=step*110)
-        rows=_ob_get("https://api.exchange.coinbase.com/products/BTC-USD/candles",{"granularity":step,"start":start.isoformat(),"end":end.isoformat()})
-        rows=[(int(x[0]),float(x[4])) for x in rows]
-    elif name == "KRAKEN":
-        data=_ob_get("https://api.kraken.com/0/public/OHLC",{"pair":"XBTUSD","interval":minutes})
-        if data.get("error"): raise ValueError(str(data["error"]))
-        result=data["result"]
-        rows=[(int(x[0]),float(x[4])) for x in (result.get("XXBTZUSD") or result.get("XBTUSD") or [])]
-    elif name == "BINANCE":
-        rows=_ob_get("https://data-api.binance.vision/api/v3/klines",{"symbol":"BTCUSDT","interval":f"{minutes}m","limit":100})
-        rows=[(int(x[0])//1000,float(x[4])) for x in rows]
-    elif name == "BITSTAMP":
-        data=_ob_get("https://www.bitstamp.net/api/v2/ohlc/btcusd/",{"step":step,"limit":100})
-        rows=[(int(x["timestamp"]),float(x["close"])) for x in data["data"]["ohlc"]]
-    elif name == "BYBIT":
-        params={"category":"spot","symbol":"BTCUSDT","interval":str(minutes),"limit":100}
-        try:
-            data=_ob_get("https://api.bybit.com/v5/market/kline",params)
-        except requests.RequestException as exc:
-            status=getattr(getattr(exc,"response",None),"status_code",None)
-            # Do not bypass access restrictions or rate limits.
-            if status is not None and status<500: raise
-            data=_ob_get("https://api.bytick.com/v5/market/kline",params)
-        if data.get("retCode") != 0: raise ValueError(str(data.get("retMsg","Bybit")))
-        rows=[(int(x[0])//1000,float(x[4])) for x in data["result"]["list"]]
-    else:
-        raise ValueError(name)
-    bars=_ob_closed_bars(rows,minutes,minimum=10 if minutes>1 else 30)
-    return {"direction":_ob_direction([p for t,p in bars]),"price":bars[-1][1],"closed_at":bars[-1][0]+step,"source":name}
-
-@st.cache_resource
-def _ob_feed_worker():
-    state={"feeds":{},"lock":threading.Lock(),"errors":{}}
-    jobs=[(n,1) for n in _OB_EXCHANGES]+[(n,15) for n in ("COINBASE","KRAKEN","BINANCE")]
-    def loop():
-        with ThreadPoolExecutor(max_workers=len(jobs)) as executor:
-            while True:
-                start=time.monotonic()
-                futures={(n,m):executor.submit(_ob_exchange,n,m) for n,m in jobs}
-                fresh={}; errors={}
-                for (n,m),f in futures.items():
-                    key=n if m==1 else n+"_15M"
-                    try: fresh[key]=f.result()
-                    except Exception as exc: errors[key]=str(exc)
-                with state["lock"]:
-                    # Keep a successful observation only until its original timestamp expires.
-                    state["feeds"].update(fresh)
-                    state["feeds"]={k:v for k,v in state["feeds"].items() if 0<=time.time()-v["closed_at"]<=(1020 if k.endswith("_15M") else 120)}
-                    state["errors"]=errors
-                time.sleep(max(2,20-(time.monotonic()-start)))
-    threading.Thread(target=loop,name="obsidian-market-scanner",daemon=True).start()
-    return state
-
-
-def _ob_feed_snapshot():
-    state=_ob_feed_worker()
-    with state["lock"]:
-        return dict(state["feeds"])
-
-def _ob_scan(df, target, price, feeds, now=None):
-    now = time.time() if now is None else now
-    all_feeds=feeds
-    feeds = {n:f for n,f in all_feeds.items() if n in _OB_EXCHANGES and 0<=now-f["closed_at"]<=120}
-    x=df.copy()
-    x["time"]=pd.to_datetime(x["time"],utc=True)
-    x=x.sort_values("time").drop_duplicates("time")
-    x=x[x["time"]+pd.Timedelta(minutes=1)<=pd.Timestamp(now,unit="s",tz="UTC")]
-    # Reuse the original validated chart feed if its own scanner request failed.
-    source=str(df.attrs.get("candle_source", "")).upper()
-    if source in ("COINBASE","KRAKEN") and source not in feeds:
-        try:
-            bars=_ob_closed_bars([(t.timestamp(),p) for t,p in zip(x["time"],x["close"])],now=now)
-            feeds[source]={"direction":_ob_direction([p for t,p in bars]),"price":bars[-1][1],"closed_at":bars[-1][0]+60,"source":source}
-        except (ValueError,TypeError): pass
-    mtf={}
-    for minutes in (1,5,15):
-        g=x.set_index("time")["close"].resample(f"{minutes}min").agg(["last","count"])
-        g=g[(g["count"]==minutes)&(g.index+pd.Timedelta(minutes=minutes)<=pd.Timestamp(now,unit="s",tz="UTC"))]
-        # Una vela de 5m cerrada sigue siendo la última válida durante los
-        # siguientes 5 minutos. Medir su edad desde el CIERRE, no desde la
-        # apertura, y tolerar hasta 120 s de retraso en la siguiente vela.
-        # El comportamiento preexistente de 1m y 15m se conserva.
-        last_closed_at = g.index[-1] + pd.Timedelta(minutes=minutes) if len(g) else None
-        max_closed_age = minutes*60+120 if minutes == 5 else 120
-        closed_age = (pd.Timestamp(now,unit="s",tz="UTC")-last_closed_at).total_seconds() if last_closed_at is not None else None
-        mtf[str(minutes)] = _ob_direction(g["last"].tolist()) if closed_age is not None and 0 <= closed_age <= max_closed_age else "SIN DATOS"
-    if mtf["15"]=="SIN DATOS":
-        # Independent real 15m candles; prefer the same venue as the chart.
-        for venue in dict.fromkeys((source,"COINBASE","KRAKEN","BINANCE")):
-            f=all_feeds.get(venue+"_15M",{})
-            if f.get("source")==venue and 0<=now-f.get("closed_at",0)<=1020 and f.get("direction") in ("UP","DOWN","MIXTO"):
-                mtf["15"]=f["direction"]
-                break
-    out={"feeds":{n:feeds.get(n,{}).get("direction","SIN DATOS") for n in _OB_EXCHANGES},"mtf":mtf,"available":len(feeds),"direction":None,"strength":"SIN DATOS","score":None,"setup":"—","momentum":None,"acceleration":"—","spread":None,"pressure":None,"location":"—","zone":"—","volatility":"—"}
-    if len(x)<64 or (now-x["time"].iloc[-1].timestamp()-60)>120:
-        return out
-    i=add_indicators(x)
-    last=i.iloc[-1]; prev=i.iloc[-2]
-    mom=float(last["mom3"]); accel=mom-float(prev["mom3"])
-    direction="UP" if mom>0 else "DOWN" if mom<0 else "MIXTO"
-    out["momentum"]=mom
-    out["momentum_history"]=[float(v) for v in i["mom3"].tail(8) if math.isfinite(float(v))]
-    out["acceleration"]=direction+" · "+("ACELERANDO" if mom*accel>0 else "DESACELERANDO" if mom*accel<0 else "ESTABLE")
-    atr=float(last["atr"]); avg=float(i["atr"].tail(50).mean())
-    technical={"UP":sum((last["ema9"]>last["ema21"],last["rsi"]>=55,last["macd_hist"]>0,mom>0)),
-               "DOWN":sum((last["ema9"]<last["ema21"],last["rsi"]<=45,last["macd_hist"]<0,mom<0))}
-    m={d:list(mtf.values()).count(d) for d in ("UP","DOWN")}
-    e={d:sum(f["direction"]==d for f in feeds.values()) for d in ("UP","DOWN")}
-    scores={d:int(10*technical[d]+10*m[d]+6*e[d]) for d in ("UP","DOWN")}
-    ready=len(feeds)>=3 and all(math.isfinite(v) for v in (atr,avg,mom,float(last["macd_hist"]),float(last["rsi"]))) and atr>0 and avg>0
-    if ready:
-        winner=max(scores,key=scores.get); other="DOWN" if winner=="UP" else "UP"
-        score=scores[winner]
-        valid=score>=65 and score-scores[other]>=15 and technical[winner]>=2 and m[winner]>=2 and e[winner]>=3
-        out.update(direction=winner if valid else None,score=score,strength="ALTA" if score>=85 else "MODERADA" if score>=65 else "BAJA",setup=("A" if score>=85 else "B") if valid else ("C" if score>=50 else "D"))
-    out.update(scores=scores,technical={d:int(v) for d,v in technical.items()},mtf_count=m,exchange_count=e)
-    p=[f["price"] for f in feeds.values()]
-    if len(p)>=2: out["spread"]=100*(max(p)-min(p))/(sum(p)/len(p))
-    if price is not None and target is not None and atr>0:
-        out["pressure"]=(float(price)-float(target))/atr
-    lo=float(x["low"].iloc[-51:-1].min()); hi=float(x["high"].iloc[-51:-1].max())
-    v=float(last["close"]); w=(hi-lo)*.12
-    if hi>lo:
-        out["location"]="SOBRE CENTRO" if v>=(hi+lo)/2 else "BAJO CENTRO"
-        out["zone"]="RUPTURA UP" if v>hi else "RUPTURA DOWN" if v<lo else "RESISTENCIA" if v>=hi-w else "SOPORTE" if v<=lo+w else "NORMAL"
-    if avg>0: out["volatility"]="ALTA" if atr/avg>1.3 else "BAJA" if atr/avg<.75 else "NORMAL"
-    return out
-
-def _ob_scanner_html(scan):
-    s=scan or {}
-    def esc(v): return html.escape(str(v))
-    def num(v, fmt=".2f", suffix=""):
-        return "—" if v is None else format(v,fmt)+suffix
-    def cls(v):
-        return "positive" if v=="UP" else "negative" if v=="DOWN" else "muted"
-    def side(v): return "↑ UP" if v=="UP" else "↓ DOWN" if v=="DOWN" else "— MIXTO" if v in ("MIXTO","NEUTRAL","MIXED") else esc(v)
-    feeds=s.get("feeds",{}); mtf=s.get("mtf",{}); score=s.get("score")
-    mom=s.get("momentum"); mc="positive" if mom is not None and mom>0 else "negative" if mom is not None and mom<0 else "muted"
-    mrows="".join(f'<div class="mtfrow"><span>{n}m</span><b class="{cls(mtf.get(n))}">{side(mtf.get(n,"SIN DATOS"))}</b></div>' for n in ("1","5","15"))
-    tiles="".join(f'<div class="feed"><b class="{cls(feeds.get(n))}">{esc(n[0].upper())}</b><small>{esc(n.title())}</small></div>' for n in _OB_EXCHANGES)
-    counts=s.get("exchange_count",{}); ups=counts.get("UP",0); downs=counts.get("DOWN",0); available=s.get("available",0)
-    history=s.get("momentum_history",[])
-    maximum=max([abs(v) for v in history]+[.001])
-    bars="".join(f'<i class="{"positive" if v>=0 else "negative"}" style="height:{max(3,round(abs(v)/maximum*30))}px"></i>' for v in history)
-    pressure=s.get("pressure"); pc="positive" if pressure is not None and pressure>0 else "negative" if pressure is not None and pressure<0 else "muted"
-    return f'''<div class="intelligence"><div class="intelhead"><b>⌁ Inteligencia de mercado</b><small>ANÁLISIS 15M</small></div>
-    <div class="intelgrid"><article><header>MOMENTUM <span>ϟ</span></header><strong class="{mc}">{num(mom,"+.2f","%")}</strong><div class="mombars">{bars}</div><small class="{mc}">{esc(s.get("acceleration","—"))}</small></article>
-    <article><header>TEMPORALIDADES <span>▱</span></header>{mrows}</article></div>
-    <article class="exchangebox"><header>CONSENSO ENTRE EXCHANGES <span class="{cls('UP' if ups>downs else 'DOWN' if downs>ups else '')}">{max(ups,downs)}/5</span></header><div class="feedgrid">{tiles}</div><footer>{ups} alcistas · {downs} bajistas · {available-ups-downs} mixtos · {5-available} sin datos <span>Spread {num(s.get("spread"),".2f","%")}</span></footer></article>
-    <div class="intelgrid"><article><header>PRESIÓN TARGET</header><strong class="{pc}">{num(pressure,"+.2f"," ATR")}</strong></article><article><header>VOLATILIDAD</header><strong class="positive">{esc(s.get("volatility","—")).title()}</strong></article></div>
-    <div class="intelgrid"><article><header>FUERZA TÉCNICA</header><strong>{num(score,".0f","%")}</strong><small>{esc(s.get("strength","—"))}</small></article><article><header>SETUP</header><strong>{esc(s.get("setup","—"))}</strong><small>{esc(s.get("location","—"))} · {esc(s.get("zone","—"))}</small></article></div><p class="intelnote">Velas cerradas · consenso técnico, no probabilidad de ganar.</p></div>'''
-
-
 def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None,
                  *, market=None, ut_live_price=None):
     _TRACE_CONTEXT.build_id = None
@@ -5322,10 +5022,6 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
     sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale,
                                        ut_direction=ut_direction)
     sig["price_source"] = price_source
-    try:
-        sig["market_scanner"] = _ob_scan(df, target, sig.get("price"), _ob_feed_snapshot())
-    except Exception:
-        sig["market_scanner"] = {}
     sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(price_source)
                                 if live_price is not None else None)
     try:
@@ -5340,9 +5036,9 @@ def build_signal(df, target, seconds_left, live_price=None, price_source=None, w
 
 def confirm_round_candidate(state, candidate, market, seconds_left, now, signal=None):
     before = dict(state)
-    if state.get("signal_engine_revision") != "unified_evidence_v13_obsidian_scanner":
+    if state.get("signal_engine_revision") != "unified_evidence_v12_ut_required":
         # Migrate state without deleting the already confirmed direction.
-        state["signal_engine_revision"] = "unified_evidence_v13_obsidian_scanner"
+        state["signal_engine_revision"] = "unified_evidence_v12_ut_required"
         state.update(pending_direction=None, pending_count=0,
                      pending_since=None, pending_last_at=None,
                      pending_price_source=None)
@@ -5473,7 +5169,7 @@ _ALPHA_STABLE_PANEL = r"""
     if (current.nodeType !== 1) return;
     // Preservar nodos existentes evita que Safari pierda altura y posición.
     for (const attr of Array.from(current.attributes))
-      if (!fresh.hasAttribute(attr.name) && !(current.tagName === 'DETAILS' && attr.name === 'open')) current.removeAttribute(attr.name);
+      if (!fresh.hasAttribute(attr.name)) current.removeAttribute(attr.name);
     for (const attr of Array.from(fresh.attributes))
       if (current.getAttribute(attr.name) !== attr.value)
         current.setAttribute(attr.name, attr.value);
@@ -5841,11 +5537,6 @@ _RECENT_ALERTS_HOST = r'''
 '''
 
 
-try:
-    obsidian_epoch()
-except (OSError,sqlite3.Error):
-    pass
-
 # Inicia una sola vez el registrador autónomo continuo.
 start_continuous_history_worker()
 start_history_verifier()
@@ -5871,7 +5562,7 @@ else:
             'let frame=host.querySelector("iframe");'
             'if(!frame){frame=document.createElement("iframe");'
             'frame.setAttribute("title","Gráfica BTC interactiva");'
-            'frame.style.cssText="width:100%;height:780px;border:0;display:block;background:#090d15";'
+            'frame.style.cssText="width:100%;height:1830px;border:0;display:block;background:#06121a";'
             'frame.setAttribute("scrolling","yes");'
             'frame.srcdoc=' + safe_html + ';host.appendChild(frame);}'
             'window.__alphaPushChart=function(payload){'
