@@ -1578,13 +1578,26 @@ class Bot:
         if reason:
             self._close(p,price,reason)
 
+    def first_entry_side(self,ticker):
+        # La primera señal se conserva por ticker, incluso si el cerebro gira después.
+        row=self.db.execute('SELECT state FROM rounds WHERE ticker=?',(ticker,)).fetchone()
+        state=json.loads(row[0]) if row else {}
+        side=state.get('first_direction')
+        if (state.get('ticker')==ticker and state.get('engine_revision')==SIGNAL_ENGINE_REVISION
+                and side in ('UP','DOWN')):
+            return side
+        return None
+
     def enter(self,market,book,side,remaining,signal=None):
         s=self.settings
+        first=self.first_entry_side(market['ticker'])
+        if first not in ('UP','DOWN') or side!=first:
+            return 'Esperando primera señal de la ronda.'
         if not self.running or self.close_requested or self.positions() or side not in ('UP','DOWN'):
             return 'Entradas pausadas o posición en gestión.'
         if not signal or signal.get('data_valid') is not True:
             return 'Esperando datos válidos del mercado.'
-        # La dirección de compra es la señal confirmada vigente de la ronda.
+        # Las entradas siguen la primera señal, no los giros posteriores del cerebro.
         routes = None
         if book['ticker']!=market['ticker'] or time.monotonic()-book['at']>5:
             return 'Libro atrasado; esperando datos actuales.'
@@ -1649,6 +1662,8 @@ class Bot:
                 self.put('martingale_level',level+1)
 
     def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,routes):
+        if side not in ('UP','DOWN') or side!=self.first_entry_side(market['ticker']):
+            return 'La compra debe seguir la primera señal de la ronda.'
         if not entry_window_allowed(market,self.settings) or engine.get_seconds_remaining(market)<=0:
             return 'Fuera de ventana de entrada.'
         evidence=dumps({'martingale_level':self.martingale_plan()['level'],'client_order_id':str(time.time_ns())})
@@ -1758,6 +1773,7 @@ class Bot:
                                     (market['ticker'],state['first_direction'],close_at.timestamp()))
             self.db.commit()
             active=state.get('active_direction')
+            first=state.get('first_direction')
             had_position=bool(self.positions())
             for p in self.positions():
                 if book is not None and p['ticker']==market['ticker']:
@@ -1769,11 +1785,11 @@ class Bot:
                 message='Gestión de posición abierta.'
             elif time.monotonic()<getattr(self,'_enter_block_until',0):
                 message=getattr(self,'_enter_block_msg','Entrada en pausa breve tras un error.')
-            elif active not in ('UP', 'DOWN') or not state.get('entry_signal_ready'):
-                message=state.get('opening_conflict') or 'Esperando señal vigente confirmada de la ronda.'
+            elif first not in ('UP', 'DOWN'):
+                message=state.get('opening_conflict') or 'Esperando primera señal de la ronda.'
             else:
                 try:
-                    message=self.enter(market,book,active,remaining,signal=sig)
+                    message=self.enter(market,book,first,remaining,signal=sig)
                 except Exception as exc:
                     # Un fallo al comprar no debe congelar los datos del mercado.
                     message=str(exc) if isinstance(exc, KalshiAPIError) else f'{type(exc).__name__}: {exc}'
@@ -2267,6 +2283,8 @@ class ConnectedBot(Bot):
                 self.put('martingale_level',level+1)
 
     def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
+        if side not in ('UP','DOWN') or side!=self.first_entry_side(market['ticker']):
+            return 'La compra debe seguir la primera señal de la ronda.'
         if self.pending_orders():return 'Esperando confirmación de Kalshi; no se repite la compra.'
         self.account_cash=self.account.balance();self.balance_at=time.monotonic()
         progression=self.martingale_plan()
@@ -2294,19 +2312,14 @@ class ConnectedBot(Bot):
         if access_allowed is not None and not access_allowed():
             self.running = False
             return 'Acceso inactivo. Entradas pausadas.'
-        # Revalidar con las mismas reglas de confirmación de la ronda.
-        latest = self.feed.signal(market)
+        # El libro y la ronda deben seguir vigentes; la dirección no se reconfirma.
+        # Una señal posterior puede cambiar el radar, nunca el lado de la compra.
         remaining = engine.get_seconds_remaining(market)
-        if (latest.get('data_valid') is not True or remaining is None or remaining <= 0
-                or time.monotonic() - fresh['at'] > 5):
-            return 'La señal o el libro cambió; esperando lectura vigente.'
-        row = self.db.execute('SELECT state FROM rounds WHERE ticker=?', (market['ticker'],)).fetchone()
-        state = json.loads(row[0]) if row else {}
-        if state.get('engine_revision') != SIGNAL_ENGINE_REVISION:
-            return 'Esperando señal vigente confirmada de la ronda.'
-        engine._confirmation_without_trace(state, latest.get('candidate'), market, remaining, utcnow(), latest)
-        if state.get('active_direction') != side or not state.get('entry_signal_ready'):
-            return 'La señal cambió; esperando lectura vigente.'
+        if (not signal or signal.get('data_valid') is not True or remaining is None or remaining <= 0
+                or time.monotonic() - fresh['at'] > 5 or fresh.get('ticker')!=market['ticker']):
+            return 'Ronda o libro vencido; esperando datos actuales.'
+        if side!=self.first_entry_side(market['ticker']):
+            return 'La compra debe seguir la primera señal de la ronda.'
         if not entry_window_allowed(market, self.settings):return 'Fuera de ventana de compra configurada.'
         self._intent('buy',side,market['ticker'],qty,limit,plan)
         return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
