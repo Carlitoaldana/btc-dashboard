@@ -1241,9 +1241,10 @@ class OfficialFeed:
             value,slug,mid,error,conflict=self.check_target(session,start)
             with self.lock:
                 if self._round_start()==start:
-                    self.target,self.slug,self.market_id=value,slug,mid
-                    self.target_error,self.conflict=error,conflict
-                    self.checked_at=time.time()
+                    if value is not None or conflict or self.target is None:
+                        self.target,self.slug,self.market_id=value,slug,mid
+                        self.target_error,self.conflict=error,conflict
+                        self.checked_at=time.time()
             time.sleep(max(.2,min(12 if value else 4,start+300-time.time())))
     def oracle_loop(self):
         """
@@ -1372,7 +1373,7 @@ class OfficialFeed:
                 conn_err = 'Conectando precio oficial'
             return {
                 'start': current,
-                'target': self.target if same_round and now-self.checked_at<32 else None,
+                'target': self.target if same_round and not self.conflict else None,
                 'oracle': tick,
                 'feed_alive': feed_alive and same_round,
                 'tick_stuck': tick_stuck,
@@ -1395,6 +1396,7 @@ class PaperEngine:
     def __init__(self, feed):
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.ack=None
         self.coinbaseError='Conectando Coinbase'
+        self.cb_ws_book_at=0; self.cb_ws_msg_at=0; self.http_local=threading.local()
         self.reset_signal()
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,
             stakePct=5,test500=True,activePos=None,roundNumber=0,
@@ -1421,7 +1423,7 @@ class PaperEngine:
         self.bootToken=secrets.token_hex(16)
         self.state["botRunning"]=False
         self.save()
-        threading.Thread(target=self.coinbase,daemon=True).start();threading.Thread(target=self.loop,daemon=True).start();threading.Thread(target=self.settlement_loop,daemon=True).start()
+        threading.Thread(target=self.coinbase,daemon=True).start();threading.Thread(target=self.coinbase_rest,args=(float("inf"),),daemon=True).start();threading.Thread(target=self.loop,daemon=True).start();threading.Thread(target=self.settlement_loop,daemon=True).start()
     def save(self):
         try:
             with self.db:self.db.execute('INSERT OR REPLACE INTO state VALUES(1,?)',(json.dumps(self.state,allow_nan=False),))
@@ -1434,25 +1436,26 @@ class PaperEngine:
             try:
                 import websocket
                 ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches','heartbeat'])))
-                with self.lock:self.bids={};self.asks={};self.bookAt=0
+                local_bids={};local_asks={};has_snapshot=False
                 connected_at=time.time()
                 while True:
                     m=json.loads(ws.recv());now=time.time()
-                    if now-connected_at>8 and (now-self.bookAt>5 or now-self.tradeAt>5):
-                        raise RuntimeError('WebSocket sin libro u operaciones vigentes')
+                    self.cb_ws_msg_at=now
                     if m.get('type')=='error':raise RuntimeError(m.get('message','Error Coinbase'))
                     with self.lock:
                         self.coinbaseError=''
-                        if m.get('type')=='snapshot':self.bids={float(p):float(q) for p,q in m['bids']};self.asks={float(p):float(q) for p,q in m['asks']};self.bookAt=now
-                        elif m.get('type')=='l2update':
+                        if m.get('type')=='snapshot':
+                            local_bids={float(p):float(q) for p,q in m['bids']};local_asks={float(p):float(q) for p,q in m['asks']};has_snapshot=True
+                            self.bids=local_bids.copy();self.asks=local_asks.copy();self.bookAt=self.cb_ws_book_at=now
+                        elif m.get('type')=='l2update' and has_snapshot:
                             for side,p,q in m['changes']:
-                                book=self.bids if side=='buy' else self.asks;p=float(p);q=float(q)
+                                book=local_bids if side=='buy' else local_asks;p=float(p);q=float(q)
                                 if q:book[p]=q
                                 else:book.pop(p,None)
-                            self.bookAt=now
+                            self.bids=local_bids.copy();self.asks=local_asks.copy();self.bookAt=self.cb_ws_book_at=now
                         elif m.get('type')=='match':
                             t=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp()
-                            if int(t)//300!=int(now)//300 or t<self.tradeAt:continue
+                            if int(t)//300!=int(now)//300 or t<=self.tradeAt:continue
                             self.btc=float(m['price']);self.tradeAt=t
                             self.trades.append((t,self.btc*float(m['size'])*(1 if m['side']=='sell' else -1)))
                             self.samples.append((t,self.btc))
@@ -1462,13 +1465,13 @@ class PaperEngine:
                         self.candle=dict(sorted(self.candle.items())[-40:])
             except Exception as exc:
                 with self.lock:
-                    self.bookAt=0
+                    self.cb_ws_book_at=0
                     self.coinbaseError='Coinbase: '+str(exc)[:160]
             finally:
                 if ws:
                     try:ws.close()
                     except Exception:pass
-            self.coinbase_rest(30)
+            time.sleep(1)
     def coinbase_rest(self, duration):
         # Respaldo público del mismo exchange; nunca inventar ticks ni timestamps.
         from concurrent.futures import ThreadPoolExecutor
@@ -1476,6 +1479,8 @@ class PaperEngine:
         deadline=time.monotonic()+duration
         with ThreadPoolExecutor(max_workers=2) as pool:
             while time.monotonic()<deadline:
+                if time.time()-self.cb_ws_book_at<2 and time.time()-self.tradeAt<2:
+                    time.sleep(.5);continue
                 try:
                     b=pool.submit(self.get,base+'/book',level=2)
                     t=pool.submit(self.get,base+'/trades',limit=100)
@@ -1484,7 +1489,8 @@ class PaperEngine:
                     asks={float(x[0]):float(x[1]) for x in book['asks']}
                     if not bids or not asks:raise ValueError('Libro vacío')
                     with self.lock:
-                        self.bids=bids; self.asks=asks; self.bookAt=now
+                        if now-self.cb_ws_book_at>=2:
+                            self.bids=bids; self.asks=asks; self.bookAt=now
                         for m in reversed(rows):
                             ts=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp()
                             if not start<=ts<=now+1 or ts<=self.tradeAt:continue
@@ -1498,9 +1504,9 @@ class PaperEngine:
                 except Exception as exc:
                     with self.lock:self.coinbaseError='Coinbase REST: '+str(exc)[:180]
                 time.sleep(1)
-    @staticmethod
-    def get(url,**params):
-        r=requests.get(url,params=params,timeout=5);r.raise_for_status();return r.json()
+    def get(self,url,**params):
+        if not hasattr(self.http_local,"session"):self.http_local.session=requests.Session()
+        r=self.http_local.session.get(url,params=params,timeout=(2,3));r.raise_for_status();return r.json()
     @staticmethod
     def parse(v):return json.loads(v) if isinstance(v,str) else v
     def loop(self):
@@ -1537,7 +1543,7 @@ class PaperEngine:
                 if quotes is not None and current==start:
                     self.quotes=quotes
                     self.polyAt=min(time.time(),*(q['at'] for q in quotes.values()))
-                else:
+                elif current!=start or time.time()-self.polyAt>=5:
                     self.polyAt=0
                     self.intent=None
                 try:
