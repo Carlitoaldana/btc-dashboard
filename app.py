@@ -1396,7 +1396,7 @@ class PaperEngine:
     def __init__(self, feed):
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.ack=None
         self.coinbaseError='Conectando Coinbase'
-        self.cb_ws_book_at=0; self.cb_ws_msg_at=0; self.cb_book_ok_at=0; self.cb_trade_ok_at=0; self.http_local=threading.local()
+        self.cb_spot=0.; self.cb_spot_at=0.; self.cb_ws_trade_at=0.; self.cb_ws_book_at=0; self.cb_ws_msg_at=0; self.cb_book_ok_at=0; self.cb_trade_ok_at=0; self.http_local=threading.local()
         self.reset_signal()
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,
             stakePct=5,test500=True,activePos=None,roundNumber=0,
@@ -1435,7 +1435,7 @@ class PaperEngine:
             # Solo operaciones recibidas en esta ronda.
             try:
                 import websocket
-                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches','heartbeat'])))
+                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches','ticker','heartbeat'])))
                 local_bids={};local_asks={};has_snapshot=False
                 connected_at=time.time()
                 while True:
@@ -1453,8 +1453,12 @@ class PaperEngine:
                                 if q:book[p]=q
                                 else:book.pop(p,None)
                             self.bids=local_bids.copy();self.asks=local_asks.copy();self.bookAt=self.cb_ws_book_at=self.cb_book_ok_at=now
+                        elif m.get('type')=='ticker':
+                            price=float(m['price'])
+                            if price>0:self.cb_spot=price;self.cb_spot_at=now
                         elif m.get('type')=='match':
-                            self.cb_trade_ok_at=now
+                            self.cb_ws_trade_at=self.cb_trade_ok_at=now
+                            self.cb_spot=float(m['price']);self.cb_spot_at=now
                             t=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp()
                             if int(t)//300!=int(now)//300 or t<=self.tradeAt:continue
                             self.btc=float(m['price']);self.tradeAt=t
@@ -1479,7 +1483,15 @@ class PaperEngine:
         def poll(kind):
             while True:
                 try:
-                    if kind=='book':
+                    if kind=='spot':
+                        if time.time()-self.cb_spot_at<1.5:
+                            time.sleep(.25); continue
+                        data=self.get(base+'/ticker')
+                        price=float(data['price'])
+                        if price<=0:raise ValueError('Precio inválido')
+                        with self.lock:
+                            self.cb_spot=price;self.cb_spot_at=time.time()
+                    elif kind=='book':
                         if time.time()-self.cb_ws_book_at<1.5:
                             time.sleep(.25); continue
                         data=self.get(base+'/book',level=2)
@@ -1492,7 +1504,7 @@ class PaperEngine:
                                 self.bids=bids; self.asks=asks; self.bookAt=now
                             self.cb_book_ok_at=now
                     else:
-                        if time.time()-self.cb_trade_ok_at<1.5 and time.time()-self.tradeAt<2:
+                        if time.time()-self.cb_ws_trade_at<1.5 and time.time()-self.tradeAt<2:
                             time.sleep(.25); continue
                         rows=self.get(base+'/trades',limit=100)
                         if not isinstance(rows,list) or not rows: raise ValueError('Operaciones vacías')
@@ -1514,6 +1526,7 @@ class PaperEngine:
                         if time.time()-min(self.cb_book_ok_at,self.cb_trade_ok_at)>=8:
                             self.coinbaseError='Coinbase '+kind+': '+str(exc)[:150]
                 time.sleep(.65)
+        threading.Thread(target=poll,args=('spot',),daemon=True).start()
         threading.Thread(target=poll,args=('book',),daemon=True).start()
         poll('trades')
     def get(self,url,**params):
@@ -1690,8 +1703,6 @@ class PaperEngine:
         if getattr(self,'reference',None)!=float(target):
             self.reset_signal()
             self.reference=float(target)
-        if self.last_sample and self.tradeAt-self.last_sample>4:
-            self.reset_signal()
         if self.tradeAt==self.last_sample:
             if self.signal:
                 self.signal['oracleAge']=now-ts
@@ -2195,9 +2206,8 @@ class PaperEngine:
                 )
             # Referencia visual independiente del oráculo, con hora original del trade.
             spot = None
-            if (int(now_ts)//300*300 <= self.tradeAt <= now_ts + 1
-                    and now_ts-self.tradeAt < 3 and 1000 < self.btc < 10_000_000):
-                spot = self.btc
+            if 0<=now_ts-self.cb_spot_at<8 and 1000<self.cb_spot<10_000_000:
+                spot=self.cb_spot
             feed_alive = bool(f.get('feed_alive'))
             if btc_val is not None:
                 source='Polymarket' if fresh else 'Polymarket · dato atrasado'
