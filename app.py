@@ -1697,6 +1697,7 @@ class PaperEngine:
                 and start<=self.bookAt<=now and now-self.bookAt<5
                 and self.bids and self.asks and len(self.samples)>=3):
             if self.signal: self.signal['ready']=False
+            self.candidate=None
             self.intent=None
             self.entryStatus=self.coinbaseError or f.get('error') or 'Esperando datos vigentes de BTC y del libro'
             return
@@ -1754,15 +1755,9 @@ class PaperEngine:
         # Score mínimo bajado de 70 → 58
         strong=aligned and score>=max(58,threshold)
         eligible=strong and coherent
-        if eligible and side!=self.side:
-            if self.candidate!=side or now-self.since>3:
-                self.candidate,self.since=side,now
-            # Confirmación más rápida (antes 2s giro / 1s normal)
-            elif now-self.since >= (1 if reversing else 0.6):
-                self.side=side
-                self.candidate=None
-        else:
-            self.candidate=None
+        if eligible:
+            self.side=side
+        self.candidate=None
         ready=eligible and self.side==side
         if ready:
             self.supported_at=now
@@ -1771,8 +1766,6 @@ class PaperEngine:
         radar=self.radar_reading(now,strength,ready)
         if ready:
             status=''
-        elif eligible:
-            status='Confirmando giro' if reversing else 'Confirmando dirección'
         elif sign*distance<=.12:
             status='BTC cerca del objetivo o en dirección contraria'
         elif not aligned:
@@ -1948,18 +1941,8 @@ class PaperEngine:
                     return wait('Sin nueva entrada · esperando retroceso y recuperación')
             if start+300-now<max(2.5,friction/max(.15,trend)*(tape[-1][0]-tape[max(0,len(tape)-6)][0])*0.7):
                 return wait('Poco tiempo para recuperar costes al ritmo actual')
-            if self.intent and abs(buy['avg']-self.intent['ref'])>max(noise*3,friction*1.5,1.5):
-                return wait('Cambio brusco de precio · reevaluando')
         margin=room-friction
-        # Intent más corto: confirma con el siguiente tick más rápido
-        if not self.intent or self.intent['direction']!=d or now-self.intent['at']>2.5:
-            self.intent=dict(direction=d,at=now,ref=q['ask'])
-            self.entryStatus='Verificando compra con el siguiente libro'
-            sig['status']=self.entryStatus
-            return
-        if q['at']<=self.intent['at']:
-            return
-        order=self.intent
+        order=dict(direction=d,at=now,ref=q['ask'])
         s['activePos']=dict(direction=d,slug=self.market['slug'],round=start,stopPct=0,
             mode='auto' if auto else 'configured',stopCents=0,entryCents=buy['avg'],
             targetCents='AUTO' if auto else s['takeProfitCents'],
