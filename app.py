@@ -1707,9 +1707,10 @@ class PaperEngine:
         if self.tradeAt==self.last_sample:
             if self.signal:
                 self.signal['oracleAge']=now-ts
-                if self.signal.get('oraclePrice')!=float(o['value']):
+                self.signal['oraclePrice']=float(o['value'])
+                if (float(o['value'])-float(target))*(1 if self.signal.get('direction')=='UP' else -1)<=0:
                     self.signal['ready']=False
-                    self.signal['status']='Esperando nuevo movimiento de BTC'
+                    self.signal['status']='BTC cruzó el objetivo'
             return
         self.last_sample=self.tradeAt
         dist=float(o['value'])-float(target)
@@ -1754,7 +1755,7 @@ class PaperEngine:
                   and sign*distance>.12)
         # Score mínimo bajado de 70 → 58
         strong=aligned and score>=max(58,threshold)
-        eligible=strong and coherent
+        eligible=strong
         if eligible:
             self.side=side
         self.candidate=None
@@ -1891,14 +1892,14 @@ class PaperEngine:
             return wait('Ronda por finalizar')
         if not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5:
             return wait('Esperando libro de la ronda')
+        if d not in self.quotes or ('DOWN' if d=='UP' else 'UP') not in self.quotes:
+            return wait('Esperando libros de la ronda')
         q=self.quotes[d]
         if not 0<=now-self.polyAt<2.5 or not 0<=now-q['at']<2.5:
             return wait('Esperando cotizaciones recientes')
         opposite=self.quotes['DOWN' if d=='UP' else 'UP']
         if q['ask']<=0 or opposite['bid']<=0 or opposite['ask']>=100:
             return wait('Libro incompleto · sin compra')
-        if auto and opposite['bid']-q['ask']>35:
-            return wait('El contrato contrario domina el mercado')
         if abs(q['at']-opposite['at'])>2.5:
             return wait('Libros desincronizados')
         limit=q['ask'] if auto else s['maxEntryPriceCents']
@@ -1919,28 +1920,6 @@ class PaperEngine:
             return wait('Esperando profundidad para vender la posición completa')
         friction=max(0,100*(cost-resale['gross']+resale['fee'])/qty)
         room=100*(qty-cost)/qty
-        if auto:
-            noise,trend,last=self.movement(d)
-            tape=self.tape[d]
-            recent=list(tape)[-6:]
-            # Menos exigente con el tape del contrato
-            if (len(recent)<3 or recent[-1][0]-recent[0][0]<0.6 or recent[-1][0]!=q['at']
-                    or any(b[0]-a[0]>4 for a,b in zip(recent,recent[1:]))):
-                return wait('Leyendo el movimiento del contrato')
-            changes=[b[1]-a[1] for a,b in zip(recent,recent[1:])]
-            # Acepta menos avance y menos margen tras comisiones
-            if (sum(x>0 for x in changes)<1 or last<0 or trend<=.35*sum(map(abs,changes))
-                    or room<=1.2*friction+noise*0.7 or q['ask']-q['bid']>max(trend,0.3)):
-                return wait('Esperando avance con margen tras comisiones')
-            if trend<=friction*0.7+noise*.3:
-                return wait('El avance todavía no cubre el coste de operar')
-            gate=s['reentry'].get(d)
-            if gate:
-                # Reentrada más fácil tras un cierre
-                if gate['price']-gate['low']<gate['pullback']*0.6 or q['bid']<=gate['low']+noise*0.5 or last<=0:
-                    return wait('Sin nueva entrada · esperando retroceso y recuperación')
-            if start+300-now<max(2.5,friction/max(.15,trend)*(tape[-1][0]-tape[max(0,len(tape)-6)][0])*0.7):
-                return wait('Poco tiempo para recuperar costes al ritmo actual')
         margin=room-friction
         order=dict(direction=d,at=now,ref=q['ask'])
         s['activePos']=dict(direction=d,slug=self.market['slug'],round=start,stopPct=0,
