@@ -1394,6 +1394,7 @@ from collections import deque
 class PaperEngine:
     def __init__(self, feed):
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.ack=None
+        self.coinbaseError='Conectando Coinbase'
         self.reset_signal()
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,
             stakePct=5,test500=True,activePos=None,roundNumber=0,
@@ -1432,11 +1433,13 @@ class PaperEngine:
             ws=None
             # Solo operaciones recibidas en esta ronda.
             try:
-                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches'])))
+                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches','heartbeat'])))
                 with self.lock:self.bids={};self.asks={};self.bookAt=0
                 while True:
                     m=json.loads(ws.recv());now=time.time()
+                    if m.get('type')=='error':raise RuntimeError(m.get('message','Error Coinbase'))
                     with self.lock:
+                        self.coinbaseError=''
                         if m.get('type')=='snapshot':self.bids={float(p):float(q) for p,q in m['bids']};self.asks={float(p):float(q) for p,q in m['asks']};self.bookAt=now
                         elif m.get('type')=='l2update':
                             for side,p,q in m['changes']:
@@ -1454,8 +1457,10 @@ class PaperEngine:
                         while self.trades and self.trades[0][0]<now-30:self.trades.popleft()
                         while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
                         self.candle=dict(sorted(self.candle.items())[-40:])
-            except Exception:
-                with self.lock:self.bookAt=0
+            except Exception as exc:
+                with self.lock:
+                    self.bookAt=0
+                    self.coinbaseError='Coinbase: '+str(exc)[:160]
             finally:
                 if ws:
                     try:ws.close()
@@ -1629,7 +1634,7 @@ class PaperEngine:
                 and start<=self.bookAt<=now and now-self.bookAt<5
                 and self.bids and self.asks and len(self.samples)>=3):
             self.reset_signal()
-            self.entryStatus=f.get('error') or 'Esperando datos vigentes de BTC y del libro'
+            self.entryStatus=self.coinbaseError or f.get('error') or 'Esperando datos vigentes de BTC y del libro'
             return
         if getattr(self,'reference',None)!=float(target):
             self.reset_signal()
@@ -1637,10 +1642,11 @@ class PaperEngine:
         if self.last_sample and self.tradeAt-self.last_sample>4:
             self.reset_signal()
         if self.tradeAt==self.last_sample:
-            # Un tick repetido no confirma un giro ni autoriza una compra.
             if self.signal:
-                self.signal['ready']=False
-                self.signal['status']='Esperando otro movimiento de BTC'
+                self.signal['oracleAge']=now-ts
+                if self.signal.get('oraclePrice')!=float(o['value']):
+                    self.signal['ready']=False
+                    self.signal['status']='Esperando nuevo movimiento de BTC'
             return
         self.last_sample=self.tradeAt
         dist=float(o['value'])-float(target)
@@ -2098,15 +2104,17 @@ class PaperEngine:
             return None,f.get('error') or 'Esperando datos vigentes de la ronda'
         sig=self.signal
         if (not sig or now-self.last_sample>=4 or now-self.bookAt>=5
-                or sig.get('reference')!=float(target) or sig.get('oraclePrice')!=float(o['value'])):
+                or sig.get('reference')!=float(target)):
             # Si falta la lectura combinada, informar solo la diferencia oficial.
             dist=float(o['value'])-float(target)
             return dict(direction='UP' if dist>0 else 'DOWN' if dist<0 else None,
                         score=None,status='Solo frente al objetivo',delta=dist,
                         label=f'BTC {dist:+.2f} USD frente al objetivo',
-                        ind=[('Edge',f'${dist:+.2f}',math.tanh(dist/10))]),'Actualizando indicadores · sin compra'
+                        ind=[('Edge',f'${dist:+.2f}',math.tanh(dist/10))]),self.coinbaseError or self.entryStatus or 'Actualizando indicadores · sin compra'
         radar=sig['radar']
-        return dict(**radar,label=sig['label'],ind=sig['ind']),None
+        dist=float(o['value'])-float(target)
+        ind=[('Edge',f'${dist:+.2f}',math.tanh(dist/10)) if x[0]=='Edge' else x for x in sig['ind']]
+        return dict(**radar,label=sig['label'],ind=ind),None
 
     def pressure_up(self):
         if time.time()-self.bookAt>=5 or not self.bids or not self.asks: return None
@@ -2170,7 +2178,7 @@ class PaperEngine:
                 positionFresh=bool(p and books_ok and p['slug']==self.market['slug'])
             )
 @st.cache_resource
-def get_net_engine(version='radar_independiente'):
+def get_net_engine(version='radar_independiente_fix205'):
     return PaperEngine(get_feed())
 engine=get_net_engine()
 payload=engine.snapshot()
