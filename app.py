@@ -816,7 +816,7 @@ HTML_APP = r"""<!DOCTYPE html>
       $('connStatusBanner').innerHTML = checks.map(([name,ok,value]) =>
         '<div>'+name+' · <strong style="color:'+(ok?'#00e5a0':'#ffb830')+'">'+
         (ok ? (value == null ? 'OK' : '$'+Number(value).toFixed(2)) : 'PENDIENTE')+'</strong></div>').join('');
-      $('connHelperText').textContent=ready?'Datos públicos disponibles.':(feedOk && !f.btcFresh ? 'Conexión OK · esperando tick BTC para actualizar la señal.' : 'Esperando datos vigentes.');
+      $('connHelperText').textContent=f.coinbaseError || (ready?'Datos públicos disponibles.':(feedOk && !f.btcFresh ? 'Conexión OK · esperando tick BTC para actualizar la señal.' : 'Esperando datos vigentes.'));
       if(checkRequested && f.ack===checkRequested){
         checkRequested=null;
         showToast($('connHelperText').textContent);
@@ -1428,15 +1428,18 @@ class PaperEngine:
             self.storageError=''
         except Exception as e:self.storageError='Error guardando: '+str(e);self.state['botRunning']=False
     def coinbase(self):
-        import websocket
         while True:
             ws=None
             # Solo operaciones recibidas en esta ronda.
             try:
+                import websocket
                 ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches','heartbeat'])))
                 with self.lock:self.bids={};self.asks={};self.bookAt=0
+                connected_at=time.time()
                 while True:
                     m=json.loads(ws.recv());now=time.time()
+                    if now-connected_at>8 and (now-self.bookAt>5 or now-self.tradeAt>5):
+                        raise RuntimeError('WebSocket sin libro u operaciones vigentes')
                     if m.get('type')=='error':raise RuntimeError(m.get('message','Error Coinbase'))
                     with self.lock:
                         self.coinbaseError=''
@@ -1465,7 +1468,36 @@ class PaperEngine:
                 if ws:
                     try:ws.close()
                     except Exception:pass
-            time.sleep(2)
+            self.coinbase_rest(30)
+    def coinbase_rest(self, duration):
+        # Respaldo público del mismo exchange; nunca inventar ticks ni timestamps.
+        from concurrent.futures import ThreadPoolExecutor
+        base='https://api.exchange.coinbase.com/products/BTC-USD'
+        deadline=time.monotonic()+duration
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            while time.monotonic()<deadline:
+                try:
+                    b=pool.submit(self.get,base+'/book',level=2)
+                    t=pool.submit(self.get,base+'/trades',limit=100)
+                    book=b.result(); rows=t.result(); now=time.time(); start=int(now)//300*300
+                    bids={float(x[0]):float(x[1]) for x in book['bids']}
+                    asks={float(x[0]):float(x[1]) for x in book['asks']}
+                    if not bids or not asks:raise ValueError('Libro vacío')
+                    with self.lock:
+                        self.bids=bids; self.asks=asks; self.bookAt=now
+                        for m in reversed(rows):
+                            ts=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp()
+                            if not start<=ts<=now+1 or ts<=self.tradeAt:continue
+                            self.btc=float(m['price']);self.tradeAt=ts
+                            self.trades.append((ts,self.btc*float(m['size'])*(1 if m['side']=='sell' else -1)))
+                            self.samples.append((ts,self.btc));self.candle[int(ts)//10]=self.btc
+                        while self.trades and self.trades[0][0]<now-30:self.trades.popleft()
+                        while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
+                        self.candle=dict(sorted(self.candle.items())[-40:])
+                        self.coinbaseError='' if now-self.tradeAt<4 else 'Coinbase REST: esperando operaciones recientes'
+                except Exception as exc:
+                    with self.lock:self.coinbaseError='Coinbase REST: '+str(exc)[:180]
+                time.sleep(1)
     @staticmethod
     def get(url,**params):
         r=requests.get(url,params=params,timeout=5);r.raise_for_status();return r.json()
@@ -2167,7 +2199,7 @@ class PaperEngine:
                 purchaseUsd=self.purchase_amount(self.state['tradingCapital'],self.state['stakePct']),
                 botAvailable=self.bot_available(),
                 mark=mark, available=self.available(), spot=spot, goal=self.goal_progress(),
-                booksOk=books_ok, coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),
+                booksOk=books_ok, coinbaseError=self.coinbaseError, coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),
                 bootToken=self.bootToken, pressureUp=self.pressure_up(), ack=self.ack,
                 state=copy.deepcopy(self.state), signal=visible,
                 entryStatus=explanation or self.entryStatus,
@@ -2178,7 +2210,7 @@ class PaperEngine:
                 positionFresh=bool(p and books_ok and p['slug']==self.market['slug'])
             )
 @st.cache_resource
-def get_net_engine(version='radar_independiente_fix205'):
+def get_net_engine(version='radar_independiente_fix206'):
     return PaperEngine(get_feed())
 engine=get_net_engine()
 payload=engine.snapshot()
