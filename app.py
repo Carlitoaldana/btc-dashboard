@@ -1396,7 +1396,7 @@ class PaperEngine:
     def __init__(self, feed):
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.ack=None
         self.coinbaseError='Conectando Coinbase'
-        self.cb_ws_book_at=0; self.cb_ws_msg_at=0; self.http_local=threading.local()
+        self.cb_ws_book_at=0; self.cb_ws_msg_at=0; self.cb_book_ok_at=0; self.cb_trade_ok_at=0; self.http_local=threading.local()
         self.reset_signal()
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,
             stakePct=5,test500=True,activePos=None,roundNumber=0,
@@ -1446,14 +1446,15 @@ class PaperEngine:
                         self.coinbaseError=''
                         if m.get('type')=='snapshot':
                             local_bids={float(p):float(q) for p,q in m['bids']};local_asks={float(p):float(q) for p,q in m['asks']};has_snapshot=True
-                            self.bids=local_bids.copy();self.asks=local_asks.copy();self.bookAt=self.cb_ws_book_at=now
+                            self.bids=local_bids.copy();self.asks=local_asks.copy();self.bookAt=self.cb_ws_book_at=self.cb_book_ok_at=now
                         elif m.get('type')=='l2update' and has_snapshot:
                             for side,p,q in m['changes']:
                                 book=local_bids if side=='buy' else local_asks;p=float(p);q=float(q)
                                 if q:book[p]=q
                                 else:book.pop(p,None)
-                            self.bids=local_bids.copy();self.asks=local_asks.copy();self.bookAt=self.cb_ws_book_at=now
+                            self.bids=local_bids.copy();self.asks=local_asks.copy();self.bookAt=self.cb_ws_book_at=self.cb_book_ok_at=now
                         elif m.get('type')=='match':
+                            self.cb_trade_ok_at=now
                             t=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp()
                             if int(t)//300!=int(now)//300 or t<=self.tradeAt:continue
                             self.btc=float(m['price']);self.tradeAt=t
@@ -1473,37 +1474,48 @@ class PaperEngine:
                     except Exception:pass
             time.sleep(1)
     def coinbase_rest(self, duration):
-        # Respaldo público del mismo exchange; nunca inventar ticks ni timestamps.
-        from concurrent.futures import ThreadPoolExecutor
+        # Independent workers: a slow book request cannot starve trade ingestion.
         base='https://api.exchange.coinbase.com/products/BTC-USD'
-        deadline=time.monotonic()+duration
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            while time.monotonic()<deadline:
-                if time.time()-self.cb_ws_book_at<2 and time.time()-self.tradeAt<2:
-                    time.sleep(.5);continue
+        def poll(kind):
+            while True:
                 try:
-                    b=pool.submit(self.get,base+'/book',level=2)
-                    t=pool.submit(self.get,base+'/trades',limit=100)
-                    book=b.result(); rows=t.result(); now=time.time(); start=int(now)//300*300
-                    bids={float(x[0]):float(x[1]) for x in book['bids']}
-                    asks={float(x[0]):float(x[1]) for x in book['asks']}
-                    if not bids or not asks:raise ValueError('Libro vacío')
+                    if kind=='book':
+                        if time.time()-self.cb_ws_book_at<1.5:
+                            time.sleep(.25); continue
+                        data=self.get(base+'/book',level=2)
+                        bids={float(x[0]):float(x[1]) for x in data['bids']}
+                        asks={float(x[0]):float(x[1]) for x in data['asks']}
+                        if not bids or not asks: raise ValueError('Libro vacío')
+                        with self.lock:
+                            now=time.time()
+                            if now-self.cb_ws_book_at>=1.5:
+                                self.bids=bids; self.asks=asks; self.bookAt=now
+                            self.cb_book_ok_at=now
+                    else:
+                        if time.time()-self.cb_trade_ok_at<1.5 and time.time()-self.tradeAt<2:
+                            time.sleep(.25); continue
+                        rows=self.get(base+'/trades',limit=100)
+                        if not isinstance(rows,list) or not rows: raise ValueError('Operaciones vacías')
+                        with self.lock:
+                            now=time.time(); start=int(now)//300*300
+                            self.cb_trade_ok_at=now
+                            for m in sorted(rows,key=lambda m:m['time']):
+                                ts=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp()
+                                if not start<=ts<=now+1 or ts<=self.tradeAt: continue
+                                self.btc=float(m['price']); self.tradeAt=ts
+                                self.trades.append((ts,self.btc*float(m['size'])*(1 if m['side']=='sell' else -1)))
+                                self.samples.append((ts,self.btc)); self.candle[int(ts)//10]=self.btc
+                            while self.trades and self.trades[0][0]<now-30:self.trades.popleft()
+                            while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
                     with self.lock:
-                        if now-self.cb_ws_book_at>=2:
-                            self.bids=bids; self.asks=asks; self.bookAt=now
-                        for m in reversed(rows):
-                            ts=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp()
-                            if not start<=ts<=now+1 or ts<=self.tradeAt:continue
-                            self.btc=float(m['price']);self.tradeAt=ts
-                            self.trades.append((ts,self.btc*float(m['size'])*(1 if m['side']=='sell' else -1)))
-                            self.samples.append((ts,self.btc));self.candle[int(ts)//10]=self.btc
-                        while self.trades and self.trades[0][0]<now-30:self.trades.popleft()
-                        while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
-                        self.candle=dict(sorted(self.candle.items())[-40:])
-                        self.coinbaseError='' if now-self.tradeAt<4 else 'Coinbase REST: esperando operaciones recientes'
+                        if time.time()-min(self.cb_book_ok_at,self.cb_trade_ok_at)<8:self.coinbaseError=''
                 except Exception as exc:
-                    with self.lock:self.coinbaseError='Coinbase REST: '+str(exc)[:180]
-                time.sleep(1)
+                    with self.lock:
+                        if time.time()-min(self.cb_book_ok_at,self.cb_trade_ok_at)>=8:
+                            self.coinbaseError='Coinbase '+kind+': '+str(exc)[:150]
+                time.sleep(.65)
+        threading.Thread(target=poll,args=('book',),daemon=True).start()
+        poll('trades')
     def get(self,url,**params):
         if not hasattr(self.http_local,"session"):self.http_local.session=requests.Session()
         r=self.http_local.session.get(url,params=params,timeout=(2,3));r.raise_for_status();return r.json()
@@ -1671,7 +1683,8 @@ class PaperEngine:
                 and start<=self.tradeAt<=now+1 and now-self.tradeAt<4
                 and start<=self.bookAt<=now and now-self.bookAt<5
                 and self.bids and self.asks and len(self.samples)>=3):
-            self.reset_signal()
+            if self.signal: self.signal['ready']=False
+            self.intent=None
             self.entryStatus=self.coinbaseError or f.get('error') or 'Esperando datos vigentes de BTC y del libro'
             return
         if getattr(self,'reference',None)!=float(target):
@@ -2141,7 +2154,7 @@ class PaperEngine:
         if not target or not o.get('value') or not start<=ts<start+300 or not -1<=now-ts<18 or f.get('tick_stuck') or not -1<=now-o.get('received_at',0)/1000<5:
             return None,f.get('error') or 'Esperando datos vigentes de la ronda'
         sig=self.signal
-        if (not sig or now-self.last_sample>=4 or now-self.bookAt>=5
+        if (not sig or now-self.last_sample>=15 or now-self.bookAt>=15
                 or sig.get('reference')!=float(target)):
             # Si falta la lectura combinada, informar solo la diferencia oficial.
             dist=float(o['value'])-float(target)
@@ -2152,7 +2165,7 @@ class PaperEngine:
         radar=sig['radar']
         dist=float(o['value'])-float(target)
         ind=[('Edge',f'${dist:+.2f}',math.tanh(dist/10)) if x[0]=='Edge' else x for x in sig['ind']]
-        return dict(**radar,label=sig['label'],ind=ind),None
+        return dict(**radar,label=sig['label'],ind=ind),('Datos en recuperación · sin compra' if now-self.last_sample>=4 or now-self.bookAt>=5 else None)
 
     def pressure_up(self):
         if time.time()-self.bookAt>=5 or not self.bids or not self.asks: return None
@@ -2205,7 +2218,7 @@ class PaperEngine:
                 purchaseUsd=self.purchase_amount(self.state['tradingCapital'],self.state['stakePct']),
                 botAvailable=self.bot_available(),
                 mark=mark, available=self.available(), spot=spot, goal=self.goal_progress(),
-                booksOk=books_ok, coinbaseError=self.coinbaseError, coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),
+                booksOk=books_ok, coinbaseError=self.coinbaseError, coinbaseOk=bool(0<=now_ts-self.cb_book_ok_at<8 and 0<=now_ts-self.cb_trade_ok_at<8),
                 bootToken=self.bootToken, pressureUp=self.pressure_up(), ack=self.ack,
                 state=copy.deepcopy(self.state), signal=visible,
                 entryStatus=explanation or self.entryStatus,
@@ -2216,7 +2229,7 @@ class PaperEngine:
                 positionFresh=bool(p and books_ok and p['slug']==self.market['slug'])
             )
 @st.cache_resource
-def get_net_engine(version='radar_independiente_fix206'):
+def get_net_engine(version='persistent_independent_workers_207'):
     return PaperEngine(get_feed())
 engine=get_net_engine()
 payload=engine.snapshot()
