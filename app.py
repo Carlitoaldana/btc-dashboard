@@ -666,7 +666,7 @@ HTML_APP = r"""<!DOCTYPE html>
         <div class="flex flex-col gap-4">
           <div class="rounded-lg border border-[#1d2730] bg-[#0b1118] p-3 font-mono-tech text-xs text-[#cbd5e1]">
             <div class="text-[#ffb830] font-bold mb-1">CUENTA REAL · NO CONECTADA</div>
-            Gatillo automático por pérdida neta en ambos modos. Con $10 se activa al perder $4 y con $20 al perder $7. Requiere liquidez y el cierre puede superar la pérdida indicada.<br>Solo simulación. El saldo y las órdenes son de prueba. Esta versión no admite claves ni envía órdenes reales.
+            Entrada desde 50¢ inclusive · gatillo al poder vender toda la posición a un promedio de 30¢ o menos. Por debajo de 50¢ de entrada se mantiene el límite en dólares ($4 con $10 y $7 con $20). La salida depende de la liquidez. Tras una pérdida neta se bloquean las compras hasta la próxima ronda.<br>Solo simulación. El saldo y las órdenes son de prueba. Esta versión no admite claves ni envía órdenes reales.
           </div>
           <p id="connHelperText" class="font-mono-tech text-xs text-[#94a3b8]">
             PAPER con feed oficial público. Sin target/BTC vigentes no se permiten compras.
@@ -877,7 +877,7 @@ HTML_APP = r"""<!DOCTYPE html>
       const pnlUsd = mark.net;
       const isWin = pnlUsd >= 0;
       // Actualizar UI
-      document.getElementById('posTag').textContent = `POLYMARKET · ${activePos.direction} @ ${cents(activePos.entryCents)} ($${activePos.stakeUsd.toFixed(2)}) · SL -$${activePos.lossLimitUsd.toFixed(2)}`;
+      document.getElementById('posTag').textContent = `POLYMARKET · ${activePos.direction} @ ${cents(activePos.entryCents)} ($${activePos.stakeUsd.toFixed(2)}) · SL ${activePos.entryCents >= 50 ? "30¢" : "-$"+activePos.lossLimitUsd.toFixed(2)}`;
       document.getElementById('posTag').className = `font-mono-tech text-[11px] font-bold tracking-wider ${activePos.direction === 'UP' ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}`;
       $('stopCentsDisplay').textContent='$'+(activePos.peakNet??pnlUsd).toFixed(2);
       document.getElementById('entryCentsDisplay').textContent = `${cents(activePos.entryCents)}`;
@@ -1877,6 +1877,9 @@ class PaperEngine:
                 sig['status']='NO COMPRAR · '+msg
         if s['activePos'] or self.storageError or not s['botRunning']:
             return wait(self.storageError or 'Entradas pausadas')
+        slug=f'btc-updown-5m-{start}'
+        if any(row.get('ronda')==slug and row.get('net',0)<0 for row in s['history']):
+            return wait('Pérdida en esta ronda · esperando la siguiente')
         if s['test500'] and len(s['history'])+len(s['pendingPositions'])>=500:
             return wait('Prueba de 500 · esperando liquidaciones')
         if not s['test500'] and self.goal_progress()['reached']:
@@ -1953,6 +1956,11 @@ class PaperEngine:
         amount=x*D('.40') if x<=10 else (1+x*D('.30') if x<20 else x*D('.35'))
         return float(max(D('.01'),amount.quantize(D('.01'),rounding=ROUND_HALF_UP)))
 
+    def stop_hit(self,p,sale):
+        if p['entryCents']>=50:
+            return sale['avg']<=30
+        return self.proceeds(p,sale)<=-self.loss_limit(p)
+
     def handle_exit(self,p,now):
         q=self.quotes[p['direction']]
         if not 0<=now-q['at']<5 or q['at']<p['opened']:
@@ -1973,7 +1981,7 @@ class PaperEngine:
         p['currentCents']=cur
         peak=p.get('peakNet')
         p['peakNet']=max(net,peak if peak is not None else net)
-        if net<=-self.loss_limit(p):
+        if self.stop_hit(p,sale):
             # Simulación inmediata con el mismo libro que disparó la protección.
             if not manual:
                 sig=self.signal or {}
@@ -2056,7 +2064,7 @@ class PaperEngine:
             if not fill or fill['qty']!=p['contracts']:
                 raise ValueError('Venta incompleta')
             if reason=='SL':
-                if self.proceeds(p,fill)>-self.loss_limit(p):
+                if not self.stop_hit(p,fill):
                     raise ValueError('Gatillo de pérdida no alcanzado')
             elif self.proceeds(p,fill)<=0:
                 raise ValueError('La venta no deja beneficio neto')
@@ -2068,7 +2076,7 @@ class PaperEngine:
         order=p.get('sell') if fill else None
         demora_ms = round((time.time()-order['at'])*1000) if order and order.get('at') else None
         s['history'].insert(0,dict(hora=p['openTime'],fecha=self.clock('%Y-%m-%d'),cierre=self.clock('%H:%M:%S'),
-            ronda=p['slug'],motivo=reason,stop=f"-${self.loss_limit(p):.2f}",
+            ronda=p['slug'],motivo=reason,stop="30¢" if p["entryCents"]>=50 else f"-${self.loss_limit(p):.2f}",
             objetivo=p['targetCents'],senal=p['direction'],entry=p['entryCents'],exit=price,net=net,
             resultado='GANADA' if net>0 else ('PERDIDA' if net<0 else 'EMPATE'),inversion=p['stakeUsd'],pnl=f"{net:+.2f} USD",
             bruto=gross,tarifa=p['rate'],comisionCompra=p['buyFee'],comisionVenta=sellfee,comisiones=fees,
