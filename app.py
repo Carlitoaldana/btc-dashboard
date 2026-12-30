@@ -924,8 +924,8 @@ def run_app():
         st.divider()
         auth_ok = st.session_state.auth.available()
         st.markdown(
-            f"**API Key:** "
-            f"{'<span class=\"status-ok\">conectada</span>' if auth_ok else '<span class=\"status-err\">no configurada</span>'}",
+            "**API Key:** " +
+            ('<span class="status-ok">conectada</span>' if auth_ok else '<span class="status-err">no configurada</span>'),
             unsafe_allow_html=True
         )
         if not auth_ok:
