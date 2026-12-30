@@ -821,11 +821,12 @@ HTML_APP = r"""<!DOCTYPE html>
         ['Libros UP y DOWN', f.booksOk],
         ['Libro y operaciones Coinbase', f.coinbaseOk]
       ];
-      const ready = checks.every(row=>row[1]);
+      const ready = validTarget && feedOk && f.btcFresh && f.booksOk;
       $('connStatusBanner').innerHTML = checks.map(([name,ok,value]) =>
         '<div>'+name+' · <strong style="color:'+(ok?'#00e5a0':'#ffb830')+'">'+
         (ok ? (value == null ? 'OK' : '$'+Number(value).toFixed(2)) : 'PENDIENTE')+'</strong></div>').join('');
-      $('connHelperText').textContent=ready?'Datos públicos disponibles.':(feedOk && !f.btcFresh ? 'Conexión OK · esperando tick BTC para actualizar la señal.' : 'Esperando datos vigentes.');
+      $('connHelperText').textContent=ready?(f.coinbaseOk?'Datos públicos disponibles.':'Polymarket disponible · Coinbase pendiente (opcional).'):(feedOk && !f.btcFresh ? 'Conexión OK · esperando tick BTC para actualizar la señal.' : 'Esperando datos vigentes.');
+      if(!f.coinbaseOk && f.coinbaseError) $('connHelperText').textContent += ' · Coinbase: '+f.coinbaseError;
       if(checkRequested && f.ack===checkRequested){
         checkRequested=null;
         showToast($('connHelperText').textContent);
@@ -1418,7 +1419,7 @@ class OfficialFeed:
 def get_feed():
     return OfficialFeed()
 @st.cache_resource
-def get_net_component(version='87_proteccion_btc'):
+def get_net_component(version='90_coinbase_diagnostico'):
     folder=pathlib.Path(tempfile.mkdtemp(prefix='jc_edge_'))
     (folder/'index.html').write_text(HTML_APP,encoding='utf-8')
     return components.declare_component('jc_edge_net',path=str(folder))
@@ -1427,7 +1428,7 @@ from zoneinfo import ZoneInfo
 from collections import deque
 class PaperEngine:
     def __init__(self, feed):
-        self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.ack=None
+        self.cbError='Conectando'; self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.ack=None
         self.reset_signal()
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,
             stakePct=5,test500=True,activePos=None,roundNumber=0,
@@ -1467,15 +1468,24 @@ class PaperEngine:
             self.storageError=''
         except Exception as e:self.storageError='Error guardando: '+str(e);self.state['botRunning']=False
     def coinbase(self):
-        import websocket
+        try:
+            import websocket
+            if not hasattr(websocket, 'create_connection'):
+                raise ImportError('Instalar websocket-client, no websocket')
+        except Exception as e:
+            with self.lock:self.cbError=str(e)
+            return
         while True:
             ws=None
             # Solo operaciones recibidas en esta ronda.
             try:
-                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches'])))
+                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches','heartbeat'])))
                 with self.lock:self.bids={};self.asks={};self.bookAt=0
                 while True:
                     m=json.loads(ws.recv());now=time.time()
+                    if m.get('type')=='error':raise RuntimeError(m.get('message','Error Coinbase'))
+                    if m.get('type')=='subscriptions':
+                        with self.lock:self.cbError=''
                     with self.lock:
                         if m.get('type')=='snapshot':self.bids={float(p):float(q) for p,q in m['bids']};self.asks={float(p):float(q) for p,q in m['asks']};self.bookAt=now
                         elif m.get('type')=='l2update':
@@ -1494,8 +1504,8 @@ class PaperEngine:
                         while self.trades and self.trades[0][0]<now-30:self.trades.popleft()
                         while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
                         self.candle=dict(sorted(self.candle.items())[-40:])
-            except Exception:
-                with self.lock:self.bookAt=0
+            except Exception as e:
+                with self.lock:self.bookAt=0;self.cbError=type(e).__name__+': '+str(e)
             finally:
                 if ws:
                     try:ws.close()
@@ -1666,13 +1676,28 @@ class PaperEngine:
         left=start+300-now
         if not (f.get('start')==start and target and o.get('value') and
                 start<=ts<start+300 and -1<=now-ts<min(18,left/2) and
-                -1<=now-o.get('received_at',0)/1000<5 and not f.get('tick_stuck')
-                and start<=self.tradeAt<=now+1 and now-self.tradeAt<4
-                and start<=self.bookAt<=now and now-self.bookAt<5
-                and self.bids and self.asks and len(self.samples)>=3):
+                -1<=now-o.get('received_at',0)/1000<5 and not f.get('tick_stuck')):
             self.reset_signal()
-            self.entryStatus=f.get('error') or 'Esperando datos vigentes de BTC y del libro'
+            self.entryStatus=f.get('error') or 'Esperando BTC oficial vigente'
             return
+        cb_ok=(start<=self.tradeAt<=now+1 and now-self.tradeAt<4
+               and start<=self.bookAt<=now and now-self.bookAt<5
+               and self.bids and self.asks and len(self.samples)>=3
+               and len({int(t) for t,v in self.samples if t>=max(start,now-25)})>=3)
+        if not cb_ok:
+            # Modo degradado explícito: dirección frente al target oficial.
+            self.reset_signal()
+            dist=float(o['value'])-float(target)
+            side='UP' if dist>0 else 'DOWN' if dist<0 else None
+            radar=dict(direction=side,score=None,status='Solo Polymarket · frente al target')
+            self.signal=dict(direction=side,score=None,ready=bool(side),status=radar['status'],
+                radar=radar,reference=float(target),oraclePrice=float(o['value']),oracleAge=now-ts,
+                confirmed=False,label=radar['status'],fallback=True,
+                ind=[('Edge',f'${dist:+.2f}',math.tanh(dist/10))])
+            self.entryStatus=radar['status']
+            return
+        if self.signal and self.signal.get('fallback'):
+            self.reset_signal()
         if getattr(self,'reference',None)!=float(target):
             self.reset_signal()
             self.reference=float(target)
@@ -1853,10 +1878,18 @@ class PaperEngine:
             self.entryStatus=msg
         if s['activePos'] or self.storageError or not s['botRunning']:
             return wait(self.storageError or 'Entradas pausadas')
-        if d not in ('UP','DOWN') or now-self.last_sample>=4 or now-self.bookAt>=5:
+        if d not in ('UP','DOWN') or (not sig.get('fallback') and (now-self.last_sample>=4 or now-self.bookAt>=5)):
             return wait('Esperando señal vigente')
         if not start<=now<start+300 or not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5:
             return wait('Esperando libro de la ronda')
+        f=self.feed.snapshot()
+        o=f.get('oracle') or {}
+        if (f.get('start')!=start or f.get('tick_stuck') or not f.get('target')
+                or not -1<=now-o.get('received_at',0)/1000<5
+                or not start<=o.get('timestamp',0)/1000<start+300
+                or not -1<=now-o.get('timestamp',0)/1000<min(18,(start+300-now)/2)
+                or sig.get('oraclePrice')!=o.get('value') or sig.get('reference')!=f.get('target')):
+            return wait('Esperando señal oficial actualizada')
         q=self.quotes.get(d)
         if not q or not 0<=now-q['at']<5 or not 0<q['ask']<100:
             return wait('Esperando cotización válida')
@@ -2140,7 +2173,7 @@ class PaperEngine:
         if not target or not o.get('value') or not start<=ts<start+300 or not -1<=now-ts<18 or f.get('tick_stuck') or not -1<=now-o.get('received_at',0)/1000<5:
             return None,f.get('error') or 'Esperando datos vigentes de la ronda'
         sig=self.signal
-        if (not sig or now-self.last_sample>=4 or now-self.bookAt>=5
+        if (not sig or (not sig.get('fallback') and (now-self.last_sample>=4 or now-self.bookAt>=5))
                 or sig.get('reference')!=float(target) or sig.get('oraclePrice')!=float(o['value'])):
             # Si falta la lectura combinada, informar solo la diferencia oficial.
             dist=float(o['value'])-float(target)
@@ -2202,7 +2235,7 @@ class PaperEngine:
                 purchaseUsd=self.purchase_amount(self.state['tradingCapital'],self.state['stakePct']),
                 botAvailable=self.bot_available(),
                 mark=mark, available=self.available(), spot=spot, goal=self.goal_progress(),
-                booksOk=books_ok, coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),
+                booksOk=books_ok, coinbaseError=self.cbError, coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),
                 bootToken=self.bootToken, pressureUp=self.pressure_up(), ack=self.ack,
                 state=copy.deepcopy(self.state), signal=visible,
                 entryStatus=explanation or self.entryStatus,
@@ -2213,7 +2246,7 @@ class PaperEngine:
                 positionFresh=bool(p and books_ok and p['slug']==self.market['slug'])
             )
 @st.cache_resource
-def get_net_engine(version='87_proteccion_btc'):
+def get_net_engine(version='90_coinbase_diagnostico'):
     return PaperEngine(get_feed())
 engine=get_net_engine()
 payload=engine.snapshot()
