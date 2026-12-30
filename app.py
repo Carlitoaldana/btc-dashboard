@@ -1382,7 +1382,7 @@ class OfficialFeed:
 def get_feed():
     return OfficialFeed()
 @st.cache_resource
-def get_net_component(version='polymarket_211'):
+def get_net_component(version='polymarket_212'):
     folder=pathlib.Path(tempfile.mkdtemp(prefix='jc_edge_'))
     (folder/'index.html').write_text(HTML_APP,encoding='utf-8')
     return components.declare_component('jc_edge_net',path=str(folder))
@@ -1569,6 +1569,7 @@ class PaperEngine:
                                 self.rollover(current)
                                 if q['at']>=self.quotes.get(d,{}).get('at',0):
                                     self.quotes[d]=q
+                                self.observe_books(time.time())
                                 self.protect_position(start,d,q,time.time())
                     except Exception as exc:
                         # Una respuesta fallida no cancela la protección del otro lado.
@@ -1942,7 +1943,43 @@ class PaperEngine:
         if not sale:
             p['decision']='Esperando liquidez para cerrar la posición'
             return False
-        return self.execute_stop(p,now,q,sale)
+        if self.execute_stop(p,now,q,sale):
+            return True
+        return self.protect_profit(p,now,q,sale)
+
+    def protect_profit(self,p,now,q,sale):
+        # Medir la ganancia neta realmente disponible para vender todo el contrato.
+        if p.get('mode')=='configured' or (p.get('sell') or {}).get('reason')=='MANUAL':
+            return False
+        net=self.proceeds(p,sale)
+        peak=p.get('peakNet') or 0.
+        if peak<=0 or net<=0:
+            return False
+        noise,trend,last=self.movement(p['direction'])
+        spread=max(0.,q['ask']-q['bid'])
+        jitter=max(.1,spread,noise)
+        if net>=peak or 'peakNoise' not in p:
+            p['peakNoise']=jitter
+        base=min(jitter,p['peakNoise'])
+        peak_c=100*peak/p['contracts']
+        draw=100*(peak-net)/p['contracts']
+        # En ganancias pequeñas se tolera el ruido. Conforme crece el beneficio
+        # respecto a la inversión, proteger una parte mayor del máximo.
+        relative=peak/max(.01,p['stakeUsd'])
+        fraction=.35-.20*min(1.,relative/.25)
+        noise_margin=2*base
+        if relative>=.10:
+            noise_margin=min(noise_margin,.20*peak_c)
+        tolerance=max(noise_margin,fraction*peak_c)
+        if draw<tolerance or (relative<.10 and last>0):
+            return False
+        sig=self.signal or {}
+        p['decision']='Protección de ganancias'
+        p['sell']=dict(reason='TRAIL',at=now,ref=sale['avg'],peakNet=peak,
+                       estNet=net,sigDir=sig.get('direction'),sigScore=sig.get('score'),
+                       volC=noise,velC=trend,noise=tolerance,givebackC=draw)
+        self.finish_sale(p,now,q,sale)
+        return True
 
     def execute_stop(self,p,now,q,sale):
         net=self.proceeds(p,sale)
@@ -1978,7 +2015,7 @@ class PaperEngine:
         p['currentCents']=cur
         peak=p.get('peakNet')
         p['peakNet']=max(net,peak if peak is not None else net)
-        if self.execute_stop(p,now,q,sale):
+        if self.execute_stop(p,now,q,sale) or self.protect_profit(p,now,q,sale):
             return
         if configured and not manual:
             sale=self.fill(q['bids'],p['rate'],quantity=p['contracts'],limit=p['targetCents'])
@@ -1996,14 +2033,7 @@ class PaperEngine:
             noise,trend,last=self.movement(direction)
             left=p['round']+300-now
             spread=max(0,q['ask']-q['bid'])
-            # Retroceso desde la mayor ganancia neta realizable.
             draw=100*(p['peakNet']-net)/p['contracts']
-            peak_c=max(0.,100*p['peakNet']/p['contracts'])
-            jitter=max(.1,spread,noise)
-            if net>0 and (peak is None or net>=peak or 'peakNoise' not in p):
-                p['peakNoise']=jitter
-            base=min(jitter,p.get('peakNoise',jitter))
-            tolerance=max(2*base,.35*peak_c)
             advancing=trend>0 and last>=0
             reason=None
             if net<=0:
@@ -2014,8 +2044,6 @@ class PaperEngine:
                 reason='TIME'
             elif 100-cur<=max(.1,min(2,2*spread),min(3,noise*.6)):
                 reason='ROOM'
-            elif draw>=tolerance and last<=0:
-                reason='TRAIL'
             else:
                 p['decision']='Mantener · el precio sigue subiendo' if advancing else 'Mantener · observando el precio'
             # Exigir que la causa siga vigente al simular el siguiente libro.
@@ -2024,15 +2052,11 @@ class PaperEngine:
                     p.pop('sell')
                     self.save()
                 return
-            p['decision']={'TP':'Objetivo configurado alcanzado','TIME':'Fin de ronda próximo','ROOM':'Precio próximo al máximo',
-                           'TRAIL':'Protección de ganancias'}[reason]
+            p['decision']={'TP':'Objetivo configurado alcanzado','TIME':'Fin de ronda próximo','ROOM':'Precio próximo al máximo'}[reason]
             if not order:
                 p['sell']=dict(reason=reason,at=now,ref=cur,peakNet=p['peakNet'],estNet=net,
                                sigDir=sig.get('direction'),sigScore=sig.get('score'),
-                               volC=noise,velC=trend,noise=tolerance,givebackC=draw)
-                if reason=='TRAIL':
-                    self.finish_sale(p,now,q,sale)
-                    return
+                               volC=noise,velC=trend,noise=None,givebackC=draw)
                 self.save()
                 return
             order['reason']=reason
@@ -2240,7 +2264,7 @@ class PaperEngine:
                 positionFresh=position_fresh
             )
 @st.cache_resource
-def get_net_engine(version='polymarket_211'):
+def get_net_engine(version='polymarket_212'):
     return PaperEngine(get_feed())
 engine=get_net_engine()
 payload=engine.snapshot()
