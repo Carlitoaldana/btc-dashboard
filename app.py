@@ -1058,7 +1058,7 @@ HTML_APP = r"""<!DOCTYPE html>
       const cents=Math.round(Math.round(cap*100)*Math.round(pct*100)/10000);
       $('purchasePreview').textContent=cap>0 && cents>0?'$'+(cents/100).toFixed(2)+' por compra':'Revisa el importe';
       const sl=Number($('cfgStopLoss').value);
-      $('stopPreview').textContent=Number.isInteger(sl)&&sl>=1&&sl<=99&&cents>0?'Límite de pérdida: -$'+(cents*sl/10000).toFixed(2)+' netos':'Revisa el porcentaje';
+      $('stopPreview').textContent=Number.isInteger(sl)&&sl>=1&&sl<=99&&cents>0?'Activación del stop: -$'+(cents*sl/10000).toFixed(2)+' netos':'Revisa el porcentaje';
     }
     function saveConfig(){
       const stakePct=Number($('cfgStakePct').value);
@@ -1419,7 +1419,7 @@ class OfficialFeed:
 def get_feed():
     return OfficialFeed()
 @st.cache_resource
-def get_net_component(version='93_coinbase'):
+def get_net_component(version='94_control'):
     folder=pathlib.Path(tempfile.mkdtemp(prefix='jc_edge_'))
     (folder/'index.html').write_text(HTML_APP,encoding='utf-8')
     return components.declare_component('jc_edge_net',path=str(folder))
@@ -1950,8 +1950,12 @@ class PaperEngine:
             return wait('Esperando profundidad para vender la posición completa')
         friction=max(0,100*(cost-resale['gross']+resale['fee'])/qty)
         room=100*(qty-cost)/qty
-        # Conservar únicamente una comprobación económica: que el beneficio
-        # máximo posible supere el coste estimado de entrar y salir ahora.
+        # Usar el mismo cálculo de comisiones y profundidad que al cerrar.
+        immediate=self.proceeds(dict(principal=buy['gross'],buyFee=buy['fee']),resale)
+        stop_usd=round(cost*s['stopLossPct']/100,6)
+        if immediate<=-stop_usd:
+            return wait(f'Salida inmediata: -${-immediate:.2f} · stop ${stop_usd:.2f} · esperando mejor precio')
+        indicators={key:round(value,6) for key,_,value in sig.get('ind',[])}
         if auto and room<=friction:
             return wait('Margen insuficiente después de comisiones')
         margin=room-friction
@@ -1964,6 +1968,8 @@ class PaperEngine:
             stakeUsd=cost,contracts=qty,currentCents=q['bid'],openTime=datetime.datetime.fromtimestamp(now,ZoneInfo('America/New_York')).strftime('%H:%M:%S'),
             rate=rate,buyFee=buy['fee'],principal=buy['gross'],signalScore=sig['score'],
             ref=order['ref'],delayMs=round(1000*(now-order['at'])),opened=now,limit=limit,
+            netAtEntry=immediate,stopUsd=stop_usd,entryBid=resale['avg'],
+            entryIndicators=indicators,entryBookAgeMs=round(1000*(now-q['at'])),
             budget=budget,entryReason='SEÑAL CONFIRMADA',edgeMeta=round(margin,3),
             peakNet=None,decision='Evaluando impulso',targetBTC=sig.get('reference'),
             btcAtEntry=sig.get('oraclePrice'),lagAtEntry=sig['oracleAge'],entryCostCents=round(friction,4))
@@ -2176,7 +2182,10 @@ class PaperEngine:
             fuerzaAlCierre=order.get('sigScore') if order else None,
             modo=p.get('mode'),motivoEntrada=p.get('entryReason'),targetBTC=p.get('targetBTC'),
             btcEntrada=p.get('btcAtEntry'),retrasoBTC=p.get('lagAtEntry'),costeEntradaSalidaCentavos=p.get('entryCostCents'),
-            edgeEntrada=p.get('edgeMeta'),
+            edgeEntrada=p.get('edgeMeta'),netoSalidaInmediata=p.get('netAtEntry'),
+            stopUSD=p.get('stopUsd'),ventaMediaAlEntrar=p.get('entryBid'),
+            edadLibroEntradaMs=p.get('entryBookAgeMs'),
+            indicadoresEntrada=p.get('entryIndicators'),
             volatilidadMark=order.get('volC') if order else None,
             velocidadMark=order.get('velC') if order else None,
             ruidoTolerado=order.get('noise') if order else None,
@@ -2329,7 +2338,7 @@ class PaperEngine:
                 positionFresh=bool(p and books_ok and p['slug']==self.market['slug'])
             )
 @st.cache_resource
-def get_net_engine(version='93_coinbase'):
+def get_net_engine(version='94_control'):
     return PaperEngine(get_feed())
 engine=get_net_engine()
 payload=engine.snapshot()
