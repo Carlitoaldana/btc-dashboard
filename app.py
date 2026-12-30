@@ -825,7 +825,7 @@ HTML_APP = r"""<!DOCTYPE html>
       $('connStatusBanner').innerHTML = checks.map(([name,ok,value]) =>
         '<div>'+name+' · <strong style="color:'+(ok?'#00e5a0':'#ffb830')+'">'+
         (ok ? (value == null ? 'OK' : '$'+Number(value).toFixed(2)) : 'PENDIENTE')+'</strong></div>').join('');
-      $('connHelperText').textContent=ready?'Datos públicos disponibles.':(feedOk && !f.btcFresh ? 'Conexión OK · esperando tick BTC para actualizar la señal.' : 'Esperando datos vigentes.');
+      $('connHelperText').textContent=f.fallback?'Respaldo Polymarket activo · CVD no disponible':ready?'Datos públicos disponibles.':(feedOk && !f.btcFresh ? 'Conexión OK · esperando tick BTC para actualizar la señal.' : 'Esperando datos vigentes.');
       if(checkRequested && f.ack===checkRequested){
         checkRequested=null;
         showToast($('connHelperText').textContent);
@@ -865,7 +865,7 @@ HTML_APP = r"""<!DOCTYPE html>
       }
       if(activePos){if(f.positionFresh && f.mark)updateActivePosition(f.mark);else{resetPositionUI();$('posDistanceText').textContent='Esperando precio de venta';$('openPnlCardVal').textContent='--';$('openPnlCardSub').textContent='Sin cotización vigente';$('posTag').textContent='POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE';$('livePriceDisplay').textContent='--¢';}}else{resetPositionUI();$('posTag').textContent='SIN POSICIÓN · ESCANEANDO';$('openPnlCardVal').textContent='$0.00';$('openPnlCardSub').textContent='Sin posición abierta';$('livePriceDisplay').textContent='--¢';}
       $('entryDecision').textContent=activePos?'Posición '+activePos.direction+' · '+(activePos.decision||'Abierta'):
-        !botRunning?'Compras pausadas':f.entryStatus||'Analizando entrada';
+        !botRunning?'Compras pausadas':(f.fallback?'Polymarket · ':'')+(f.entryStatus||'Analizando entrada');
       if(f.notice&&f.notice!==window.lastNotice){window.lastNotice=f.notice;showToast(f.notice);}
     }
     // =========================================================
@@ -1418,7 +1418,7 @@ class OfficialFeed:
 def get_feed():
     return OfficialFeed()
 @st.cache_resource
-def get_net_component(version='91_proteccion95'):
+def get_net_component(version='92_respaldo'):
     folder=pathlib.Path(tempfile.mkdtemp(prefix='jc_edge_'))
     (folder/'index.html').write_text(HTML_APP,encoding='utf-8')
     return components.declare_component('jc_edge_net',path=str(folder))
@@ -1427,6 +1427,7 @@ from zoneinfo import ZoneInfo
 from collections import deque
 class PaperEngine:
     def __init__(self, feed):
+        self.poly_ticks=deque(maxlen=60)
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.ack=None
         self.reset_signal()
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,
@@ -1474,15 +1475,17 @@ class PaperEngine:
             self.storageError=''
         except Exception as e:self.storageError='Error guardando: '+str(e);self.state['botRunning']=False
     def coinbase(self):
-        import websocket
         while True:
             ws=None
             # Solo operaciones recibidas en esta ronda.
             try:
+                import websocket
                 ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches'])))
                 with self.lock:self.bids={};self.asks={};self.bookAt=0
                 while True:
                     m=json.loads(ws.recv());now=time.time()
+                    if m.get('type')=='error':
+                        raise ConnectionError('Suscripción Coinbase rechazada')
                     with self.lock:
                         if m.get('type')=='snapshot':self.bids={float(p):float(q) for p,q in m['bids']};self.asks={float(p):float(q) for p,q in m['asks']};self.bookAt=now
                         elif m.get('type')=='l2update':
@@ -1567,6 +1570,7 @@ class PaperEngine:
             self.polyAt=0
             self.error='Esperando datos de la nueva ronda'
             s.update(roundNumber=start,entriesThisRound=0,reentry={})
+            self.poly_ticks=deque(maxlen=60)
             for tape in self.tape.values():tape.clear()
             self.reset_signal()
             self.quotes={}
@@ -1666,6 +1670,48 @@ class PaperEngine:
                 self.handle_exit(p,now,f)
         if not p:
             self.try_entry(start,now)
+    def poly_signal(self,start,now,ts,price,target):
+        # El libro de contratos aporta dirección y profundidad, no volumen de BTC.
+        quotes=[self.quotes.get(side) for side in ('UP','DOWN')]
+        if not (self.market and self.market['slug']==f'btc-updown-5m-{start}'
+                and 0<=now-self.polyAt<5 and all(q and start<=q['at']<=now
+                and now-q['at']<5 and 0<q['bid']<=q['ask']<100
+                and q['bids'] and q['asks'] for q in quotes)):
+            self.reset_signal()
+            self.entryStatus='Respaldo · esperando libros UP y DOWN vigentes'
+            return
+        tick=(ts,price,*(q['at'] for q in quotes))
+        if self.signal and self.last_oracle==tick:
+            self.signal['oracleAge']=now-ts
+            return
+        self.last_sample=min(q['at'] for q in quotes)
+        self.last_oracle=tick
+        series=[v for t,v in self.poly_ticks if max(start,ts-25)<=t<=ts]
+        steps=sorted(abs(b-a) for a,b in zip(series,series[1:]))
+        scale=max(1.,steps[len(steps)//2]) if steps else 1.
+        delta=price-series[max(0,len(series)-9)] if series else 0.
+        mom=math.tanh(delta/(3*scale))
+        dist=price-target
+        distance=math.tanh(dist/(scale*math.sqrt(max(1,(start+300-now)/5))))
+        def imbalance(q):
+            bid,ask=(sum(float(row['size']) for row in q[k][:8]) for k in ('bids','asks'))
+            return (bid-ask)/max(1e-9,bid+ask)
+        up,down=quotes
+        obi=(imbalance(up)-imbalance(down))/2
+        book=(up['bid']+up['ask']-down['bid']-down['ask'])/200
+        strength=.40*distance+.35*book+.15*mom+.10*obi
+        score=min(99,round(50+50*abs(strength)))
+        ready=score>=58
+        self.side=('UP' if strength>0 else 'DOWN') if ready else None
+        radar=self.radar_reading(now,strength,ready)
+        self.signal=dict(direction=self.side,score=score if ready else None,ready=ready,
+            status='' if ready else f'Sin compra · fuerza {score}/100 · mínimo 58',
+            radar=radar,reference=target,oraclePrice=price,oracleAge=now-ts,
+            confirmed=ready,source='Polymarket',pressure=round(50+50*obi),
+            label='Respaldo Polymarket · '+radar['status'],
+            ind=[('Obi',f'{obi:+.2f}',obi),('Mom',f'${delta:+.1f}',mom),
+                 ('Edge',f'${dist:+.2f}',distance),('Str',f'{strength:+.2f}',strength)])
+
     def update_signal(self,start,now,f):
         s=self.state
         o=f.get('oracle') or {}
@@ -1674,16 +1720,26 @@ class PaperEngine:
         left=start+300-now
         if not (f.get('start')==start and target and o.get('value') and
                 start<=ts<start+300 and -1<=now-ts<18 and
-                -1<=now-o.get('received_at',0)/1000<5 and not f.get('tick_stuck')
-                and start<=self.tradeAt<=now+1 and now-self.tradeAt<4
-                and start<=self.bookAt<=now and now-self.bookAt<5
-                and self.bids and self.asks and len(self.samples)>=3):
+                -1<=now-o.get('received_at',0)/1000<5 and not f.get('tick_stuck')):
             self.reset_signal()
-            self.entryStatus=f.get('error') or 'Esperando datos vigentes de BTC y del libro'
+            self.entryStatus=f.get('error') or 'Esperando BTC oficial vigente'
             return
         if getattr(self,'reference',None)!=float(target):
             self.reset_signal()
+            self.poly_ticks.clear()
             self.reference=float(target)
+        if not self.poly_ticks or ts>self.poly_ticks[-1][0]:
+            self.poly_ticks.append((ts,float(o['value'])))
+        recent={int(t) for t,_ in self.samples if t>=max(start,now-25)}
+        primary=bool(start<=self.tradeAt<=now+1 and now-self.tradeAt<4
+                     and start<=self.bookAt<=now and now-self.bookAt<5
+                     and self.bids and self.asks and len(recent)>=3)
+        source='Coinbase' if primary else 'Polymarket'
+        if getattr(self,'signal_source',None)!=source:
+            self.reset_signal()
+            self.signal_source=source
+        if not primary:
+            return self.poly_signal(start,now,ts,float(o['value']),float(target))
         if self.last_sample and self.tradeAt-self.last_sample>4:
             self.reset_signal()
         oracle_tick=(ts,float(o['value']))
@@ -1729,7 +1785,7 @@ class PaperEngine:
         self.signal=dict(direction=self.side,score=score if ready else None,ready=ready,
             status=status if ready else 'Sin compra · '+status,radar=radar,
             reference=float(target),oraclePrice=float(o['value']),oracleAge=now-ts,confirmed=bool(strong and self.side==side),
-            label=radar['status'],
+            source='Coinbase',label='Coinbase · '+radar['status'],
             ind=[('Obi',f'{obi:+.2f}',obi),('Cvd',f'{cvd:+.2f}',cvd),
                  ('Mom',f'${delta:+.1f}',momentum),('Edge',f'${dist:+.2f}',distance),
                  ('Str',f'{strength:+.2f}',strength)])
@@ -1879,7 +1935,7 @@ class PaperEngine:
             stakeUsd=cost,contracts=qty,currentCents=q['bid'],openTime=datetime.datetime.fromtimestamp(now,ZoneInfo('America/New_York')).strftime('%H:%M:%S'),
             rate=rate,buyFee=buy['fee'],principal=buy['gross'],signalScore=sig['score'],
             ref=order['ref'],delayMs=round(1000*(now-order['at'])),opened=now,limit=limit,
-            budget=budget,entryReason='SEÑAL CONFIRMADA',edgeMeta=round(margin,3),
+            budget=budget,entryReason='SEÑAL CONFIRMADA · '+sig.get('source','Coinbase'),edgeMeta=round(margin,3),
             peakNet=None,decision='Evaluando impulso',targetBTC=sig.get('reference'),
             btcAtEntry=sig.get('oraclePrice'),lagAtEntry=sig['oracleAge'],entryCostCents=round(friction,4))
         s['activePos']['stopCents']=self.stop_price(s['activePos'])
@@ -2170,14 +2226,14 @@ class PaperEngine:
         if not target or not o.get('value') or not start<=ts<start+300 or not -1<=now-ts<18 or f.get('tick_stuck') or not -1<=now-o.get('received_at',0)/1000<5:
             return None,f.get('error') or 'Esperando datos vigentes de la ronda'
         sig=self.signal
-        if (not sig or now-self.last_sample>=4 or now-self.bookAt>=5
+        if (not sig or (now-self.last_sample>=5 if sig.get('source')=='Polymarket' else now-self.last_sample>=4 or now-self.bookAt>=5)
                 or sig.get('reference')!=float(target) or sig.get('oraclePrice')!=float(o['value'])):
             # Si falta la lectura combinada, informar solo la diferencia oficial.
             dist=float(o['value'])-float(target)
             return dict(direction='UP' if dist>0 else 'DOWN' if dist<0 else None,
                         score=None,status='Solo frente al objetivo',delta=dist,
                         label=f'BTC {dist:+.2f} USD frente al objetivo',
-                        ind=[('Edge',f'${dist:+.2f}',math.tanh(dist/10))]),'Actualizando indicadores · sin compra'
+                        ind=[('Edge',f'${dist:+.2f}',math.tanh(dist/10))]),self.entryStatus if not sig else 'Actualizando indicadores · sin compra'
         radar=sig['radar']
         return dict(**radar,label=sig['label'],ind=sig['ind']),None
 
@@ -2233,7 +2289,8 @@ class PaperEngine:
                 botAvailable=self.bot_available(),
                 mark=mark, available=self.available(), spot=spot, goal=self.goal_progress(),
                 booksOk=books_ok, coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),
-                bootToken=self.bootToken, pressureUp=self.pressure_up(), ack=self.ack,
+                bootToken=self.bootToken, fallback=bool(self.signal and self.signal.get('source')=='Polymarket'),
+                pressureUp=(self.signal['pressure'] if visible and self.signal and self.signal.get('source')=='Polymarket' else self.pressure_up()), ack=self.ack,
                 state=copy.deepcopy(self.state), signal=visible,
                 entryStatus=('Stop Loss · esperando la próxima ronda' if self.state.get('stoppedRound')==int(now_ts)//300*300 else explanation or self.entryStatus),
                 error=motor_error, storageError=self.storageError, notice=self.notice,
@@ -2243,7 +2300,7 @@ class PaperEngine:
                 positionFresh=bool(p and books_ok and p['slug']==self.market['slug'])
             )
 @st.cache_resource
-def get_net_engine(version='91_proteccion95'):
+def get_net_engine(version='92_respaldo'):
     return PaperEngine(get_feed())
 engine=get_net_engine()
 payload=engine.snapshot()
