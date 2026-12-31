@@ -2442,17 +2442,6 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 </article>
 </div>
-<article class="panel" style="margin-top:12px">
-<h2>FIBO 15 · Lectura de la ronda</h2>
-<div class="body" style="font-size:13px;line-height:1.6;overflow-wrap:anywhere">
-<div id="fibHeadline" style="font-weight:800;font-size:16px">Esperando datos</div>
-<div id="fibVotes" style="display:flex;flex-wrap:wrap;gap:6px;margin:9px 0"></div>
-<div id="fibSummary"></div>
-<div id="fibHistory" style="color:#eac67c"></div>
-<details style="margin-top:6px"><summary style="cursor:pointer">Fibonacci y datos técnicos</summary>
-<div id="fibDetails" style="white-space:pre-line"></div>
-<small>Fuerza y giro son índices, no probabilidades. SKIP omite la entrada actual y sigue evaluando. El historial cuenta la primera señal de cada ronda resuelta, haya compra o no.</small>
-</details></div></article>
 <article class="panel performance">
 <h2>Performance</h2>
 <div class="body metrics">
@@ -3053,30 +3042,7 @@ function updateRadarPosition(snapshot,net,netAtTarget){
   return close;
 }
 let settingsSignature='';
-function paintFibo(b,active){
- const f=x=>Number.isFinite(x)?x.toFixed(2):'—';
- const pct=x=>Math.round(x*100)+'%';
- const headline=$('#fibHeadline');
- headline.style.color=!active?'#f4c571':active==='UP'?'#44e1ab':'#ff8595';
- headline.textContent=b?[(active||'SKIP'),b.reason||'', 'Fuerza '+b.score+'/100','Giro '+b.flip+'/100'+(b.flip>=65?' alto':b.flip>=45?' medio':' bajo')].filter(Boolean).join('  ·  '):'Esperando datos de la ronda';
- const votes=$('#fibVotes');
- votes.replaceChildren();
- if(b)for(const [k,x] of Object.entries(b.votes)){
-    const tag=document.createElement('span');
-    tag.style.cssText='background:#091628;border:1px solid #243e59;border-radius:7px;padding:4px 8px;color:'+(x>0?'#55dfb6':x<0?'#ff8797':'#afc2da');
-    tag.textContent=k+' '+(x>0?'↑ +':x<0?'↓ ':'· ')+x;
-    votes.append(tag);
- }
- $('#fibSummary').textContent=b?('BTC vs. objetivo '+(b.gap>0?'+':'')+f(b.gap)+' USD · '+(b.buy==null?'Sin flujo reciente':'Coinbase · compras '+pct(b.buy)+' / ventas '+pct(1-b.buy))+(b.qty==null?'':' · Presupuesto '+money(b.budget)+' ≈ '+b.qty+' contratos')):'';
- $('#fibHistory').textContent=b&&b.lean?'Historial FIBO · '+b.lean+' · fuerza '+b.band+' · '+b.bucket+' min restantes · '+(b.n?b.wins+'/'+b.n+' aciertos ('+pct(b.wins/b.n)+')'+(b.n<30?' · muestra pequeña':''):'sin cierres comparables'):'';
- $('#fibDetails').textContent=b?[
- b.venue+' · Mínimo '+f(b.low)+' · Máximo '+f(b.high)+' · Soporte '+f(b.support)+' · Resistencia '+f(b.resistance),
- 'EMA 3 / 8 · '+f(b.fast)+' / '+f(b.slow)+' · VWAP '+f(b.vwap)+' · RSI '+f(b.rsi)+' (Δ '+f(b.slope)+') · Volumen relativo '+f(b.volume)+'×',
- Object.entries(b.fib).sort((a,c)=>Number(a[0])-Number(c[0])).map(([k,x])=>k+'% → '+f(x)).join('  ·  ')||'Fibonacci pendiente de extremos en velas distintas'
- ].join('\n'):'';
-}
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
-paintFibo(fresh?s.brain:null,active);
 const entryStatus=!(s.execution_mode==='practice')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
 setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#signalValidity'),s.signal_ready?'CONFIRMADA':'EN REVISIÓN');setText($('#activeSignal'),active||(fresh&&s.brain?'SKIP':'ESPERANDO'));setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='practice');
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
@@ -3127,7 +3093,6 @@ function tick(){
   setText($('#roundClock'),remaining+' / 15:00');
   setText($('#chartRoundClock'),remaining);
   if(current?.updated&&(now-Date.parse(current.updated)>15000||sec===0)){
-    paintFibo(null,null);
     setText($('#marketLabel'),' · DATOS ATRASADOS');
     setText($('#activeSignal'),'ESPERANDO');
     $('#radar').classList.add('paused');
