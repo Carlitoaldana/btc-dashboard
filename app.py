@@ -352,7 +352,7 @@ HTML_APP = r"""<!DOCTYPE html>
               JC 5M EDGE
             </h1>
             <p class="font-mono-tech text-[10px] sm:text-xs tracking-[0.18em] text-[#cbd5e1] mt-1">
-              AUTOMATED 5M POLYMARKET BTC · WS 98
+              AUTOMATED 5M POLYMARKET BTC · WS 100
             </p>
           </div>
         </div>
@@ -418,7 +418,7 @@ HTML_APP = r"""<!DOCTYPE html>
           </div>
 
           <div class="hud-panel p-4 flex flex-col justify-center">
-            <div class="hud-title mb-1">BTC SPOT EN VIVO</div>
+            <div class="hud-title mb-1">BTC · POLYMARKET</div>
             <div id="btcLivePrice" class="font-mono-tech text-2xl sm:text-3xl font-extrabold text-[#f1f5f9] leading-none tracking-wider">--</div>
             <div id="btcTargetSub" class="font-mono-tech text-[10px] text-[#00e5a0] mt-1">--</div>
           </div>
@@ -548,14 +548,14 @@ HTML_APP = r"""<!DOCTYPE html>
         <div class="grid grid-cols-2 lg:grid-cols-5 gap-2.5 font-mono-tech text-xs">
           <!-- 1. OBI -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>OBI (5%)</span><span id="indObiVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>OBI (25%)</span><span id="indObiVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indObiBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 62%;"></div>
             </div>
           </div>
           <!-- 2. CVD -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>CVD 30s (30%)</span><span id="indCvdVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>CVD 30s (32,14%)</span><span id="indCvdVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indCvdBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 68%;"></div>
             </div>
@@ -569,14 +569,14 @@ HTML_APP = r"""<!DOCTYPE html>
           </div>
           <!-- 4. Lag Polymarket -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>DISTANCIA AL TARGET (35%)</span><span id="indLagVal" class="text-[#ffb830] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>TARGET (0%)</span><span id="indLagVal" class="text-[#ffb830] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indLagBar" class="h-full bg-[#ffb830] transition-all duration-300" style="width: 70%;"></div>
             </div>
           </div>
           <!-- 5. EMA 5/9 -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730] col-span-2 lg:col-span-1">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>EMA 5/9 (5%)</span><span id="indEmaVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>EMA 5/9 (17,86%)</span><span id="indEmaVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indEmaBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 75%;"></div>
             </div>
@@ -908,12 +908,11 @@ HTML_APP = r"""<!DOCTYPE html>
       }
       // El spot de referencia jamás se compara con la apertura oficial.
       const useSpot=Number.isFinite(f.spot);
-      const live=useSpot?f.spot:(f.btc!=null?f.btc:null);
-      $('btcLivePrice').textContent=live==null?'ESPERANDO BTC':'$'+live.toFixed(2)+' · '+(useSpot?'Coinbase':'Polymarket');
-      const officialText=f.btcFresh?'Polymarket $'+Number(f.btc).toFixed(2):(f.btc!=null?'Polymarket atrasado':'Esperando Polymarket');
-      const diff=f.btcFresh && f.target ? f.btc-f.target : null;
+      const live=f.btcFresh && Number.isFinite(f.btc)?f.btc:null;
+      $('btcLivePrice').textContent=live==null?(f.btc==null?'ESPERANDO BTC':'BTC ATRASADO'):'$'+live.toFixed(2);
+      const diff=live!=null && f.target ? (Math.round(Number(live.toFixed(2))*100)-Math.round(Number(f.target.toFixed(2))*100))/100 : null;
       $('btcTargetSub').style.color=diff==null?'#ffb830':diff<0?'#ff4d5a':'#00e5a0';
-      $('btcTargetSub').textContent=officialText+' · '+(f.target?'TARGET $'+f.target.toFixed(2):'Esperando apertura')+
+      $('btcTargetSub').textContent=(f.target?'TARGET $'+f.target.toFixed(2):'Esperando apertura')+
         (diff==null?'':(' · '+(diff>=0?'+':'')+diff.toFixed(2)+'$'));
       const checks = [
         ['Apertura (target oficial)', f.target != null, f.target],
@@ -937,7 +936,7 @@ HTML_APP = r"""<!DOCTYPE html>
       if(!activePos)$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');
       applyPressureUI(f.pressureUp);
       if(f.signal){
-        if(f.signal.direction && f.signal.score!=null)applySignalUI(f.signal.direction,f.signal.score);
+        if(f.signal.direction){applySignalUI(f.signal.direction,f.signal.score ?? 0);if(f.signal.score==null)$('signalPercent').textContent='—';}
         else{drawProgressArc(0,'UP');$('signalDir').textContent=f.signal.direction||'ESPERA';$('signalPercent').textContent='--';
         document.documentElement.style.setProperty('--sig-primary','#94a3b8');$('signalPill').style.color='#94a3b8';}
         $('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';}}else{drawProgressArc(0,'UP');$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Ema','Lag']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
@@ -1488,10 +1487,10 @@ class OfficialFeed:
 def get_feed(): return OfficialFeed()
 
 @st.cache_resource
-def get_direct_component_v98():
+def get_direct_component_v100():
     folder=pathlib.Path(tempfile.mkdtemp(prefix='jc_edge_'))
     (folder/'index.html').write_text(HTML_APP,encoding='utf-8')
-    return components.declare_component('jc_edge_direct98',path=str(folder))
+    return components.declare_component('jc_edge_direct100',path=str(folder))
 
 
 
@@ -1576,7 +1575,7 @@ class PaperEngine:
         self.parallel=parallel;self.shadow=None;self.auditError='';self.context={};self.auditKey=None;self.anchor=None;self.regime=None;self.auditRound=None
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
         # Cerebro calmado: suavizado + confirmación de dirección + presión filtrada
-        self.strength_ema=None; self.dir_confirm=0; self.last_candidate=None; self.pressure_ema=None
+        self.radar_dir=None;self.strength_ema=None; self.dir_confirm=0; self.last_candidate=None; self.pressure_ema=None
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=1,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=85,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[])
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/('jc_audit500_34.sqlite3' if parallel else 'jc_audit500_base.sqlite3'),check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
@@ -1640,8 +1639,8 @@ class PaperEngine:
             distSpot=self.btc-f['target'],brecha=self.btc-o['value'],
             edadOraculoMs=1000*now-o['timestamp'],edadSpotMs=(now-self.tradeAt)*1000,
             edadLibroCoinbaseMs=(now-self.bookAt)*1000,
-            aporteOBI=.14*clamp(obi*2),aporteCVD=.18*flow,aporteMom=.14*clamp(mom/28),
-            aporteEMA=.10*clamp((e5-e9)/28),aporteDist=.44*clamp(dist/(12+math.sqrt(remaining)*2.3)),
+            aporteOBI=14/56*clamp(obi*2),aporteCVD=18/56*flow,aporteMom=14/56*clamp(mom/28),
+            aporteEMA=10/56*clamp((e5-e9)/28),aporteDist=0.,
             fuerzaBruta=directional,fuerzaSuavizada=strength,confirmaciones=self.dir_confirm)
         for n in (30,60):
             values=[v for t,v in self.samples if now-n<=t<=now]
@@ -1879,7 +1878,7 @@ No usar datos posteriores a la decisión para predecir la entrada.""")
             self.error='Esperando datos de la nueva ronda'
             s.update(roundNumber=start,entriesThisRound=0,locked=None)
             self.obi_filtered=None;self.obi_at=0
-            self.strength_ema=None;self.dir_confirm=0;self.last_candidate=None
+            self.radar_dir=None;self.strength_ema=None;self.dir_confirm=0;self.last_candidate=None
             changed=True
         if changed:self.save()
     def official_result(self, p):
@@ -1962,7 +1961,7 @@ No usar datos posteriores a la decisión para predecir la entrada.""")
         if not book_ok or not o:
             if self.regime:self.event('INTERRUMPIDA',self.regime,'Datos incompletos',now)
             self.reset_audit()
-            self.strength_ema=None
+            self.radar_dir=None;self.strength_ema=None
             self.dir_confirm=0
             self.last_candidate=None
         if not book_ok:
@@ -2006,14 +2005,8 @@ No usar datos posteriores a la decisión para predecir la entrada.""")
         trend=ema(5)-ema(9)
         dist=o['value']-f['target']
         remaining=max(1,start+300-now)
-        # Pesos más equilibrados → menos nerviosismo (CVD y Mom bajados, OBI/EMA subidos)
-        directional=(
-            0.14*clamp(obi*2.0) +
-            0.18*flow +
-            0.14*clamp(mom/28) +
-            0.10*clamp(trend/28) +
-            0.44*clamp(dist/(12+math.sqrt(remaining)*2.3))
-        )
+        # Conserva la proporción de los cuatro indicadores de movimiento.
+        directional=(14*clamp(obi*2)+18*flow+14*clamp(mom/28)+10*clamp(trend/28))/56
         # Suavizado lento y estable (alpha fijo bajo)
         if self.strength_ema is None:
             self.strength_ema=directional
@@ -2043,22 +2036,24 @@ No usar datos posteriores a la decisión para predecir la entrada.""")
         candidate=direction if btc_fresh else None
         if not candidate or (self.intent and self.intent['direction']!=candidate):
             self.intent=None
-        position=s['activePos']
-        d=position['direction'] if position else candidate
-        s['locked']=d
-        score=(confidence if d==direction else (100-confidence if confidence is not None else None)) if d and btc_fresh else None
-        if position:
-            label=f"POSICIÓN {d}"
-        elif candidate:
+        # La memoria del radar no autoriza entradas durante lecturas neutras.
+        if candidate:
+            self.radar_dir=candidate
+        d=self.radar_dir if btc_fresh else None
+        s['locked']=candidate
+        score=confidence if candidate else None
+        if candidate:
             label=f"{d} · SCORE {score} · ASK {self.quotes[d]['ask']:.1f}¢"
+        elif d:
+            label=f"Última señal {d} · sin nueva entrada"
         else:
-            label="BTC atrasado" if not btc_fresh else "ESPERA · Empate"
+            label="BTC atrasado" if not btc_fresh else "Esperando primera señal"
         self.signal=dict(direction=d,score=score,label=label,ind=[
             ['Obi',f'{50+50*obi:.1f}% BIDS',obi],
             ['Cvd',f'${cvd:.0f}',flow],
             ['Mom',f'{mom:.2f}$ / 18s',clamp(mom/28)],
             ['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/28)],
-            ['Lag',f'{dist:.2f}$',clamp(dist/(12+math.sqrt(remaining)*2.3))]
+            ['Lag',f"{float(format(o['value'],'.2f'))-float(format(f['target'],'.2f')):+.2f}$" if btc_fresh else '--',clamp(dist/(12+math.sqrt(remaining)*2.3)) if btc_fresh else 0]
         ])
         # Compras solo con TWAP vigente (banda natural Chainlink). Feed vivo ≠ tick usable.
         if btc_fresh:
@@ -2386,8 +2381,8 @@ No usar datos posteriores a la decisión para predecir la entrada.""")
             )
 
 @st.cache_resource
-def get_direct_engine_v98():return PaperEngine(get_feed())
-engine=get_direct_engine_v98()
+def get_direct_engine_v100():return PaperEngine(get_feed())
+engine=get_direct_engine_v100()
 payload=engine.snapshot()
 hist=payload['state']['history']
 payload['revision']=engine.bootToken+'-'+str(len(hist))
@@ -2395,7 +2390,7 @@ if st.session_state.get('jc_loaded_history')==payload['revision']:
     payload['state']['history']=None
 if st.session_state.pop('jc_export_pending',False):
     payload['auditZip']=engine.export()
-command=get_direct_component_v98()(feed=payload,key='jc_edge_direct_500',default=0)
+command=get_direct_component_v100()(feed=payload,key='jc_edge_direct_500',default=0)
 if isinstance(command,dict):
     st.session_state['jc_loaded_history']=command.get('revision')
 engine.command(command)
