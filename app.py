@@ -352,7 +352,7 @@ HTML_APP = r"""<!DOCTYPE html>
               JC 5M EDGE
             </h1>
             <p class="font-mono-tech text-[10px] sm:text-xs tracking-[0.18em] text-[#cbd5e1] mt-1">
-              AUTOMATED 5M POLYMARKET BTC · BRAIN V2
+              AUTOMATED 5M POLYMARKET BTC · WS 98
             </p>
           </div>
         </div>
@@ -1488,10 +1488,10 @@ class OfficialFeed:
 def get_feed(): return OfficialFeed()
 
 @st.cache_resource
-def get_net_component():
+def get_direct_component_v98():
     folder=pathlib.Path(tempfile.mkdtemp(prefix='jc_edge_'))
     (folder/'index.html').write_text(HTML_APP,encoding='utf-8')
-    return components.declare_component('jc_edge_net_cb2',path=str(folder))
+    return components.declare_component('jc_edge_direct98',path=str(folder))
 
 
 
@@ -1500,10 +1500,79 @@ import os, copy, math, sqlite3, secrets
 from zoneinfo import ZoneInfo
 from collections import deque
 
+class CoinbaseSocket:
+    """Canal WSS público de Coinbase Exchange. Solo BTC-USD, sin claves."""
+    HOST='ws-feed.exchange.coinbase.com'
+    MAX=16*1024*1024
+
+    def __init__(self):
+        import socket, ssl, base64, hashlib
+        ctx=ssl.create_default_context()
+        raw=socket.create_connection((self.HOST,443),timeout=10)
+        try:
+            self.sock=ctx.wrap_socket(raw,server_hostname=self.HOST)
+            self.stream=self.sock.makefile('rb')
+            key=base64.b64encode(os.urandom(16)).decode('ascii')
+            req=(f'GET / HTTP/1.1\r\nHost: {self.HOST}\r\nUpgrade: websocket\r\n'
+                 f'Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n')
+            self.sock.sendall(req.encode('ascii'))
+            status=self.stream.readline(2048).split()
+            if status[1:2]!=[b'101']:
+                raise ConnectionError('WebSocket HTTP '+(status[1].decode('ascii','ignore') if len(status)>1 else 'sin respuesta'))
+            headers={}
+            for _ in range(80):
+                line=self.stream.readline(8192)
+                if line==b'\r\n':break
+                name,value=line.split(b':',1)
+                headers[name.lower()]=value.strip()
+            else:raise ConnectionError('Cabecera WSS incompleta')
+            accept=base64.b64encode(hashlib.sha1((key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode('ascii')).digest())
+            if (headers.get(b'sec-websocket-accept')!=accept or headers.get(b'upgrade',b'').lower()!=b'websocket'
+                or b'upgrade' not in headers.get(b'connection',b'').lower()):
+                raise ConnectionError('Handshake WSS inválido')
+        except Exception:
+            self.close();raw.close();raise
+
+    def close(self):
+        try:
+            if hasattr(self,'stream'):self.stream.close()
+        finally:
+            if hasattr(self,'sock'):self.sock.close()
+
+    def send(self,data,opcode=1):
+        if isinstance(data,str):data=data.encode()
+        n=len(data)
+        if n>65535:raise ValueError('Mensaje saliente demasiado grande')
+        header=bytes([128|opcode,128|n]) if n<126 else bytes([128|opcode,254])+n.to_bytes(2,'big')
+        mask=os.urandom(4)
+        self.sock.sendall(header+mask+bytes(x^mask[i%4] for i,x in enumerate(data)))
+
+    def read(self,n):
+        data=self.stream.read(n)
+        if len(data)!=n:raise ConnectionError('Conexión cerrada por Coinbase')
+        return data
+
+    def recv(self):
+        msg=bytearray();started=False
+        while True:
+            a,b=self.read(2);op=a&15;n=b&127
+            if a&112 or b&128:raise ValueError('Trama no admitida')
+            if n==126:n=int.from_bytes(self.read(2),'big')
+            elif n==127:n=int.from_bytes(self.read(8),'big')
+            if n+len(msg)>self.MAX:raise ValueError('Mensaje WSS demasiado grande')
+            if op>=8 and (n>125 or not a&128):raise ValueError('Control WSS inválido')
+            data=self.read(n)
+            if op==8:raise ConnectionError('Coinbase cerró el canal')
+            if op==9:self.send(data,10);continue
+            if op==10:continue
+            if op!=(0 if started else 1):raise ValueError('Secuencia de tramas inválida')
+            started=True;msg.extend(data)
+            if a&128:return msg.decode('utf-8')
+
 class PaperEngine:
     def __init__(self, feed, parallel=False):
-        self.cb_ids={};self.cb_cleaned=self.ws_book=self.ws_trade=0;self.cb_dirty=False
-        self.cb_http_error=self.cb_ws_error=self.cb_candles_error=''
+        self.cb_ids={};self.cb_cleaned=0
+        self.cb_ws_error=self.cb_candles_error=''
         self.parallel=parallel;self.shadow=None;self.auditError='';self.context={};self.auditKey=None;self.anchor=None;self.regime=None;self.auditRound=None
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
         # Cerebro calmado: suavizado + confirmación de dirección + presión filtrada
@@ -1673,114 +1742,85 @@ No usar datos posteriores a la decisión para predecir la entrada.""")
         if t>=self.tradeAt:
             self.btc=price;self.tradeAt=t
             self.candle[int(t)//60]=price
-        self.cb_dirty=True
 
     def cb_trim(self,now):
         self.trades=deque(sorted((x for x in self.trades if x[0]>=now-30),key=lambda x:x[0]))
         self.samples=deque(sorted((x for x in self.samples if x[0]>=now-60),key=lambda x:x[0]))
         self.cb_ids={k:t for k,t in self.cb_ids.items() if t>=now-60}
         self.candle=dict(sorted(self.candle.items())[-40:])
-        self.cb_dirty=False
 
-    def cb_http(self):
-        session=requests.Session()
-        url='https://api.exchange.coinbase.com/products/BTC-USD/'
-        def fetch(route,**params):
-            r=session.get(url+route,params=params,timeout=(3,5),headers={'Cache-Control':'no-cache'})
-            r.raise_for_status()
-            return r.json()
-        candles_at=0
-        while True:
-            now=time.time()
-            if len(self.candle)<9 and now>=candles_at:
-                candles_at=now+20
-                try:
-                    rows=fetch('candles',granularity=60)
-                    with self.lock:
-                        for r in rows[:40]:self.candle.setdefault(int(r[0])//60,float(r[4]))
-                    self.cb_candles_error=''
-                except Exception as exc:self.cb_candles_error=str(exc)[:85]
-            if time.time()-min(self.ws_book,self.ws_trade)<3:
-                time.sleep(1)
-                continue
+    def seed_candles(self):
+        # Solo histórico inicial de la versión 97. Nunca se usa como cotización.
+        while len(self.candle)<9:
             try:
-                if time.time()-self.ws_book>=3:
-                    begin=time.time()
-                    book=fetch('book',level=2)
-                    ts=datetime.datetime.fromisoformat(book['time'].replace('Z','+00:00')).timestamp() if book.get('time') else begin
-                    bids,asks=({float(r[0]):float(r[1]) for r in book[k][:50]} for k in ('bids','asks'))
-                    if not bids or not asks or max(bids)>=min(asks) or not -1<=time.time()-ts<5:
-                        raise ValueError('Libro incompleto o atrasado')
-                    with self.lock:
-                        if time.time()-self.ws_book>=3 and ts>self.bookAt:
-                            self.bids,self.asks,self.bookAt=bids,asks,min(ts,time.time())
-                if time.time()-self.ws_trade>=3:
-                    rows=fetch('trades',limit=1000)
-                    now=time.time()
-                    with self.lock:
-                        for r in reversed(rows):self.cb_trade(r,now)
-                        self.cb_trim(now)
-                self.cb_http_error=''
-                time.sleep(1)
-            except Exception as exc:
-                self.cb_http_error=str(exc)[:95]
-                time.sleep(5 if '429' in str(exc) else 2)
+                r=requests.get('https://api.exchange.coinbase.com/products/BTC-USD/candles',params={'granularity':60},timeout=8)
+                r.raise_for_status()
+                rows=r.json()
+                with self.lock:
+                    for row in rows[:40]:self.candle.setdefault(int(row[0])//60,float(row[4]))
+                    self.candle=dict(sorted(self.candle.items())[-40:])
+                self.cb_candles_error=''
+            except Exception as exc:self.cb_candles_error=type(exc).__name__
+            if len(self.candle)<9:time.sleep(15)
+
+    def cb_session(self,ws):
+        ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches'])))
+        started=time.time()
+        while True:
+            m=json.loads(ws.recv());now=time.time();kind=m.get('type')
+            if kind=='error':raise ConnectionError(str(m.get('message','Suscripción rechazada'))[:90])
+            with self.lock:
+                if now-max(self.bookAt,started)>12:raise TimeoutError('Sin libro actualizado')
+                if now-max(self.tradeAt,started)>15:raise TimeoutError('Sin operaciones recientes')
+                if kind=='snapshot':
+                    bids={float(row[0]):float(row[1]) for row in m['bids']}
+                    asks={float(row[0]):float(row[1]) for row in m['asks']}
+                    if not bids or not asks:raise ValueError('Libro vacío')
+                    self.bids=bids;self.asks=asks;self.bookAt=now
+                elif kind=='l2update' and self.bookAt:
+                    ts=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp() if m.get('time') else now
+                    if not -1<=now-ts<5:raise TimeoutError('Libro atrasado')
+                    for side,p,q in m['changes']:
+                        book=self.bids if side=='buy' else self.asks;p=float(p);q=float(q)
+                        if q:book[p]=q
+                        else:book.pop(p,None)
+                    self.bookAt=min(now,ts)
+                elif kind=='match':
+                    self.cb_trade(m,now)
+                if now-self.cb_cleaned>0.5 or (len(self.samples)>1 and self.samples[-1][0]<self.samples[-2][0]):
+                    self.cb_trim(now);self.cb_cleaned=now
+                if self.bookAt and self.tradeAt:self.cb_ws_error=''
 
     def coinbase(self):
-        threading.Thread(target=self.cb_http,daemon=True).start()
-        try:
-            import websocket
-            connect=websocket.create_connection
-        except (ImportError,AttributeError):
-            self.cb_ws_error='Falta websocket-client. Usando REST'
-            return
+        threading.Thread(target=self.seed_candles,daemon=True).start()
+        delay=1
         while True:
-            ws=None
+            ws=None;begin=time.time()
             try:
-                ws=connect('wss://ws-feed.exchange.coinbase.com',timeout=10)
-                ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches'])))
-                bids={};asks={};started=time.time();last_book=started;last_trade=started
-                while True:
-                    m=json.loads(ws.recv());now=time.time();kind=m.get('type')
-                    if kind=='error':raise ValueError(str(m.get('message','Suscripción rechazada'))[:80])
-                    if now-min(last_book,last_trade)>15:raise TimeoutError('Canal de Coinbase sin actualizar')
-                    if kind=='snapshot':
-                        bids={float(r[0]):float(r[1]) for r in m['bids']}
-                        asks={float(r[0]):float(r[1]) for r in m['asks']}
-                    with self.lock:
-                        if kind in ('snapshot','l2update') and bids and asks:
-                            ts=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp() if m.get('time') else now
-                            if not -1<=now-ts<5:raise TimeoutError('Libro WebSocket atrasado')
-                            for side,p,q in m.get('changes',[]):
-                                book=bids if side=='buy' else asks;p=float(p);q=float(q)
-                                if q:book[p]=q
-                                else:book.pop(p,None)
-                            self.bids,self.asks=bids,asks
-                            self.ws_book=self.bookAt=last_book=min(now,ts)
-                        elif kind in ('match','last_match'):
-                            self.cb_trade(m,now)
-                            last_trade=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp()
-                            self.ws_trade=min(now,last_trade)
-                            if self.cb_dirty and len(self.samples)>1 and self.samples[-1][0]<self.samples[-2][0]:
-                                self.cb_trim(now)
-                        if now-self.cb_cleaned>1:
-                            self.cb_trim(now);self.cb_cleaned=now
-                        if now-min(self.ws_book,self.ws_trade)<3:self.cb_ws_error=''
+                ws=CoinbaseSocket()
+                self.cb_session(ws)
             except Exception as exc:
-                self.cb_ws_error=str(exc)[:88]
+                with self.lock:
+                    self.cb_ws_error=(type(exc).__name__+' '+str(exc))[:100]
+                    self.bookAt=self.tradeAt=0
+                    self.bids={};self.asks={};self.samples.clear();self.trades.clear();self.cb_ids.clear()
+                    self.pressure_ema=self.obi_filtered=None
+                    self.intent=None;self.reset_audit()
+                    if self.shadow:self.shadow.reset_audit()
             finally:
                 if ws:
                     try:ws.close()
                     except Exception:pass
-            time.sleep(3)
+            if time.time()-begin>30:delay=1
+            time.sleep(delay);delay=min(delay*2,12)
 
     def cb_status(self,now):
-        if now-self.bookAt>=5 or now-self.tradeAt>=5:
-            missing='libro' if now-self.bookAt>=5 else 'operaciones'
-            return 'Coinbase · esperando '+missing+' · '+(self.cb_http_error or self.cb_ws_error or 'conectando')
+        if self.cb_ws_error:return 'Coinbase · reconectando · '+self.cb_ws_error
+        if now-self.bookAt>=5:return 'Coinbase · esperando libro en directo'
+        if now-self.tradeAt>=5:return 'Coinbase · esperando operaciones en directo'
         if len(self.candle)<9:return f'Coinbase · velas {len(self.candle)}/9 '+self.cb_candles_error
         if len(self.samples)<2 or self.samples[0][0]>=now-10:return 'Coinbase · reuniendo 10 s de muestras'
-        return 'Coinbase · '+('WebSocket' if now-min(self.ws_trade,self.ws_book)<3 else 'respaldo REST')
+        return 'Coinbase · WebSocket directo'
     @staticmethod
     def get(url,**params):
         r=requests.get(url,params=params,timeout=5);r.raise_for_status();return r.json()
@@ -2286,7 +2326,7 @@ No usar datos posteriores a la decisión para predecir la entrada.""")
                         b.command(dict(c,bootToken=b.bootToken))
             self.ack=c.get('id')
     def pressure_up(self):
-        if time.time()-self.bookAt>=5 or not self.bids or not self.asks: return None
+        if time.time()-min(self.bookAt,self.tradeAt)>=5 or not self.bids or not self.asks: return None
         buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10])
         sell=sum(p*self.asks[p] for p in sorted(self.asks)[:10])
         raw=100*buy/(buy+sell) if buy+sell>0 else 50.0
@@ -2314,7 +2354,7 @@ No usar datos posteriores a la decisión para predecir la entrada.""")
             # Referencia visual independiente del oráculo, con hora original del trade.
             spot = None
             if (int(now_ts)//300*300 <= self.tradeAt <= now_ts + 1
-                    and now_ts-self.tradeAt < 3 and 1000 < self.btc < 10_000_000):
+                    and now_ts-self.tradeAt < 5 and 1000 < self.btc < 10_000_000):
                 spot = self.btc
             feed_alive = bool(f.get('feed_alive'))
             if btc_val is not None:
@@ -2346,8 +2386,8 @@ No usar datos posteriores a la decisión para predecir la entrada.""")
             )
 
 @st.cache_resource
-def get_net_engine():return PaperEngine(get_feed())
-engine=get_net_engine()
+def get_direct_engine_v98():return PaperEngine(get_feed())
+engine=get_direct_engine_v98()
 payload=engine.snapshot()
 hist=payload['state']['history']
 payload['revision']=engine.bootToken+'-'+str(len(hist))
@@ -2355,7 +2395,7 @@ if st.session_state.get('jc_loaded_history')==payload['revision']:
     payload['state']['history']=None
 if st.session_state.pop('jc_export_pending',False):
     payload['auditZip']=engine.export()
-command=get_net_component()(feed=payload,key='jc_edge_audit500',default=0)
+command=get_direct_component_v98()(feed=payload,key='jc_edge_direct_500',default=0)
 if isinstance(command,dict):
     st.session_state['jc_loaded_history']=command.get('revision')
 engine.command(command)
