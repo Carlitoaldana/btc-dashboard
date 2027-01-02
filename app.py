@@ -874,7 +874,7 @@ HTML_APP = r"""<!DOCTYPE html>
       $('trialStatus').textContent=(v.test500?roundHistoryData.length+' / 500 cierres':'Fin por meta')+' · Disponible $'+f.available.toFixed(2)+' · '+v.pendingPositions.length+' pendientes';
       $('roundIdBadge').textContent='BTC-5M '+roundLabel(roundNumber);
       // Conexión (feedAlive) ≠ vigencia del precio (btcFresh)
-      const feedOk = f.feedAlive !== false && !f.error;
+      const feedOk = Boolean(f.feedAlive);
       if (feedOk) {
         $('feedLatency').textContent = f.btcFresh ? 'Servidor activo' : 'Servidor activo · BTC sin tick nuevo';
         $('feedDot').style.background = f.btcFresh ? '#00e5a0' : '#ffb830';
@@ -895,11 +895,11 @@ HTML_APP = r"""<!DOCTYPE html>
         ['Apertura (target oficial)', f.target != null, f.target],
         ['Feed Polymarket (conexión)', feedOk, null],
         ['BTC oficial TWAP vigente', f.btcFresh, f.btc],
-        ['Spot de referencia Coinbase', useSpot, f.spot],
+        ['Spot Coinbase (opcional)', useSpot, f.spot],
         ['Libros UP y DOWN', f.booksOk],
-        ['Libro y operaciones Coinbase', f.coinbaseOk]
+        ['Libro Coinbase (opcional)', f.coinbaseOk]
       ];
-      const ready = checks.every(row=>row[1]);
+      const ready = f.target != null && feedOk && f.btcFresh && f.booksOk;
       $('connStatusBanner').innerHTML = checks.map(([name,ok,value]) =>
         '<div>'+name+' · <strong style="color:'+(ok?'#00e5a0':'#ffb830')+'">'+
         (ok ? (value == null ? 'OK' : '$'+Number(value).toFixed(2)) : 'PENDIENTE')+'</strong></div>').join('');
@@ -1480,14 +1480,13 @@ class PaperEngine:
     def __init__(self, feed):
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
         # Cerebro calmado: suavizado + confirmación de dirección + presión filtrada
-        self.dc_state=None; self.pressure_ema=None
-        self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[])
+        self.dc_state=None; self.dc_samples=deque(); self.pressure_ema=None
+        self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=True,entriesThisRound=0,locked=None,pendingPositions=[])
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_paper_dc_regime_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
         if row:self.state.update(json.loads(row[0]))
         self.intent=None
         self.bootToken=secrets.token_hex(16)
-        self.state["botRunning"]=False
         self.save()
         threading.Thread(target=self.coinbase,daemon=True).start();threading.Thread(target=self.loop,daemon=True).start();threading.Thread(target=self.settlement_loop,daemon=True).start()
     def save(self):
@@ -1629,7 +1628,7 @@ class PaperEngine:
         if pos and pos['slug']==self.market['slug']:
             self.handle_exit(pos,now)
         o=f['oracle']
-        if not o or f['start']!=start or now-self.tradeAt>=5:
+        if not o or f['start']!=start:
             self.intent=None
             self.error=f['error'] or 'Esperando precio vigente'
             self.entryStatus=self.error
@@ -1648,6 +1647,12 @@ class PaperEngine:
         )
         # Cerebro independiente: eventos de cambio direccional y eficiencia de trayectoria.
         # No usa OBI, CVD, EMA, momentum fijo ni distancia al target para decidir.
+        if btc_fresh:
+            tick_t=o['timestamp']/1000
+            if not self.dc_samples or tick_t>self.dc_samples[-1][0]:
+                self.dc_samples.append((tick_t,float(o['value'])))
+        while self.dc_samples and self.dc_samples[0][0]<start:
+            self.dc_samples.popleft()
         direction, confidence, metrics = self.dc_signal(start)
         candidate=direction if btc_fresh else None
         if not candidate or (self.intent and self.intent['direction']!=candidate):
@@ -1670,10 +1675,10 @@ class PaperEngine:
     def dc_signal(self,start):
         import statistics
         # Una observación por segundo de mercado; no se cuentan ticks repetidos.
-        buckets={int(t):p for t,p in self.samples if t>=start}
+        buckets={int(t):p for t,p in self.dc_samples if t>=start}
         points=sorted(buckets.items())
         empty=[[k,'--',0] for k in ('Obi','Cvd','Mom','Lag','Ema')]
-        if len(points)<12:return None,None,empty
+        if len(points)<4:return None,None,empty
         if self.dc_state is None:
             t,p=points[0]
             self.dc_state=dict(last=t-1,high=p,low=p,side=None,anchor=p)
