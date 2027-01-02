@@ -731,7 +731,7 @@ HTML_APP = r"""<!DOCTYPE html>
             <div class="text-sm font-semibold text-[#f1f5f9]">Tomar profit (¢)</div>
             <select id="cfgTakeProfit" class="hud-select w-full sm:w-44">
               <option value="65">65¢</option><option value="70">70¢</option>
-              <option value="75">75¢</option><option value="80" selected>80¢</option><option value="85">85¢</option><option value="90">90¢</option>
+              <option value="75">75¢</option><option value="80" selected>80¢</option><option value="85">85¢</option><option value="90">90¢</option><option value="95">95¢</option><option value="0">Desactivado</option>
             </select>
           </div>
 
@@ -981,7 +981,7 @@ HTML_APP = r"""<!DOCTYPE html>
       $('posMaxLoss').textContent='$'+pos.stakeUsd.toFixed(2);
       $('entryCentsDisplay').textContent=cents(pos.entryCents);
       $('stopCentsDisplay').textContent=pos.stopPct>0?cents(pos.stopCents):'OFF';
-      $('targetCentsDisplay').textContent=cents(pos.targetCents);
+      $('targetCentsDisplay').textContent=pos.targetCents>0?cents(pos.targetCents):'OFF';
     }
     function resetPositionUI(){
       $('posTag').textContent='SIN POSICIÓN';
@@ -1021,13 +1021,13 @@ HTML_APP = r"""<!DOCTYPE html>
       document.getElementById('openPnlCardVal').className = `font-mono-tech text-2xl sm:text-3xl font-extrabold leading-none break-words ${isWin ? 'glow-emerald' : 'glow-coral'}`;
       $('openPnlCardSub').textContent=activePos.sell?'Venta '+activePos.sell.reason+' pendiente':'Neto estimado · '+activePos.direction+' · '+cents(cur);
 
-      const ratio = (cur - activePos.stopCents) / Math.max(1, activePos.targetCents - activePos.stopCents);
+      const ratio = (cur - activePos.stopCents) / Math.max(1, (activePos.targetCents>0?activePos.targetCents:100) - activePos.stopCents);
       const leftPct = Math.max(0, Math.min(100, ratio * 100)).toFixed(1);
       const marker = document.getElementById('posMarker');
       marker.style.left = `${leftPct}%`;
       marker.className = `pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 ${isWin ? 'is-winning' : 'is-losing'}`;
 
-      document.getElementById('posDistanceText').innerHTML = `BTC-5M ${roundLabel(activePos.round ?? roundNumber)} · A <span class="text-[#ff4d5a] font-bold">${activePos.stopPct>0?Math.max(0, cur - activePos.stopCents).toFixed(2)+"¢":"OFF"}</span> del stop · A <span class="text-[#00e5a0] font-bold">${Math.max(0, activePos.targetCents - cur).toFixed(2)}¢</span> del objetivo`;
+      document.getElementById('posDistanceText').innerHTML = `BTC-5M ${roundLabel(activePos.round ?? roundNumber)} · A <span class="text-[#ff4d5a] font-bold">${activePos.stopPct>0?Math.max(0, cur - activePos.stopCents).toFixed(2)+"¢":"OFF"}</span> del stop · ${activePos.targetCents>0?`A <span class="text-[#00e5a0] font-bold">${Math.max(0, activePos.targetCents - cur).toFixed(2)}¢</span> del objetivo`:'TP OFF · Hasta vencimiento'}`;
 
     }
     function closeActivePosition(reason){sendCommand('close');}
@@ -1898,7 +1898,7 @@ class PaperEngine:
         elif self.signal is None or d not in ('UP','DOWN'):status='Esperando señal del cerebro'
         elif not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5:status='Esperando cotización vigente'
         elif start+300-now<=2:status='Ronda por finalizar'
-        elif not 0<price<100 or price>s['maxEntryPriceCents'] or price>=s['takeProfitCents']:status='Esperando precio de entrada'
+        elif not 0<price<100 or price>s['maxEntryPriceCents'] or (s['takeProfitCents']>0 and price>=s['takeProfitCents']):status='Esperando precio de entrada'
         elif not 0<stake<=self.available():status='Saldo insuficiente para la apuesta'
         else:
             if self.intent is None:
@@ -1916,7 +1916,7 @@ class PaperEngine:
                 return
             self.intent=None
             rate=self.market['rate']
-            fill=self.fill(q['asks'],rate,budget=stake,limit=min(s['maxEntryPriceCents'],s['takeProfitCents']-.000001))
+            fill=self.fill(q['asks'],rate,budget=stake,limit=min(s['maxEntryPriceCents'],s['takeProfitCents']-.000001) if s['takeProfitCents']>0 else s['maxEntryPriceCents'])
             if not fill or fill['qty']<self.market['minimum']:
                 self.entryStatus='Sin liquidez suficiente o por debajo del mínimo'
                 return
@@ -1940,7 +1940,7 @@ class PaperEngine:
         q=self.quotes[p['direction']];cur=q['bid']
         p['currentCents']=cur
         if not p.get('sell'):
-            reason='TP' if cur>=p['targetCents'] else ('SL' if p['stopPct'] and 0<=cur<=p['stopCents'] else None)
+            reason='TP' if p['targetCents']>0 and cur>=p['targetCents'] else ('SL' if p['stopPct'] and 0<=cur<=p['stopCents'] else None)
             if reason:
                 p['sell']=dict(reason=reason,at=now,ref=cur)
                 self.save()
@@ -1969,7 +1969,7 @@ class PaperEngine:
         order=p.get('sell') if fill else None
         s['history'].insert(0,dict(hora=p['openTime'],fecha=self.clock('%Y-%m-%d'),cierre=self.clock('%H:%M:%S'),
             ronda=p['slug'],motivo=reason,stop=round(p['stopCents'],3) if p['stopPct'] else 'OFF',
-            objetivo=p['targetCents'],senal=p['direction'],entry=p['entryCents'],exit=price,net=net,
+            objetivo=p['targetCents'] if p['targetCents']>0 else 'OFF',senal=p['direction'],entry=p['entryCents'],exit=price,net=net,
             resultado='GANADA' if net>0 else ('PERDIDA' if net<0 else 'EMPATE'),inversion=p['stakeUsd'],pnl=f"{net:+.2f} USD",
             bruto=gross,tarifa=p['rate'],comisionCompra=p['buyFee'],comisionVenta=sellfee,comisiones=fees,
             saldo=s['accountCash'],contratos=p['contracts'],score=p['signalScore'],precioInicial=p['ref'],
@@ -2001,11 +2001,11 @@ class PaperEngine:
                 else:self.notice='Bot pausado · sin posición vigente'
                 self.save()
             elif a=='config' and not s['activePos'] and not s['botRunning']:
-                v=c.get('config',{});bounds=dict(assignedCapital=(1,1e9),metaBalance=(1,1e9),stakePct=(.01,100),maxEntriesPerRound=(1,100),maxEntryPriceCents=(1,99),takeProfitCents=(1,100),stopLossPct=(0,100))
+                v=c.get('config',{});bounds=dict(assignedCapital=(1,1e9),metaBalance=(1,1e9),stakePct=(.01,100),maxEntriesPerRound=(1,100),maxEntryPriceCents=(1,99),takeProfitCents=(0,100),stopLossPct=(0,100))
                 if all(isinstance(v.get(k),(int,float)) and lo<=v[k]<=hi for k,(lo,hi) in bounds.items()):
                     if v['assignedCapital']!=s['assignedCapital'] and (s['history'] or s['pendingPositions']):
                         self.notice='Capital inicial fijo durante la prueba';self.ack=c.get('id');return
-                    if v['maxEntryPriceCents']>=v['takeProfitCents'] or not float(v['maxEntriesPerRound']).is_integer():
+                    if (v['takeProfitCents']>0 and v['maxEntryPriceCents']>=v['takeProfitCents']) or not float(v['maxEntriesPerRound']).is_integer():
                         self.notice='Revisa el límite, el TP y las entradas por ronda';self.ack=c.get('id');return
                     s['test500']=bool(v.get('test500',s['test500']))
                     if v['assignedCapital']!=s['assignedCapital']:s['accountCash']=v['assignedCapital']
