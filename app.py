@@ -407,16 +407,6 @@ HTML_APP = r"""<!DOCTYPE html>
 
         <!-- LEFT METRICS -->
         <div class="lg:col-span-3 flex flex-col gap-3 order-2 lg:order-1">
-          <div class="hud-panel p-4 flex flex-col justify-center">
-            <div class="hud-title mb-1">GANANCIA ABIERTA NETA</div>
-            <div id="openPnlCardVal" class="font-mono-tech text-2xl sm:text-3xl font-extrabold glow-emerald leading-none transition-colors duration-300">
-              $0.00
-            </div>
-            <div id="openPnlCardSub" class="font-mono-tech text-[10px] text-[#94a3b8] mt-1">
-              Esperando señal del cerebro
-            </div>
-          </div>
-
           <div class="hud-panel p-4 flex items-center justify-between gap-2">
             <div class="min-w-0">
               <div class="hud-title mb-1">BTC SPOT EN VIVO</div>
@@ -494,6 +484,64 @@ HTML_APP = r"""<!DOCTYPE html>
               <div id="pressureDownBar" class="pressure-down" style="width: 26%;"></div>
             </div>
           </div>
+          <!-- OPERACIÓN ABIERTA -->
+          <section class="hud-panel w-full p-4 sm:p-5 mt-4">
+            <div class="flex items-center justify-between gap-2 mb-3">
+              <div class="hud-title text-[#f1f5f9]">OPERACIÓN ABIERTA (AUTOMÁTICA)</div>
+              <div id="posRoundTimer" class="font-mono-tech text-sm font-bold text-[#00e5a0] shrink-0">05:00</div>
+            </div>
+            <div class="grid grid-cols-2 gap-2 items-start mb-4 font-mono-tech">
+              <div class="min-w-0">
+                <div id="posTag" class="text-xl sm:text-2xl font-extrabold text-[#94a3b8] leading-tight break-words">SIN POSICIÓN</div>
+                <div id="posContracts" class="text-xs text-[#cbd5e1] mt-1">-- contratos</div>
+                <div id="posInvestment" class="text-[11px] text-[#94a3b8] mt-1">Inversión: --</div>
+              </div>
+              <div class="text-right min-w-0">
+                <div class="hud-title tracking-normal mb-1">GANANCIA NETA</div>
+                <div id="openPnlCardVal" class="font-mono-tech text-2xl sm:text-3xl font-extrabold text-[#94a3b8] leading-none break-words">$0.00</div>
+                <div id="posReturnPct" class="text-xs font-bold mt-1 text-[#94a3b8]">--%</div>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-3 items-end mb-2 font-mono-tech">
+              <div class="text-left">
+                <div class="text-[10px] text-[#ff4d5a] font-bold tracking-wider">STOP</div>
+                <div id="stopCentsDisplay" class="text-base sm:text-xl font-extrabold text-[#ff4d5a]">--¢</div>
+              </div>
+              <div class="text-center">
+                <div class="text-[10px] text-[#94a3b8] font-bold tracking-wider">
+                  ENTRADA <span id="entryCentsDisplay" class="text-[#cbd5e1]">--¢</span>
+                </div>
+                <div id="livePriceDisplay" class="text-base sm:text-xl font-extrabold text-[#cbd5e1] transition-colors duration-300">
+                  --¢
+                </div>
+                <div class="text-[9px] text-[#94a3b8]">PRECIO ACTUAL</div>
+              </div>
+              <div class="text-right">
+                <div class="text-[10px] text-[#ffb830] font-bold tracking-wider">OBJETIVO</div>
+                <div id="targetCentsDisplay" class="text-base sm:text-xl font-extrabold text-[#ffb830]">80¢</div>
+              </div>
+            </div>
+
+            <div class="relative w-full h-3 sm:h-3.5 rounded-full bg-[#13191e] border border-[#243038]">
+              <div class="absolute inset-0 rounded-full bg-gradient-to-r from-[#ff4d5a] via-[#ffb830] to-[#00e5a0]"></div>
+              <div id="posMarker" class="pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 border-white bg-[#1e293b]" style="left: 50%;"></div>
+            </div>
+
+            <div id="posDistanceText" class="mt-2.5 text-center font-mono-tech text-xs text-[#94a3b8]">Sin operación abierta</div>
+            <div class="grid grid-cols-2 gap-2 border-t border-[#243038] mt-3 pt-3 font-mono-tech">
+              <div>
+                <div class="text-[10px] text-[#94a3b8] font-bold">PAGO SI GANA</div>
+                <div id="posPayout" class="text-base font-extrabold text-[#00e5a0]">--</div>
+              </div>
+              <div class="text-right">
+                <div class="text-[10px] text-[#94a3b8] font-bold">PÉRDIDA MÁXIMA</div>
+                <div id="posMaxLoss" class="text-base font-extrabold text-[#ff4d5a]">--</div>
+              </div>
+            </div>
+            <div id="openPnlCardSub" class="font-mono-tech text-[10px] text-[#94a3b8] mt-2">Esperando señal del cerebro</div>
+          </section>
+
         </div>
 
         <!-- RIGHT METRICS -->
@@ -517,15 +565,6 @@ HTML_APP = r"""<!DOCTYPE html>
             <div id="goalProgressRemaining" class="font-mono-tech text-xs text-[#cbd5e1] mt-2">Faltan $300.00</div>
           </div>
 
-          <div class="hud-panel p-4 flex flex-col justify-center">
-            <div class="hud-title mb-1">CONTABILIDAD REALIZADA</div>
-            <div id="accountingSummary" class="font-mono-tech text-xs font-bold text-[#f1f5f9]">
-              0 rondas · <span class="text-[#00e5a0]">0G</span> / <span class="text-[#ff4d5a]">0P</span>
-            </div>
-            <div class="font-mono-tech text-[11px] text-[#cbd5e1] mt-1">
-              Stake: <span id="activeStakeSummary" class="text-[#ffb830] font-bold">5%</span> · Máx <span id="activeMaxEntries" class="text-[#f1f5f9] font-bold">1</span>/ronda
-            </div>
-          </div>
         </div>
       </section>
 
@@ -574,44 +613,6 @@ HTML_APP = r"""<!DOCTYPE html>
               <div id="indEmaBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 75%;"></div>
             </div>
           </div>
-        </div>
-      </section>
-
-      <!-- OPERACIÓN ABIERTA -->
-      <section class="hud-panel p-4 sm:p-5">
-        <div class="flex items-center justify-between mb-3">
-          <div class="hud-title text-[#f1f5f9]">OPERACIÓN ABIERTA (AUTOMÁTICA)</div>
-          <div id="posTag" class="font-mono-tech text-[11px] font-bold text-[#94a3b8] tracking-wider">
-            SIN POSICIÓN · ESCANEANDO
-          </div>
-        </div>
-
-        <div class="grid grid-cols-3 items-end mb-2 font-mono-tech">
-          <div class="text-left">
-            <div class="text-[10px] text-[#ff4d5a] font-bold tracking-wider">STOP</div>
-            <div id="stopCentsDisplay" class="text-base sm:text-xl font-extrabold text-[#ff4d5a]">--¢</div>
-          </div>
-          <div class="text-center">
-            <div class="text-[10px] text-[#94a3b8] font-bold tracking-wider">
-              ENTRADA <span id="entryCentsDisplay" class="text-[#cbd5e1]">--¢</span>
-            </div>
-            <div id="livePriceDisplay" class="text-base sm:text-xl font-extrabold text-[#cbd5e1] transition-colors duration-300">
-              --¢ <span class="text-xs font-bold">($0.00)</span>
-            </div>
-          </div>
-          <div class="text-right">
-            <div class="text-[10px] text-[#ffb830] font-bold tracking-wider">OBJETIVO</div>
-            <div id="targetCentsDisplay" class="text-base sm:text-xl font-extrabold text-[#ffb830]">80¢</div>
-          </div>
-        </div>
-
-        <div class="relative w-full h-3 sm:h-3.5 rounded-full bg-[#13191e] border border-[#243038]">
-          <div class="absolute inset-0 rounded-full bg-gradient-to-r from-[#ff4d5a] via-[#ffb830] to-[#00e5a0]"></div>
-          <div id="posMarker" class="pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 border-white bg-[#1e293b]" style="left: 50%;"></div>
-        </div>
-
-        <div id="posDistanceText" class="mt-2.5 text-center font-mono-tech text-xs text-[#94a3b8]">
-          Cuando exista señal y el precio esté ≤ máx configurado, el bot entra automáticamente.
         </div>
       </section>
 
@@ -879,7 +880,7 @@ HTML_APP = r"""<!DOCTYPE html>
       }
       ({accountCash,assignedCapital,metaBalance,stakePct,maxEntriesPerRound,maxEntryPriceCents,takeProfitCents,stopLossPct,activePos,roundNumber,botRunning}=v);
       if(!initialized || (pendingCommand==null && f.ack && f.ack!==window.settingsAck)){window.settingsAck=f.ack;initialized=true;$('cfgTest').value=v.test500?'500':'goal';for(const [id,value] of Object.entries({cfgCapital:assignedCapital,cfgMeta:metaBalance,cfgStakePct:stakePct,cfgMaxEntries:maxEntriesPerRound,cfgMaxPrice:maxEntryPriceCents,cfgTakeProfit:takeProfitCents,cfgStopLoss:stopLossPct}))$(id).value=value;renderRoundHistory();}
-      $('historyStorageStatus').textContent=f.storageError||'Guardado en servidor';$('statusText').textContent=botRunning?'EN LÍNEA':'PAUSADO';$('accountCashVal').textContent='$'+accountCash.toFixed(2);const goalPct=f.goal.percent;$('goalProgressPct').textContent=goalPct.toFixed(2)+'%';$('goalProgressTarget').textContent='Meta $'+metaBalance.toFixed(2);$('goalProgressBar').style.width=goalPct+'%';$('goalProgressTrack').setAttribute('aria-valuenow',goalPct.toFixed(2));$('goalProgressRemaining').textContent=f.goal.reached?'Meta alcanzada':'Faltan $'+f.goal.remaining.toFixed(2);$('cfgCashDisplay').textContent='$'+f.available.toFixed(2);$('activeStakeSummary').textContent=stakePct+'%';$('activeMaxEntries').textContent=maxEntriesPerRound;
+      $('historyStorageStatus').textContent=f.storageError||'Guardado en servidor';$('statusText').textContent=botRunning?'EN LÍNEA':'PAUSADO';$('accountCashVal').textContent='$'+accountCash.toFixed(2);const goalPct=f.goal.percent;$('goalProgressPct').textContent=goalPct.toFixed(2)+'%';$('goalProgressTarget').textContent='Meta $'+metaBalance.toFixed(2);$('goalProgressBar').style.width=goalPct+'%';$('goalProgressTrack').setAttribute('aria-valuenow',goalPct.toFixed(2));$('goalProgressRemaining').textContent=f.goal.reached?'Meta alcanzada':'Faltan $'+f.goal.remaining.toFixed(2);$('cfgCashDisplay').textContent='$'+f.available.toFixed(2);
       $('trialStatus').textContent=(v.test500?roundHistoryData.length+' / 500 cierres':'Fin por meta')+' · Disponible $'+f.available.toFixed(2)+' · '+v.pendingPositions.length+' pendientes';
       $('roundIdBadge').textContent='BTC-5M '+roundLabel(roundNumber);
       // Conexión (feedAlive) ≠ vigencia del precio (btcFresh)
@@ -927,7 +928,20 @@ HTML_APP = r"""<!DOCTYPE html>
         else{drawProgressArc(0,'UP');$('signalDir').textContent=f.signal.direction||'ESPERA';$('signalPercent').textContent='--';
         document.documentElement.style.setProperty('--sig-primary','#94a3b8');$('signalPill').style.color='#94a3b8';}
         $('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';}}else{drawProgressArc(0,'UP');$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Ema','Lag']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
-      if(activePos){if(f.positionFresh && f.mark)updateActivePosition(f.mark);else{resetPositionUI();$('posDistanceText').textContent='Esperando precio de venta';$('openPnlCardVal').textContent='--';$('openPnlCardSub').textContent='Sin cotización vigente';$('posTag').textContent='POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE';$('livePriceDisplay').textContent='--¢';}}else{resetPositionUI();$('posTag').textContent='SIN POSICIÓN · ESCANEANDO';$('openPnlCardVal').textContent='$0.00';$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');$('livePriceDisplay').textContent='--¢';}
+      if(activePos){
+        if(f.positionFresh && f.mark)updateActivePosition(f.mark);
+        else{
+          resetPositionUI();
+          renderPositionDetails(activePos);
+          $('posDistanceText').textContent='Esperando precio de venta';
+          $('openPnlCardVal').textContent='--';
+          $('openPnlCardSub').textContent='Sin cotización vigente';
+          $('posMarker').style.visibility='hidden';
+        }
+      }else{
+        resetPositionUI();
+        $('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');
+      }
       if(f.notice&&f.notice!==window.lastNotice){window.lastNotice=f.notice;showToast(f.notice);}
     }
     // =========================================================
@@ -942,11 +956,32 @@ HTML_APP = r"""<!DOCTYPE html>
       showToast('Prueba manual deshabilitada: solo cerebro automático');
     }
 
+    function renderPositionDetails(pos){
+      const isUp=pos.direction==='UP';
+      $('posTag').textContent=(isUp?'▲ BTC UP':'▼ BTC DOWN');
+      $('posTag').className='text-xl sm:text-2xl font-extrabold leading-tight break-words '+(isUp?'text-[#00e5a0]':'text-[#ff4d5a]');
+      $('posContracts').textContent=Number(pos.contracts.toFixed(2))+' contratos';
+      $('posInvestment').textContent='Inversión: $'+pos.stakeUsd.toFixed(2);
+      $('posPayout').textContent='$'+pos.contracts.toFixed(2);
+      $('posMaxLoss').textContent='$'+pos.stakeUsd.toFixed(2);
+      $('entryCentsDisplay').textContent=cents(pos.entryCents);
+      $('stopCentsDisplay').textContent=pos.stopPct>0?cents(pos.stopCents):'OFF';
+      $('targetCentsDisplay').textContent=cents(pos.targetCents);
+    }
     function resetPositionUI(){
+      $('posTag').textContent='SIN POSICIÓN';
+      $('posTag').className='text-xl sm:text-2xl font-extrabold text-[#94a3b8] leading-tight break-words';
+      $('posContracts').textContent='-- contratos'; $('posInvestment').textContent='Inversión: --';
+      $('posPayout').textContent='--'; $('posMaxLoss').textContent='--';
+      $('openPnlCardVal').textContent='$0.00';
+      $('openPnlCardVal').className='font-mono-tech text-2xl sm:text-3xl font-extrabold text-[#94a3b8] leading-none break-words';
+      $('posReturnPct').textContent='--%'; $('posReturnPct').style.color='#94a3b8';
       $('entryCentsDisplay').textContent='--¢'; $('stopCentsDisplay').textContent='--¢';
       $('targetCentsDisplay').textContent='--¢'; $('posMarker').style.left='50%';
+      $('posMarker').style.visibility='visible';
       $('posMarker').className='pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 border-white bg-[#1e293b]';
       $('posDistanceText').textContent='Sin operación abierta';
+      $('livePriceDisplay').textContent='--¢';
       $('livePriceDisplay').className='text-base sm:text-xl font-extrabold text-[#cbd5e1]';
     }
     function updateActivePosition(mark) {
@@ -958,18 +993,17 @@ HTML_APP = r"""<!DOCTYPE html>
       const isWin = pnlUsd >= 0;
 
       // Actualizar UI
-      document.getElementById('posTag').textContent = `POLYMARKET · ${activePos.direction} @ ${cents(activePos.entryCents)} ($${activePos.stakeUsd.toFixed(2)})`;
-      document.getElementById('posTag').className = `font-mono-tech text-[11px] font-bold tracking-wider ${activePos.direction === 'UP' ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}`;
-      document.getElementById('stopCentsDisplay').textContent = activePos.stopPct > 0 ? `${activePos.stopCents.toFixed(2)}¢ (${activePos.stopPct}%)` : "OFF";
-      document.getElementById('entryCentsDisplay').textContent = `${cents(activePos.entryCents)}`;
-      document.getElementById('targetCentsDisplay').textContent = `${cents(activePos.targetCents)}`;
+      renderPositionDetails(activePos);
+      $('posMarker').style.visibility='visible';
 
       const pnlStr = `${isWin ? '+' : '-'}$${Math.abs(pnlUsd).toFixed(2)}`;
-      document.getElementById('livePriceDisplay').innerHTML = `${cents(cur)} <span class="text-xs font-bold">(${pnlStr} · ${(100*pnlUsd/activePos.stakeUsd).toFixed(2)}%)</span>`;
+      $('livePriceDisplay').textContent=cents(cur);
+      $('posReturnPct').textContent=(isWin?'+':'')+(100*pnlUsd/activePos.stakeUsd).toFixed(2)+'%';
+      $('posReturnPct').style.color=isWin?'#00e5a0':'#ff4d5a';
       document.getElementById('livePriceDisplay').className = `text-base sm:text-xl font-extrabold ${isWin ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}`;
 
       document.getElementById('openPnlCardVal').textContent = pnlStr;
-      document.getElementById('openPnlCardVal').className = `font-mono-tech text-2xl sm:text-3xl font-extrabold leading-none ${isWin ? 'glow-emerald' : 'glow-coral'}`;
+      document.getElementById('openPnlCardVal').className = `font-mono-tech text-2xl sm:text-3xl font-extrabold leading-none break-words ${isWin ? 'glow-emerald' : 'glow-coral'}`;
       $('openPnlCardSub').textContent=activePos.sell?'Venta '+activePos.sell.reason+' pendiente':'Neto estimado · '+activePos.direction+' · '+cents(cur);
 
       const ratio = (cur - activePos.stopCents) / Math.max(1, activePos.targetCents - activePos.stopCents);
@@ -1002,7 +1036,6 @@ HTML_APP = r"""<!DOCTYPE html>
         ['Comisiones',usd(fees)],['Media por cierre',usd(n?net/n:0)],
         ['Peor racha',worst+' pérdidas'],['Caída máx. al cierre',usd(dd)+' · '+ddPct.toFixed(2)+'%']];
       $('paperStats').innerHTML=metrics.map(([k,v])=>'<div class="rounded-lg bg-[#090d12] p-3"><div class="text-xs text-[#94a3b8]">'+k+'</div><div class="font-mono-tech font-bold text-sm mt-1" style="color:'+(v.startsWith('-')?'#ff6477':'#f1f5f9')+'">'+v+'</div></div>').join('');
-      $('accountingSummary').textContent=n+' operaciones · '+wins+'G / '+loss+'P · '+(n-wins-loss)+' empates';
       $('historyNet').textContent='Antes de comisiones '+usd(net+fees)+' · Neto '+usd(net);
       $('historyNet').style.color=net>=0?'#00e5a0':'#ff4d5a';
     }
@@ -1135,6 +1168,7 @@ HTML_APP = r"""<!DOCTYPE html>
       const mm = String(Math.floor(roundSecondsLeft / 60)).padStart(2, '0');
       const ss = String(roundSecondsLeft % 60).padStart(2, '0');
       document.getElementById('roundTimer').textContent = `${mm}:${ss}`;
+      $('posRoundTimer').textContent=`${mm}:${ss}`;
     }
 
     let toastTimer = null;
