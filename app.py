@@ -548,35 +548,35 @@ HTML_APP = r"""<!DOCTYPE html>
         <div class="grid grid-cols-2 lg:grid-cols-5 gap-2.5 font-mono-tech text-xs">
           <!-- 1. OBI -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>OBI (24,25%)</span><span id="indObiVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>OBI</span><span id="indObiVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indObiBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 62%;"></div>
             </div>
           </div>
           <!-- 2. CVD -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>CVD 30s (31,18%)</span><span id="indCvdVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>CVD 30s</span><span id="indCvdVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indCvdBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 68%;"></div>
             </div>
           </div>
           <!-- 3. Momentum -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>VELOCIDAD (24,25%)</span><span id="indMomVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>VELOCIDAD</span><span id="indMomVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indMomBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 64%;"></div>
             </div>
           </div>
           <!-- 4. Lag Polymarket -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>TARGET (3%)</span><span id="indLagVal" class="text-[#ffb830] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>TARGET / TIEMPO</span><span id="indLagVal" class="text-[#ffb830] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indLagBar" class="h-full bg-[#ffb830] transition-all duration-300" style="width: 70%;"></div>
             </div>
           </div>
           <!-- 5. EMA 5/9 -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730] col-span-2 lg:col-span-1">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>EMA 5/9 (17,32%)</span><span id="indEmaVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>EMA 5/9</span><span id="indEmaVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indEmaBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 75%;"></div>
             </div>
@@ -1625,12 +1625,42 @@ class PaperEngine:
     def prefixed(tag,data):
         return {tag+'_'+k:v for k,v in data.items()}
 
+    def closing_projection(self,now,start,dist,obi,flow,trend):
+        # Muestreo uniforme para no sobreponderar ráfagas de transacciones.
+        buckets={}
+        for t,v in sorted(self.samples):
+            if max(start,now-60)<=t<=now:
+                buckets[int(t//5)]=(t,v)
+        points=list(buckets.values())
+        remaining=max(1,start+300-now)
+        drift=0.; sigma=0.; horizon=0.; agreement=0.
+        if len(points)>=2:
+            dt=max(1.,points[-1][0]-points[0][0])
+            changes=[(b[1]-a[1],b[0]-a[0]) for a,b in zip(points,points[1:]) if b[0]>a[0]]
+            drift=(points[-1][1]-points[0][1])/dt
+            if changes:
+                sigma=math.sqrt(sum(dx*dx for dx,_ in changes)/sum(d for _,d in changes))
+                path=sum(abs(dx) for dx,_ in changes)
+                persistence=abs(points[-1][1]-points[0][1])/path if path else 0.
+                sign=1 if drift>0 else -1 if drift<0 else 0
+                agreement=sum(max(0.,sign*x) for x in (obi,flow,math.tanh(trend/max(1.,sigma*math.sqrt(60)))))/3
+                # Extrapolación limitada a la ventana observada; no prolonga un impulso breve toda la ronda.
+                horizon=min(remaining,dt)*persistence*agreement
+        move=drift*horizon
+        scale=max(1.,sigma*math.sqrt(remaining))
+        z=(dist+move)/scale
+        strength=math.erf(z/math.sqrt(2))
+        factor=strength/(dist+move) if abs(dist+move)>1e-9 else math.sqrt(2/math.pi)/scale
+        return dict(strength=strength,move=move,scale=scale,drift=drift,horizon=horizon,agreement=agreement,
+                    targetContribution=dist*factor,motionContribution=move*factor)
+
     def features(self,now,start,f,o,raw,obi,cvd,flow,mom,e5,e9,dist,directional,strength,confidence,clamp):
         # Ventanas retrospectivas. Volatilidad = desviación de precios en USD.
         def pstdev(values):
             mid=math.fsum(values)/len(values)
             return math.sqrt(math.fsum((x-mid)**2 for x in values)/len(values))
         remaining=max(1,start+300-now)
+        projection=self.closing_projection(now,start,dist,obi,flow,e5-e9)
         data=dict(fuenteCoinbase=self.cb_status(now),ts=now,segundosRonda=now-start,restantes=remaining,score=confidence,
             obi_raw=raw,obi_filtrado=obi,cvd30USD=cvd,flujo30=flow,
             volumen30USD=sum(abs(v) for t,v in self.trades if t>now-30),
@@ -1639,8 +1669,10 @@ class PaperEngine:
             distSpot=self.btc-f['target'],brecha=self.btc-o['value'],
             edadOraculoMs=1000*now-o['timestamp'],edadSpotMs=(now-self.tradeAt)*1000,
             edadLibroCoinbaseMs=(now-self.bookAt)*1000,
-            aporteOBI=.97*14/56*clamp(obi*2),aporteCVD=.97*18/56*flow,aporteMom=.97*14/56*clamp(mom/28),
-            aporteEMA=.97*10/56*clamp((e5-e9)/28),aporteDist=.03*clamp(dist/(12+math.sqrt(remaining)*2.3)),
+            aporteOBI=0.,aporteCVD=0.,aporteMom=projection['motionContribution'],
+            aporteEMA=0.,aporteDist=projection['targetContribution'],
+            desplazamientoProyectadoUSD=projection['move'],incertidumbreUSD=projection['scale'],
+            horizonteImpulso=projection['horizon'],acuerdoFlujo=projection['agreement'],
             fuerzaBruta=directional,fuerzaSuavizada=strength,confirmaciones=self.dir_confirm)
         for n in (30,60):
             values=[v for t,v in self.samples if now-n<=t<=now]
@@ -1722,7 +1754,7 @@ senal_ corresponde a la señal confirmada, decision_ a la intención de compra
 y ejecucion_ al ciclo de compra. ts e instante son segundos Unix UTC.
 Precios de contratos en centavos. BTC y resultados en dólares. VolPrecio es
 desviación poblacional de precios por transacción en la ventana disponible.
-Los aportes suman fuerzaBruta. Positivo favorece UP y negativo DOWN.
+Los aportes suman fuerzaBruta. OBI/CVD/EMA modulan el impulso proyectado, no son aportes aditivos. Score heurístico, no probabilidad calibrada.
 maxBid y minBid son cotizaciones observadas. Los netos de venta requieren
 liquidez para toda la posición y descuentan comisiones. No son ventas reales.
 El último indicador disponible antes del cierre puede preceder al vencimiento.
@@ -2005,8 +2037,10 @@ No usar datos posteriores a la decisión para predecir la entrada.""")
         trend=ema(5)-ema(9)
         dist=o['value']-f['target']
         remaining=max(1,start+300-now)
-        # 97% movimiento (proporciones originales), 3% distancia al target sin veto.
-        directional=.97*(14*clamp(obi*2)+18*flow+14*clamp(mom/28)+10*clamp(trend/28))/56 + .03*clamp(dist/(12+math.sqrt(remaining)*2.3))
+        # Modelo de cierre: distancia oficial + desplazamiento proyectado, en USD.
+        # El flujo valida la persistencia del movimiento; no se suma como dólares.
+        projection=self.closing_projection(now,start,dist,obi,flow,trend)
+        directional=projection['strength']
         # Suavizado lento y estable (alpha fijo bajo)
         if self.strength_ema is None:
             self.strength_ema=directional
@@ -2039,7 +2073,7 @@ No usar datos posteriores a la decisión para predecir la entrada.""")
         # La memoria del radar no autoriza entradas durante lecturas neutras.
         if candidate:
             self.radar_dir=candidate
-        d=self.radar_dir if btc_fresh else None
+        d=candidate if btc_fresh else None
         s['locked']=candidate
         score=confidence if candidate else None
         if candidate:
@@ -2053,7 +2087,7 @@ No usar datos posteriores a la decisión para predecir la entrada.""")
             ['Cvd',f'${cvd:.0f}',flow],
             ['Mom',f'{mom:.2f}$ / 18s',clamp(mom/28)],
             ['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/28)],
-            ['Lag',f"{float(format(o['value'],'.2f'))-float(format(f['target'],'.2f')):+.2f}$" if btc_fresh else '--',clamp(dist/(12+math.sqrt(remaining)*2.3)) if btc_fresh else 0]
+            ['Lag',f"{float(format(o['value'],'.2f'))-float(format(f['target'],'.2f')):+.2f}$" if btc_fresh else '--',clamp(dist/projection['scale']) if btc_fresh else 0]
         ])
         # Compras solo con TWAP vigente (banda natural Chainlink). Feed vivo ≠ tick usable.
         if btc_fresh:
