@@ -417,10 +417,16 @@ HTML_APP = r"""<!DOCTYPE html>
             </div>
           </div>
 
-          <div class="hud-panel p-4 flex flex-col justify-center">
-            <div class="hud-title mb-1">BTC SPOT EN VIVO</div>
-            <div id="btcLivePrice" class="font-mono-tech text-2xl sm:text-3xl font-extrabold text-[#f1f5f9] leading-none tracking-wider">--</div>
-            <div id="btcTargetSub" class="font-mono-tech text-[10px] text-[#00e5a0] mt-1">--</div>
+          <div class="hud-panel p-4 flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <div class="hud-title mb-1">BTC SPOT EN VIVO</div>
+              <div id="btcLivePrice" class="font-mono-tech text-2xl sm:text-3xl font-extrabold text-[#f1f5f9] leading-none tracking-wider">--</div>
+              <div id="btcTargetSub" class="font-mono-tech text-[10px] text-[#00e5a0] whitespace-nowrap mt-1">--</div>
+            </div>
+            <div class="flex flex-col items-end justify-center gap-1 shrink-0 font-mono-tech font-extrabold leading-tight whitespace-nowrap" style="font-size:clamp(15px,4vw,20px)">
+              <span class="text-[#00e5a0]">UP <span id="marketUpPct">--</span></span>
+              <span class="text-[#ff4d5a]">DOWN <span id="marketDownPct">--</span></span>
+            </div>
           </div>
 
           <div class="hud-panel p-4 flex flex-col justify-center">
@@ -637,6 +643,9 @@ HTML_APP = r"""<!DOCTYPE html>
             </span>
             <span class="px-3 py-1 rounded-full bg-[#00e5a0]/12 border border-[#00e5a0]/45 text-[#00e5a0]">
               GANADAS: <strong id="histWinCount">0</strong>
+            </span>
+            <span class="px-3 py-1 rounded-full bg-[#ff4d5a]/12 border border-[#ff4d5a]/45 text-[#ff4d5a]">
+              PERDIDAS: <strong id="histLossCount">0</strong>
             </span>
             <span class="px-3 py-1 rounded-full bg-[#ffb830]/12 border border-[#ffb830]/45 text-[#ffb830]">
               WIN RATE: <strong id="histWinRate">0%</strong>
@@ -885,12 +894,9 @@ HTML_APP = r"""<!DOCTYPE html>
       // El spot de referencia jamás se compara con la apertura oficial.
       const useSpot=Number.isFinite(f.spot);
       const live=useSpot?f.spot:(f.btc!=null?f.btc:null);
-      $('btcLivePrice').textContent=live==null?'ESPERANDO BTC':'$'+live.toFixed(2)+' · '+(useSpot?'Coinbase':'Polymarket');
-      const officialText=f.btcFresh?'Polymarket $'+Number(f.btc).toFixed(2):(f.btc!=null?'Polymarket atrasado':'Esperando Polymarket');
-      const diff=f.btcFresh && f.target ? f.btc-f.target : null;
-      $('btcTargetSub').style.color=diff==null?'#ffb830':diff<0?'#ff4d5a':'#00e5a0';
-      $('btcTargetSub').textContent=officialText+' · '+(f.target?'TARGET $'+f.target.toFixed(2):'Esperando apertura')+
-        (diff==null?'':(' · '+(diff>=0?'+':'')+diff.toFixed(2)+'$'));
+      $('btcLivePrice').textContent=live==null?'ESPERANDO BTC':'$'+live.toFixed(2);
+      $('btcTargetSub').style.color='#00e5a0';
+      $('btcTargetSub').textContent=f.target?'TARGET $'+f.target.toFixed(2):'Esperando apertura';
       const checks = [
         ['Apertura (target oficial)', f.target != null, f.target],
         ['Feed Polymarket (conexión)', feedOk, null],
@@ -910,6 +916,10 @@ HTML_APP = r"""<!DOCTYPE html>
       }
 
       quotes=f.quotes||{};
+      for(const [side,id] of [['UP','marketUpPct'],['DOWN','marketDownPct']]){
+        const ask=quotes[side]?.ask;
+        $(id).textContent=f.booksOk && Number.isFinite(ask) && ask>0 && ask<=100 ? Number(ask.toFixed(2))+'%' : '--';
+      }
       if(!activePos)$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');
       applyPressureUI(f.pressureUp);
       if(f.signal){
@@ -1020,7 +1030,7 @@ HTML_APP = r"""<!DOCTYPE html>
         <div class="text-[11px] text-[#94a3b8] mt-1">${cents(r.entry)} → ${cents(r.exit)} · ${r.fecha||''} ${r.cierre||r.hora} · Comisión $${r.comisiones.toFixed(3)}</div></div>
         <span class="text-sm font-bold whitespace-nowrap" style="color:${r.net>=0?'#00e5a0':'#ff4d5a'}">${r.pnl}</span></article>`).join('')||'<p class="text-[#94a3b8] text-xs">Sin operaciones cerradas.</p>';
       $('historyMore').classList.toggle('hidden',total<=historyLimit);$('historyMore').textContent=`Ver más (${Math.min(historyLimit,total)} de ${total})`;
-      $('histTotalCount').textContent=total;$('histWinCount').textContent=wins;$('histWinRate').textContent=(total?Math.round(wins/total*100):0)+'%';
+      $('histTotalCount').textContent=total;$('histWinCount').textContent=wins;$('histLossCount').textContent=roundHistoryData.filter(r=>r.resultado==='PERDIDA').length;$('histWinRate').textContent=(total?Math.round(wins/total*100):0)+'%';
       renderStats();
     }
 
