@@ -548,35 +548,35 @@ HTML_APP = r"""<!DOCTYPE html>
         <div class="grid grid-cols-2 lg:grid-cols-5 gap-2.5 font-mono-tech text-xs">
           <!-- 1. OBI -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>OBI (25%)</span><span id="indObiVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>OBI (24,25%)</span><span id="indObiVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indObiBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 62%;"></div>
             </div>
           </div>
           <!-- 2. CVD -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>CVD 30s (32,14%)</span><span id="indCvdVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>CVD 30s (31,18%)</span><span id="indCvdVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indCvdBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 68%;"></div>
             </div>
           </div>
           <!-- 3. Momentum -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>VELOCIDAD (25%)</span><span id="indMomVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>VELOCIDAD (24,25%)</span><span id="indMomVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indMomBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 64%;"></div>
             </div>
           </div>
           <!-- 4. Lag Polymarket -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>TARGET (0%)</span><span id="indLagVal" class="text-[#ffb830] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>TARGET (3%)</span><span id="indLagVal" class="text-[#ffb830] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indLagBar" class="h-full bg-[#ffb830] transition-all duration-300" style="width: 70%;"></div>
             </div>
           </div>
           <!-- 5. EMA 5/9 -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730] col-span-2 lg:col-span-1">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>EMA 5/9 (17,86%)</span><span id="indEmaVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>EMA 5/9 (17,32%)</span><span id="indEmaVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indEmaBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 75%;"></div>
             </div>
@@ -1639,8 +1639,8 @@ class PaperEngine:
             distSpot=self.btc-f['target'],brecha=self.btc-o['value'],
             edadOraculoMs=1000*now-o['timestamp'],edadSpotMs=(now-self.tradeAt)*1000,
             edadLibroCoinbaseMs=(now-self.bookAt)*1000,
-            aporteOBI=14/56*clamp(obi*2),aporteCVD=18/56*flow,aporteMom=14/56*clamp(mom/28),
-            aporteEMA=10/56*clamp((e5-e9)/28),aporteDist=0.,
+            aporteOBI=.97*14/56*clamp(obi*2),aporteCVD=.97*18/56*flow,aporteMom=.97*14/56*clamp(mom/28),
+            aporteEMA=.97*10/56*clamp((e5-e9)/28),aporteDist=.03*clamp(dist/(12+math.sqrt(remaining)*2.3)),
             fuerzaBruta=directional,fuerzaSuavizada=strength,confirmaciones=self.dir_confirm)
         for n in (30,60):
             values=[v for t,v in self.samples if now-n<=t<=now]
@@ -2005,8 +2005,8 @@ No usar datos posteriores a la decisión para predecir la entrada.""")
         trend=ema(5)-ema(9)
         dist=o['value']-f['target']
         remaining=max(1,start+300-now)
-        # Conserva la proporción de los cuatro indicadores de movimiento.
-        directional=(14*clamp(obi*2)+18*flow+14*clamp(mom/28)+10*clamp(trend/28))/56
+        # 97% movimiento (proporciones originales), 3% distancia al target sin veto.
+        directional=.97*(14*clamp(obi*2)+18*flow+14*clamp(mom/28)+10*clamp(trend/28))/56 + .03*clamp(dist/(12+math.sqrt(remaining)*2.3))
         # Suavizado lento y estable (alpha fijo bajo)
         if self.strength_ema is None:
             self.strength_ema=directional
