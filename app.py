@@ -412,6 +412,7 @@ HTML_APP = r"""<!DOCTYPE html>
               <div class="hud-title mb-1">BTC SPOT EN VIVO</div>
               <div id="btcLivePrice" class="font-mono-tech text-2xl sm:text-3xl font-extrabold text-[#f1f5f9] leading-none tracking-wider">--</div>
               <div id="btcTargetSub" class="font-mono-tech text-[10px] text-[#00e5a0] whitespace-nowrap mt-1">--</div>
+              <div id="btcTargetDistance" class="font-mono-tech text-[11px] font-bold text-[#94a3b8] mt-1">DISTANCIA AL TARGET: --</div>
             </div>
             <div class="flex flex-col items-end justify-center gap-1 shrink-0 font-mono-tech font-extrabold leading-tight whitespace-nowrap" style="font-size:clamp(15px,4vw,20px)">
               <span class="text-[#00e5a0]">UP <span id="marketUpPct">--</span></span>
@@ -898,6 +899,20 @@ HTML_APP = r"""<!DOCTYPE html>
       $('btcLivePrice').textContent=live==null?'ESPERANDO BTC':'$'+live.toFixed(2);
       $('btcTargetSub').style.color='#00e5a0';
       $('btcTargetSub').textContent=f.target?'TARGET $'+f.target.toFixed(2):'Esperando apertura';
+      // Distancia visual: BTC oficial de liquidación frente a su target oficial.
+      // El spot Coinbase mostrado arriba no se utiliza en esta comparación.
+      const distanceEl=$('btcTargetDistance');
+      const distanceOk=f.btcFresh && Number.isFinite(f.btc) && f.btc>0 && Number.isFinite(f.target) && f.target>0;
+      if(distanceOk){
+        const delta=Number((f.btc-f.target).toFixed(2));
+        distanceEl.textContent='DISTANCIA AL TARGET: '+(delta>0?'+':delta<0?'-':'')+'$'+Math.abs(delta).toFixed(2);
+        distanceEl.style.color=delta>0?'#00e5a0':delta<0?'#ff4d5a':'#94a3b8';
+        distanceEl.title='BTC oficial $'+f.btc.toFixed(2)+' frente al target oficial';
+      }else{
+        distanceEl.textContent='DISTANCIA AL TARGET: --';
+        distanceEl.style.color='#94a3b8';
+        distanceEl.title='Esperando BTC oficial y target vigentes';
+      }
       const checks = [
         ['Apertura (target oficial)', f.target != null, f.target],
         ['Feed Polymarket (conexión)', feedOk, null],
