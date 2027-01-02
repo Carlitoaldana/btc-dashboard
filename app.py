@@ -1488,7 +1488,7 @@ class PaperEngine:
         self.intent=None
         self.bootToken=secrets.token_hex(16)
         self.save()
-        threading.Thread(target=self.coinbase,daemon=True).start();threading.Thread(target=self.coinbase_spot,daemon=True).start();threading.Thread(target=self.loop,daemon=True).start();threading.Thread(target=self.settlement_loop,daemon=True).start()
+        threading.Thread(target=self.coinbase,daemon=True).start();threading.Thread(target=self.coinbase_spot,daemon=True).start();threading.Thread(target=self.coinbase_rest_depth,daemon=True).start();threading.Thread(target=self.loop,daemon=True).start();threading.Thread(target=self.settlement_loop,daemon=True).start()
     def save(self):
         try:
             with self.db:self.db.execute('INSERT OR REPLACE INTO state VALUES(1,?)',(json.dumps(self.state,allow_nan=False),))
@@ -1507,6 +1507,31 @@ class PaperEngine:
             except Exception as e:
                 with self.lock:self.cb_spot_error=str(e)[:150]
             time.sleep(2)
+    def coinbase_rest_depth(self):
+        from concurrent.futures import ThreadPoolExecutor
+        base='https://api.exchange.coinbase.com/products/BTC-USD/'
+        def fetch(path, params):
+            r=requests.get(base+path,params=params,timeout=5);r.raise_for_status();return r.json()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            while True:
+                try:
+                    b=pool.submit(fetch,'book',{'level':2}); t=pool.submit(fetch,'trades',{'limit':50})
+                    book=b.result(); trades=t.result(); now=time.time()
+                    bids={float(p):float(q) for p,q,*_ in book['bids']}; asks={float(p):float(q) for p,q,*_ in book['asks']}
+                    rows=sorted((datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp(),float(m['price']),float(m['size']),m['side']) for m in trades)
+                    with self.lock:
+                        if bids and asks and now-self.bookAt>=3:
+                            self.bids=bids;self.asks=asks;self.bookAt=now
+                        for ts,price,size,side in rows:
+                            if ts>self.tradeAt and -2<=now-ts<30:
+                                self.tradeAt=ts;self.btc=price;self.trades.append((ts,price*size*(1 if side=='sell' else -1)));self.samples.append((ts,price));self.candle[int(ts)//60]=price
+                        while self.trades and self.trades[0][0]<now-30:self.trades.popleft()
+                        while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
+                        self.candle=dict(sorted(self.candle.items())[-40:])
+                        self.cb_rest_error=''
+                except Exception as e:
+                    with self.lock:self.cb_rest_error=str(e)[:160]
+                time.sleep(2)
     def coinbase(self):
         import websocket
         while True:
@@ -1514,14 +1539,14 @@ class PaperEngine:
             try:
                 ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=12)
                 ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches','ticker','heartbeat'])))
-                with self.lock:self.bids={};self.asks={};self.bookAt=0;self.tradeAt=0
+                ws_snapshot=False
                 while True:
                     m=json.loads(ws.recv());now=time.time();typ=m.get('type')
                     if typ=='error':raise RuntimeError(m.get('message','Coinbase error')+' '+m.get('reason',''))
                     with self.lock:
                         if typ=='snapshot':
-                            self.bids={float(p):float(q) for p,q in m['bids']};self.asks={float(p):float(q) for p,q in m['asks']};self.bookAt=now
-                        elif typ=='l2update' and self.bids and self.asks:
+                            self.bids={float(p):float(q) for p,q in m['bids']};self.asks={float(p):float(q) for p,q in m['asks']};self.bookAt=now;ws_snapshot=True
+                        elif typ=='l2update' and ws_snapshot and self.bids and self.asks:
                             for side,p,q in m['changes']:
                                 book=self.bids if side=='buy' else self.asks;p=float(p);q=float(q)
                                 if q:book[p]=q
@@ -1537,7 +1562,7 @@ class PaperEngine:
                         while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
                         self.candle=dict(sorted(self.candle.items())[-40:])
             except Exception as e:
-                with self.lock:self.bookAt=0;self.tradeAt=0;self.cb_error=str(e)[:180]
+                with self.lock:self.cb_error=str(e)[:180]
             finally:
                 if ws:
                     try:ws.close()
@@ -1947,7 +1972,7 @@ class PaperEngine:
                 if sale:mark=dict(bid=sale['avg'],net=round(sale['gross']-sale['fee']-p['stakeUsd'],6))
             return dict(
                 mark=mark, available=self.available(), spot=spot, goal=self.goal_progress(),
-                booksOk=books_ok, coinbaseOk=bool(0<=now_ts-self.bookAt<15 and -2<=now_ts-self.tradeAt<15 and self.bids and self.asks), cbError=self.cb_error,
+                booksOk=books_ok, coinbaseOk=bool(0<=now_ts-self.bookAt<15 and -2<=now_ts-self.tradeAt<15 and self.bids and self.asks), cbError=(self.cb_error+' | REST: '+getattr(self,'cb_rest_error','')).strip(' |'),
                 bootToken=self.bootToken, pressureUp=self.pressure_up(), ack=self.ack,
                 state=copy.deepcopy(self.state), signal=self.signal,
                 entryStatus=(self.entryStatus if self.polyAt else (self.error or self.entryStatus)),
