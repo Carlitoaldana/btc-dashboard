@@ -895,15 +895,15 @@ HTML_APP = r"""<!DOCTYPE html>
         ['Apertura (target oficial)', f.target != null, f.target],
         ['Feed Polymarket (conexión)', feedOk, null],
         ['BTC oficial TWAP vigente', f.btcFresh, f.btc],
-        ['Spot Coinbase (opcional)', useSpot, f.spot],
+        ['Spot Coinbase', useSpot, f.spot],
         ['Libros UP y DOWN', f.booksOk],
-        ['Libro Coinbase (opcional)', f.coinbaseOk]
+        ['Libro y operaciones Coinbase', f.coinbaseOk]
       ];
       const ready = f.target != null && feedOk && f.btcFresh && f.booksOk;
       $('connStatusBanner').innerHTML = checks.map(([name,ok,value]) =>
         '<div>'+name+' · <strong style="color:'+(ok?'#00e5a0':'#ffb830')+'">'+
         (ok ? (value == null ? 'OK' : '$'+Number(value).toFixed(2)) : 'PENDIENTE')+'</strong></div>').join('');
-      $('connHelperText').textContent=ready?'Datos públicos disponibles.':(feedOk && !f.btcFresh ? 'Conexión OK · esperando tick BTC vigente para nuevas compras.' : 'Esperando datos vigentes.');
+      $('connHelperText').textContent=ready && !f.coinbaseOk ? ('Coinbase: '+(f.cbError || 'esperando libro y operaciones')) : ready?'Datos públicos disponibles.':(feedOk && !f.btcFresh ? 'Conexión OK · esperando tick BTC vigente para nuevas compras.' : 'Esperando datos vigentes.');
       if(checkRequested && f.ack===checkRequested){
         checkRequested=null;
         showToast($('connHelperText').textContent);
@@ -1478,7 +1478,7 @@ from collections import deque
 
 class PaperEngine:
     def __init__(self, feed):
-        self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
+        self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.cb_error="Conectando Coinbase"; self.spotAt=0; self.spotPrice=0; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
         # Cerebro calmado: suavizado + confirmación de dirección + presión filtrada
         self.dc_state=None; self.dc_samples=deque(); self.pressure_ema=None
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=True,entriesThisRound=0,locked=None,pendingPositions=[])
@@ -1488,41 +1488,56 @@ class PaperEngine:
         self.intent=None
         self.bootToken=secrets.token_hex(16)
         self.save()
-        threading.Thread(target=self.coinbase,daemon=True).start();threading.Thread(target=self.loop,daemon=True).start();threading.Thread(target=self.settlement_loop,daemon=True).start()
+        threading.Thread(target=self.coinbase,daemon=True).start();threading.Thread(target=self.coinbase_spot,daemon=True).start();threading.Thread(target=self.loop,daemon=True).start();threading.Thread(target=self.settlement_loop,daemon=True).start()
     def save(self):
         try:
             with self.db:self.db.execute('INSERT OR REPLACE INTO state VALUES(1,?)',(json.dumps(self.state,allow_nan=False),))
             self.storageError=''
         except Exception as e:self.storageError='Error guardando: '+str(e);self.state['botRunning']=False
+    def coinbase_spot(self):
+        while True:
+            try:
+                r=requests.get('https://api.exchange.coinbase.com/products/BTC-USD/ticker',timeout=5)
+                r.raise_for_status(); m=r.json()
+                t=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp()
+                price=float(m['price'])
+                if 0 < price and -2 <= time.time()-t < 15:
+                    with self.lock:
+                        if t>=self.spotAt:self.spotAt=t;self.spotPrice=price
+            except Exception as e:
+                with self.lock:self.cb_spot_error=str(e)[:150]
+            time.sleep(2)
     def coinbase(self):
         import websocket
         while True:
             ws=None
             try:
-                rows=requests.get('https://api.exchange.coinbase.com/products/BTC-USD/candles',params={'granularity':60},timeout=8).json()
-                with self.lock:
-                    for r in rows[:40]:self.candle.setdefault(int(r[0])//60,float(r[4]))
-            except Exception:pass
-            try:
-                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches'])))
-                with self.lock:self.bids={};self.asks={};self.bookAt=0
+                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=12)
+                ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches','ticker','heartbeat'])))
+                with self.lock:self.bids={};self.asks={};self.bookAt=0;self.tradeAt=0
                 while True:
-                    m=json.loads(ws.recv());now=time.time()
+                    m=json.loads(ws.recv());now=time.time();typ=m.get('type')
+                    if typ=='error':raise RuntimeError(m.get('message','Coinbase error')+' '+m.get('reason',''))
                     with self.lock:
-                        if m.get('type')=='snapshot':self.bids={float(p):float(q) for p,q in m['bids']};self.asks={float(p):float(q) for p,q in m['asks']};self.bookAt=now
-                        elif m.get('type')=='l2update':
+                        if typ=='snapshot':
+                            self.bids={float(p):float(q) for p,q in m['bids']};self.asks={float(p):float(q) for p,q in m['asks']};self.bookAt=now
+                        elif typ=='l2update' and self.bids and self.asks:
                             for side,p,q in m['changes']:
                                 book=self.bids if side=='buy' else self.asks;p=float(p);q=float(q)
                                 if q:book[p]=q
                                 else:book.pop(p,None)
                             self.bookAt=now
-                        elif m.get('type')=='match':
-                            t=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp();self.btc=float(m['price']);self.tradeAt=t;self.trades.append((t,self.btc*float(m['size'])*(1 if m['side']=='sell' else -1)));self.samples.append((t,self.btc));self.candle[int(t)//60]=self.btc
+                        elif typ in ('match','last_match','ticker') and m.get('time'):
+                            t=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp();price=float(m['price'])
+                            if t>=self.spotAt:self.spotAt=t;self.spotPrice=price
+                            if typ in ('match','last_match') and t>self.tradeAt:
+                                self.btc=price;self.tradeAt=t;self.trades.append((t,price*float(m['size'])*(1 if m['side']=='sell' else -1)));self.samples.append((t,price));self.candle[int(t)//60]=price
+                        if self.bookAt and self.tradeAt:self.cb_error=''
                         while self.trades and self.trades[0][0]<now-30:self.trades.popleft()
                         while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
                         self.candle=dict(sorted(self.candle.items())[-40:])
-            except Exception:
-                with self.lock:self.bookAt=0
+            except Exception as e:
+                with self.lock:self.bookAt=0;self.tradeAt=0;self.cb_error=str(e)[:180]
             finally:
                 if ws:
                     try:ws.close()
@@ -1913,9 +1928,8 @@ class PaperEngine:
                 )
             # Referencia visual independiente del oráculo, con hora original del trade.
             spot = None
-            if (int(now_ts)//300*300 <= self.tradeAt <= now_ts + 1
-                    and now_ts-self.tradeAt < 3 and 1000 < self.btc < 10_000_000):
-                spot = self.btc
+            if -2 <= now_ts-self.spotAt < 15 and 1000 < self.spotPrice < 10_000_000:
+                spot = self.spotPrice
             feed_alive = bool(f.get('feed_alive'))
             if btc_val is not None:
                 source='Polymarket' if fresh else 'Polymarket · dato atrasado'
@@ -1933,7 +1947,7 @@ class PaperEngine:
                 if sale:mark=dict(bid=sale['avg'],net=round(sale['gross']-sale['fee']-p['stakeUsd'],6))
             return dict(
                 mark=mark, available=self.available(), spot=spot, goal=self.goal_progress(),
-                booksOk=books_ok, coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),
+                booksOk=books_ok, coinbaseOk=bool(0<=now_ts-self.bookAt<15 and -2<=now_ts-self.tradeAt<15 and self.bids and self.asks), cbError=self.cb_error,
                 bootToken=self.bootToken, pressureUp=self.pressure_up(), ack=self.ack,
                 state=copy.deepcopy(self.state), signal=self.signal,
                 entryStatus=(self.entryStatus if self.polyAt else (self.error or self.entryStatus)),
