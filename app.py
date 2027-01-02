@@ -1759,18 +1759,24 @@ class PaperEngine:
         remaining=max(0.0,start+300-now)
         age=max(0.0,now-points[-1][0])
         horizon=remaining+age
-        # El cambio direccional aporta una deriva acotada; no sustituye el target.
-        drift=sign*min(sigma*0.35,abs(vals[-1]-st['anchor'])/max(10,points[-1][0]-points[0][0]))*efficiency
-        projected=vals[-1]+drift*horizon
+        # Proyección conservadora: el impulso local no se extrapola toda la ronda.
+        # La deriva se atenúa con horizonte y exige coherencia del recorrido reciente.
+        recent=[(t,p) for t,p in points if t>=points[-1][0]-30]
+        displacement=recent[-1][1]-recent[0][1]
+        recent_path=sum(abs(b[1]-a[1]) for a,b in zip(recent,recent[1:]))
+        recent_eff=abs(displacement)/max(recent_path,1e-9)
+        aligned=sign*displacement>0 and len(recent)>=4
+        drift=sign*min(sigma*0.20,abs(displacement)/max(10,recent[-1][0]-recent[0][0]))*recent_eff if aligned else 0.0
+        projected=vals[-1]+drift*min(horizon,20.0)
         spread=max(1.0,sigma*math.sqrt(max(1.0,horizon)))
         z=(projected-target)/spread
         p_up=0.5*(1+math.erf(z/math.sqrt(2)))
-        # Histéresis en probabilidad: no invierte por oscilaciones pequeñas.
+        # Banda neutral y umbral más exigente para invertir una señal anterior.
         previous=st.get('settlement_side')
-        if p_up>=0.58: decision='UP'
-        elif p_up<=0.42: decision='DOWN'
-        elif previous=='UP' and p_up>=0.5: decision='UP'
-        elif previous=='DOWN' and p_up<=0.5: decision='DOWN'
+        up_cut=0.65 if previous=='DOWN' else 0.58
+        down_cut=0.35 if previous=='UP' else 0.42
+        if p_up>=up_cut: decision='UP'
+        elif p_up<=down_cut: decision='DOWN'
         else: decision=None
         if decision: st['settlement_side']=decision
         score=min(99,round(100*(p_up if decision=='UP' else 1-p_up))) if decision else None
