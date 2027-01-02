@@ -1686,21 +1686,21 @@ class PaperEngine:
             and o['timestamp'] / 1000 >= start
         )
         # Cerebro independiente: eventos de cambio direccional y eficiencia de trayectoria.
-        # No usa OBI, CVD, EMA, momentum fijo ni distancia al target para decidir.
+        # No usa OBI, CVD, EMA ni momentum fijo. Evalúa el vencimiento oficial.
         if btc_fresh:
             tick_t=o['timestamp']/1000
             if not self.dc_samples or tick_t>self.dc_samples[-1][0]:
                 self.dc_samples.append((tick_t,float(o['value'])))
         while self.dc_samples and self.dc_samples[0][0]<start:
             self.dc_samples.popleft()
-        direction, confidence, metrics = self.dc_signal(start)
+        direction, confidence, metrics = self.dc_signal(start, now, f['target'])
         candidate=direction if btc_fresh else None
         if not candidate or (self.intent and self.intent['direction']!=candidate):
             self.intent=None
         position=s['activePos']
-        d=position['direction'] if position else candidate
+        d=candidate
         s['locked']=d
-        score=(confidence if d==direction else (100-confidence if confidence is not None else None)) if d and btc_fresh else None
+        score=confidence if d and btc_fresh else None
         label=f"POSICIÓN {d}" if position else (f"{d} · SCORE {score} · ASK {self.quotes[d]['ask']:.1f}¢" if candidate else ('BTC atrasado' if not btc_fresh else 'ESPERA · Sin cambio estructural'))
         self.signal=dict(direction=d,score=score,label=label,ind=metrics)
         # Compras solo con TWAP vigente (banda natural Chainlink). Feed vivo ≠ tick usable.
@@ -1712,13 +1712,15 @@ class PaperEngine:
             if not self.error:
                 self.error=''
             self.entryStatus='BTC TWAP no vigente · sin nuevas compras'
-    def dc_signal(self,start):
+    def dc_signal(self,start,now,target):
         import statistics
         # Una observación por segundo de mercado; no se cuentan ticks repetidos.
         buckets={int(t):p for t,p in self.dc_samples if t>=start}
         points=sorted(buckets.items())
         empty=[[k,'--',0] for k in ('Obi','Cvd','Mom','Lag','Ema')]
-        if len(points)<4:return None,None,empty
+        if len(points)<4 or target is None or now>=start+300:return None,None,empty
+        target=float(target)
+        if not math.isfinite(target) or target<=0:return None,None,empty
         if self.dc_state is None:
             t,p=points[0]
             self.dc_state=dict(last=t-1,high=p,low=p,side=None,anchor=p)
@@ -1739,9 +1741,29 @@ class PaperEngine:
         side=st['side']; sign=1 if side=='UP' else -1 if side=='DOWN' else 0
         path=sum(steps); efficiency=abs(vals[-1]-vals[0])/max(path,1e-9)
         excursion=abs(vals[-1]-st['anchor'])/threshold
-        score=min(95,round(55+20*min(1,excursion/2)+20*efficiency)) if side else None
-        metrics=[['Obi',side or 'ESPERA',sign],['Cvd',f'{efficiency:.0%}',efficiency],['Mom',f'${threshold:.2f} umbral',min(1,noise/threshold)],['Lag',f'{excursion:.2f}x',sign*min(1,excursion/2)],['Ema',side or 'NEUTRO',sign]]
-        return side,score,metrics
+        # Volatilidad por raíz de segundo, usando intervalos reales entre ticks.
+        increments=[(b-a)/math.sqrt(max(1,tb-ta)) for (ta,a),(tb,b) in zip(points,points[1:])]
+        sigma=max(0.5, math.sqrt(sum(x*x for x in increments)/len(increments)))
+        remaining=max(0.0,start+300-now)
+        age=max(0.0,now-points[-1][0])
+        horizon=remaining+age
+        # El cambio direccional aporta una deriva acotada; no sustituye el target.
+        drift=sign*min(sigma*0.35,abs(vals[-1]-st['anchor'])/max(10,points[-1][0]-points[0][0]))*efficiency
+        projected=vals[-1]+drift*horizon
+        spread=max(1.0,sigma*math.sqrt(max(1.0,horizon)))
+        z=(projected-target)/spread
+        p_up=0.5*(1+math.erf(z/math.sqrt(2)))
+        # Histéresis en probabilidad: no invierte por oscilaciones pequeñas.
+        previous=st.get('settlement_side')
+        if p_up>=0.58: decision='UP'
+        elif p_up<=0.42: decision='DOWN'
+        elif previous=='UP' and p_up>=0.5: decision='UP'
+        elif previous=='DOWN' and p_up<=0.5: decision='DOWN'
+        else: decision=None
+        if decision: st['settlement_side']=decision
+        score=min(99,round(100*(p_up if decision=='UP' else 1-p_up))) if decision else None
+        metrics=[['Obi',side or 'ESPERA',sign],['Cvd',f'{efficiency:.0%}',efficiency],['Mom',f'${threshold:.2f} umbral',min(1,noise/threshold)],['Lag',f'{remaining:.0f}s · {vals[-1]-target:+.2f}$',max(-1,min(1,z/3))],['Ema',f'{p_up:.0%} UP · modelo',2*p_up-1]]
+        return decision,score,metrics
 
     @staticmethod
     def terms(m):
